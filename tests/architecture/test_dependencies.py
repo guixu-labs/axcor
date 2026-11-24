@@ -169,11 +169,6 @@ def test_scanner_honors_python_source_encoding_declarations(tmp_path: Path) -> N
             "entrypoint-bypasses-core-api",
         ),
         (
-            "workflow_controller/web/context_bay/sample.py",
-            "from workflow_controller.config.settings import AppConfig\n",
-            "entrypoint-bypasses-core-api",
-        ),
-        (
             "workflow_controller/api/__init__.py",
             "from workflow_controller.plugins import breather\n",
             "api-or-core-imports-concrete-plugin",
@@ -243,22 +238,6 @@ def test_each_dependency_rule_has_a_synthetic_red_case(
         (
             "workflow_controller/headless.py",
             "from workflow_controller.api.core_api import boot\n",
-        ),
-        (
-            "workflow_controller/web/context_bay/sample.py",
-            "from workflow_controller.api.core_api import CoreAPI\n",
-        ),
-        (
-            "workflow_controller/web/context_bay/sample.py",
-            "from workflow_controller.transcript.sources import resolve_transcript_source\n",
-        ),
-        (
-            "workflow_controller/web/context_bay/sample.py",
-            "from workflow_controller.context_bay_exporter import export_session_to_context_bay_db\n",
-        ),
-        (
-            "workflow_controller/web/context_bay/sample.py",
-            "from workflow_controller.web.context_bay.service import ContextBayConsoleService\n",
         ),
         (
             "workflow_controller/api/sample.py",

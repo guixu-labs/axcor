@@ -47,7 +47,7 @@ _KERNEL_PRIVATE_SYMBOLS = (
 
 
 def _enforced_boundary_debt() -> Counter:
-    """在场源码的边界债务基线；缺席源（如 workspace 布局无 web）条目免检。"""
+    """在场源码的边界债务基线；源文件缺失的条目免检。"""
     return Counter(
         {
             item.debt_key: item.expected

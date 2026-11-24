@@ -35,7 +35,6 @@ DebtKey = tuple[str, str, str, str]
 REGISTERED_TOP_LEVEL_PACKAGES = frozenset(
     {
         "api",
-        "context_bay_exporter",
         "config",
         "core",
         "driver",
@@ -49,7 +48,6 @@ REGISTERED_TOP_LEVEL_PACKAGES = frozenset(
         "support",
         "transcript",
         "watchdog",
-        "web",
     }
 )
 
@@ -159,28 +157,16 @@ def _bypasses_allowed_edges(target: str, allowed: tuple[str, ...]) -> str | None
     return None
 
 
-def _entrypoint_rule(target: str, is_http_route: bool, is_context_bay_staging: bool) -> str | None:
+def _entrypoint_rule(target: str, is_http_route: bool) -> str | None:
     """入口层允许边判定后再决定是否命中 entrypoint 规则。"""
-    if is_context_bay_staging:
-        # 领域暂存包：transcript（转录定位）与 context_bay_exporter
-        # （上传面）为允许边，配置经 CoreAPI 读取
-        allowed = (
-            "workflow_controller.api",
-            "workflow_controller.context_bay_exporter",
-            "workflow_controller.transcript",
-            "workflow_controller.web.context_bay",
-        )
-    elif is_http_route:
+    if is_http_route:
         # 内核 HTTP 路由只经 CoreAPI 门面访问内核（含 api/http/routes 同目录互引）；
         # 应用工厂与挂载层虽在 api 包内，路由不得回导
         if _is_module_or_descendant(target, "workflow_controller.api.http.routes"):
             return None
         if _is_module_or_descendant(target, "workflow_controller.api.http"):
             return "entrypoint-bypasses-core-api"
-        allowed = ("workflow_controller.api",)
-    else:
-        allowed = ("workflow_controller.api",)
-    return _bypasses_allowed_edges(target, allowed)
+    return _bypasses_allowed_edges(target, ("workflow_controller.api",))
 
 
 def _builtin_plugin_rule(source_plugin: str, target: str) -> str | None:
@@ -234,9 +220,8 @@ def _record_rule(record: ImportRecord) -> tuple[str | None, str]:
     source = record.source_module
 
     is_http_route = _is_module_or_descendant(source, "workflow_controller.api.http.routes")
-    is_context_bay_staging = _is_module_or_descendant(source, "workflow_controller.web.context_bay")
-    if is_http_route or is_context_bay_staging or source == "workflow_controller.headless":
-        return _entrypoint_rule(target, is_http_route, is_context_bay_staging), target
+    if is_http_route or source == "workflow_controller.headless":
+        return _entrypoint_rule(target, is_http_route), target
     if _matches_any_package(source, ("workflow_controller.api", "workflow_controller.core")):
         if _is_module_or_descendant(target, "workflow_controller.plugins"):
             return "api-or-core-imports-concrete-plugin", target
