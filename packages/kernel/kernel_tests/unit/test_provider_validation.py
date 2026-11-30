@@ -83,6 +83,7 @@ class _CodexProbeDriver(CodexCLIDriver):
     """Record the Codex probe query and its cleanup."""
 
     def __init__(self, captured: dict) -> None:
+        super().__init__()
         self.captured = captured
 
     async def query(self, prompt: str, **kwargs):
@@ -280,8 +281,12 @@ async def test_claude_worker_probe_uses_probe_driver(
     assert "pre_trust" not in captured["query"]
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize("event_type", [EventType.ASSISTANT_MESSAGE, EventType.STEP_FINISH])
-async def test_single_turn_worker_probe_stops_after_first_success(tmp_path, event_type):
+async def test_single_turn_worker_probe_stops_after_first_success(
+    tmp_path: Path,
+    event_type: EventType,
+) -> None:
     """成功响应到达后，默认探测不再读取后续事件。"""
 
     class ProbeDriver(_ProbeDriver):
