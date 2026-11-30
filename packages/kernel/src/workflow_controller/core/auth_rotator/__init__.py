@@ -40,7 +40,7 @@ import tempfile
 import time
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import TYPE_CHECKING, Any
 
 from workflow_controller.core.auth_rotator.persistence import (
     MAX_PERSISTED_ERROR_CHARS,
@@ -1299,55 +1299,30 @@ class AuthRotator:
         state: dict[str, Any],
     ) -> None:
         """执行一次 worker 探测查询；进度经 state 传出（超时取消后宿主仍可见）。"""
-        from workflow_controller.driver.factory import create_driver, resolve_runtime
-
-        runtime = resolve_runtime(provider.runtime, default=self._runtime)
-        driver = create_driver(runtime, for_provider_probe=True)
-        state["driver"] = driver
-        env = self._build_api_env({}, provider)
-        probe = _probe_settings(runtime, self._runtime)
-        async for event in driver.query(
-            "Reply with exactly OK. Do not use tools.",
-            # env 的 ANTHROPIC_MODEL 已解析 default_model 回退与裸 model 的
-            # workflow-controller-pool 合成路由，优先于 provider.model，-m 才命中注入的
-            # provider（否则测的是 opencode 默认 provider）
-            model=env.get("ANTHROPIC_MODEL") or provider.model or "",
-            cwd=probe_cwd,
-            max_turns=probe.max_turns,
-            allowed_tools=probe.allowed_tools,
-            disallowed_tools=probe.disallowed_tools,
-            permission_mode=probe.permission_mode,
-            env=env,
-        ):
-            if self._consume_probe_event(event, provider, probe, state):
-                break
-
-    def _consume_probe_event(
-        self,
-        event: Event,
-        provider: AuthProvider,
-        probe: _ProbeSettings,
-        state: dict[str, Any],
-    ) -> bool:
-        """消费单个探测事件：进度写 state，返回是否终止探测流。"""
+        from workflow_controller.driver.factory import create_driver
         from workflow_controller.session.events import EventType
 
-        if event.event_type in (EventType.ERROR, EventType.RATE_LIMIT):
-            raw_error = event.data.get("error", event.data)
-            state["error"] = self._sanitize_probe_error(raw_error, provider.key)
-            return True
-        if event.event_type == EventType.STEP_FINISH:
-            if event.data.get("is_error"):
-                state["error"] = self._sanitize_probe_error(event.data, provider.key)
-                return True
-            state["saw_success"] = True
-            return not probe.codex_probe
-        if event.event_type == EventType.ASSISTANT_MESSAGE:
-            # opencode v2 的纯文本回合不再发 step_finish（带工具的
-            # 回合才有）：模型的文本回复即 provider 可用的成功信号
-            state["saw_success"] = True
-            return not probe.codex_probe
-        return False
+        driver = create_driver(provider.runtime or self._runtime, for_provider_probe=True)
+        state["driver"] = driver
+        env = self._build_api_env({}, provider)
+        async for event in driver.query_for_worker_probe(
+            "Reply with exactly OK. Do not use tools.",
+            # 环境中的模型已应用 provider 的默认值及路由规则。
+            model=env.get("ANTHROPIC_MODEL") or provider.model or "",
+            cwd=probe_cwd,
+            env=env,
+        ):
+            if event.event_type in (EventType.ERROR, EventType.RATE_LIMIT):
+                raw_error = event.data.get("error", event.data)
+                state["error"] = self._sanitize_probe_error(raw_error, provider.key)
+                break
+            if event.event_type == EventType.STEP_FINISH:
+                if event.data.get("is_error"):
+                    state["error"] = self._sanitize_probe_error(event.data, provider.key)
+                    break
+                state["saw_success"] = True
+            elif event.event_type == EventType.ASSISTANT_MESSAGE:
+                state["saw_success"] = True
 
     async def _probe_reviewer(
         self,
@@ -2089,39 +2064,6 @@ class AuthRotator:
                 self._loop_engine_hook()
             except Exception:
                 logger.exception("LoopEngine hook failed")
-
-
-class _ProbeSettings(NamedTuple):
-    """worker 探测查询的 runtime 差异参数（codex 与其余 runtime 探测面不同）。"""
-
-    codex_probe: bool
-    max_turns: int | None
-    allowed_tools: list[str]
-    disallowed_tools: list[str]
-    permission_mode: str
-
-
-def _probe_settings(runtime: str, default_runtime: str) -> _ProbeSettings:
-    """按 effective runtime 一次判定探测查询参数。"""
-    from workflow_controller.driver.factory import resolve_runtime
-    from workflow_controller.driver.protocol import READ_ONLY_BASE_DISALLOWED_TOOLS
-
-    codex_probe = resolve_runtime(runtime, default=default_runtime) == "codex_cli"
-    if codex_probe:
-        return _ProbeSettings(
-            codex_probe=True,
-            max_turns=None,
-            allowed_tools=[],
-            disallowed_tools=[],
-            permission_mode="read-only",
-        )
-    return _ProbeSettings(
-        codex_probe=False,
-        max_turns=1,
-        allowed_tools=["Read"],
-        disallowed_tools=list(READ_ONLY_BASE_DISALLOWED_TOOLS),
-        permission_mode="",
-    )
 
 
 def _fresh_probed_kind(

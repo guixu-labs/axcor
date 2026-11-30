@@ -103,6 +103,28 @@ class Driver(ABC):
             env=env,
         )
 
+    async def query_for_worker_probe(
+        self, prompt: str, *, model: str, cwd: str, env: dict[str, str]
+    ) -> AsyncIterator[Event]:
+        """Run a restricted probe through its first successful response."""
+        from workflow_controller.session.events import EventType
+
+        async for event in self.query(
+            prompt,
+            model=model,
+            cwd=cwd,
+            max_turns=1,
+            allowed_tools=["Read"],
+            disallowed_tools=list(READ_ONLY_BASE_DISALLOWED_TOOLS),
+            permission_mode="",
+            env=env,
+        ):
+            yield event
+            if event.event_type == EventType.ASSISTANT_MESSAGE or (
+                event.event_type == EventType.STEP_FINISH and not event.data.get("is_error")
+            ):
+                return
+
     @abstractmethod
     async def stop(self) -> None:
         """Kill the running agent."""

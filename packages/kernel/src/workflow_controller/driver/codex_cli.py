@@ -412,6 +412,20 @@ class CodexCLIDriver(CLIDriverBase):
             env=env,
         )
 
+    def query_for_worker_probe(
+        self, prompt: str, *, model: str, cwd: str, env: dict[str, str]
+    ) -> AsyncIterator[Event]:
+        """Probe in a read-only sandbox and let Codex finish writing its session."""
+        return self.query(
+            prompt,
+            model=model,
+            cwd=cwd,
+            allowed_tools=[],
+            disallowed_tools=[],
+            permission_mode="read-only",
+            env=env,
+        )
+
     @staticmethod
     async def _notify_subagent_starts(
         data: dict[str, Any] | None,

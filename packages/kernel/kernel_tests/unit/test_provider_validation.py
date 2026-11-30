@@ -31,13 +31,19 @@ from workflow_controller.core.auth_rotator import (
     ValidationStatus,
 )
 from workflow_controller.driver.anthropic_http import AnthropicHttpClient, HttpResult
+from workflow_controller.driver.codex_cli import CodexCLIDriver
+from workflow_controller.driver.protocol import Driver
 from workflow_controller.session.events import Event, EventType
 
 if TYPE_CHECKING:
     from pathlib import Path
 
 
-class _ProbeDriver:
+class _ProbeDriver(Driver):
+    """Record the default probe query and its cleanup."""
+
+    is_running = False
+
     def __init__(self, captured: dict, event_type: EventType = EventType.STEP_FINISH) -> None:
         self.captured = captured
         self.event_type = event_type
@@ -73,7 +79,9 @@ class _NoTerminalDriver(_ProbeDriver):
             yield
 
 
-class _CodexProbeDriver:
+class _CodexProbeDriver(CodexCLIDriver):
+    """Record the Codex probe query and its cleanup."""
+
     def __init__(self, captured: dict) -> None:
         self.captured = captured
 
@@ -272,6 +280,25 @@ async def test_claude_worker_probe_uses_probe_driver(
     assert "pre_trust" not in captured["query"]
 
 
+@pytest.mark.parametrize("event_type", [EventType.ASSISTANT_MESSAGE, EventType.STEP_FINISH])
+async def test_single_turn_worker_probe_stops_after_first_success(tmp_path, event_type):
+    """成功响应到达后，默认探测不再读取后续事件。"""
+
+    class ProbeDriver(_ProbeDriver):
+        async def query(self, prompt, **kwargs):
+            yield Event.create("probe", 0, event_type)
+            pytest.fail("worker probe consumed events after its first success")
+
+    events = [
+        event
+        async for event in ProbeDriver({}).query_for_worker_probe(
+            "Reply with OK", model="m", cwd=str(tmp_path), env={}
+        )
+    ]
+
+    assert [event.event_type for event in events] == [event_type]
+
+
 @pytest.mark.asyncio
 async def test_probe_payload_omits_none_optional_keys(
     tmp_path: Path,
@@ -318,6 +345,9 @@ async def test_codex_worker_probe_waits_for_iteration_end(
         EventType.STEP_FINISH,
         EventType.ITERATION_END,
     ]
+    assert captured["query"]["permission_mode"] == "read-only"
+    assert not captured["query"].get("max_turns")
+    assert captured["query"]["allowed_tools"] == captured["query"]["disallowed_tools"] == []
 
 
 @pytest.mark.asyncio
@@ -528,7 +558,7 @@ async def test_codex_gateway_model_conversion_failure_reaches_validation_payload
 ) -> None:
     from workflow_controller.driver.codex_cli import _codex_line_to_events
 
-    class GatewayUnsupportedDriver:
+    class GatewayUnsupportedDriver(_CodexProbeDriver):
         async def query(self, prompt: str, **kwargs):
             line = json.dumps(
                 {
@@ -562,7 +592,7 @@ async def test_codex_gateway_model_conversion_failure_reaches_validation_payload
     )
     monkeypatch.setattr(
         "workflow_controller.driver.factory.create_driver",
-        lambda runtime, **kwargs: GatewayUnsupportedDriver(),
+        lambda runtime, **kwargs: GatewayUnsupportedDriver({}),
     )
 
     async def reviewer_ok(self, prompt: str, **kwargs):
