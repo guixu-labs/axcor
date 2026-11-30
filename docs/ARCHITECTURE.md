@@ -473,6 +473,8 @@ Provider 校验通过 `Driver.query_for_worker_probe()` 启动 worker 探测。`
 
 运行时通过 `driver/factory.py` 的 `create_driver(runtime=...)` 选择（支持 `claude_sdk` / `claude_cli` / `opencode` / `codex_cli`）。`WORKFLOW_CONTROLLER_DRIVER` env 可在启动时覆盖。`driver/` 之外的代码不直接 import `claude_agent_sdk` / spawn `claude` / spawn `opencode` / spawn `codex`。
 
+> **`resolve_runtime` / `runtime_resolver` 的引用点由架构门禁固定**（`tests/architecture/test_resolve_runtime_call_sites.py`）：生产代码对它们的引用限定在批准清单（工厂、配置查询与回放入口），现有执行层引用按基线只减不增；执行行为请通过 Driver 接口。
+
 > **`query` 的 `hooks: DriverHooks`（`driver/hooks.py`）是 in-process 通道**：SDK/opencode 驱动经它把 tool-use / stop 拦截路由给 reviewer；CLI 驱动（`claude_cli` / `codex_cli`）忽略它（claude_cli 走 HTTP hook server，codex_cli 当前无同步 hook/approval 回调入口，权限由 `--sandbox` 表达：`bypassPermissions` → `danger-full-access`，`acceptEdits` → `workspace-write`，`default` / `read-only` / `plan` → `read-only`；`codex exec` 强制 `approval_policy: never`，审批门禁动作 fail-closed，不依赖 `--approve-for-me`）。两条通道最终都汇入 `orchestrator._decide_pre_tool_use` / `_decide_stop`。`DriverHooks.get_overlays()`（**单一**回调，返回 `{"subagent_hints": {type: [hint,...]}, "instructions": [...]}`）是 prompt overlay 的拉取通道——仅 opencode driver 消费（bake 进 system prompt / `instructions` config），SDK/CLI 拿到空 dict。旧 `get_subagent_hints` / `get_session_instructions` 退化为 deprecated 转发属性（`__post_init__` 双向 shim：构造时只给了 `get_overlays` 则自动转发两个旧的；只给了旧的则合成 `get_overlays`），保旧调用方/测试不改。reviewer 侧的 4 个控制事件拦截器提取到 `core/reviewer.py:ReviewerInterceptor`（priority=0），orchestrator 经 `ReviewerHost` 协议供其读取 live reviewer / mode / loop 状态（`restart_reviewer` / `set_reviewer_mode` 无需重新注册）。
 
 > **自动回复转人工**：自动模式的会话在轮次结束后遇到尚未回答的问题时，循环引擎临时将该会话的有效回复模式切为手动。收到回复后，下一轮以自动模式处理回复。暂停或中断等待时解除临时切换。会话快照向 Web 提供当前有效模式和等待标记，已保存的模式配置保持原值。

@@ -31,6 +31,10 @@ _PACKAGE = "src/workflow_controller/"
 _REPLAY = "plugins/agent_traceback/traceback_runner.py"
 
 # 工厂、配置查询和回放入口。
+# registry.py 的 `_driver_factories` 条目计的是端口接线行
+# `"runtime_resolver": resolve_runtime`——引用的是 registry 自身定义的本地包装
+# 函数，而非 driver/factory.py 的 resolve_runtime 本体；扫描器按名字匹配、
+# 不区分被引用者，对本不变量是保守正确的。
 _ALLOWED = {
     ("driver/factory.py", "create_driver"): 1,
     ("api/session_api.py", "SessionAPI.effective_runtime"): 2,
@@ -118,7 +122,15 @@ def test_resolve_runtime_references_stay_at_approved_sites() -> None:
 
 
 def test_scanner_finds_direct_aliased_and_indirect_references() -> None:
-    """覆盖直接调用、别名调用和通过变量或回调转发的引用。"""
+    """覆盖直接调用、别名调用和变量/回调转发的引用。
+
+    已知边界（信息性，非 bug）：import 别名按整个文件收集，同文件内与别名
+    同名的无关局部变量也会被计入——只会误报不会漏报，出现时新增基线条目即可；
+    变量转发只在绑定处计数（`resolve = factory.resolve_runtime` 计入，之后的
+    裸调用 `resolve(...)` 不计），不变量仍成立，因为创建该绑定的文件已被计入；
+    以普通参数形式接收解析器（参数名不是 `resolve_runtime` / `runtime_resolver`）
+    的代码不会被名字匹配检测到——这是本方法的固有限制，与仓内其他 AST 门禁一致。
+    """
     tree = ast.parse(
         "from workflow_controller.driver.factory import resolve_runtime as choose\n"
         "class Service:\n"
