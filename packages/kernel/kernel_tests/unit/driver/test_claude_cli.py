@@ -32,6 +32,7 @@ from workflow_controller.driver.claude_cli import (
     _split_lines,
     ensure_workspace_trusted,
 )
+from workflow_controller.driver.factory import create_driver
 from workflow_controller.session.events import EventType
 
 from .test_claude_sdk import assert_two_tool_pair_events
@@ -1134,13 +1135,12 @@ async def test_query_marks_workspace_trusted_before_spawn(tmp_path, monkeypatch)
     assert events[0].data["error"] == "command not found: claude"
 
 
-async def _no_trust_write_query_events(monkeypatch, tmp_path, **query_kwargs) -> list:
-    """fake spawn 跑一次 query：断言信任配置从未被预写，返回事件列表。
-
-    spawn 直接抛 FileNotFoundError（模拟 claude 不存在），供「不写信任」的
-    各条路径复用；query_kwargs 透传 cwd / pre_trust 等差异参数。
-    """
+async def _no_trust_write_query_events(
+    monkeypatch, tmp_path, *, cwd=None, for_provider_probe=False
+) -> list:
+    """模拟 CLI 启动失败，并断言查询前后均未预写信任配置。"""
     monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    monkeypatch.delenv("WORKFLOW_CONTROLLER_DRIVER", raising=False)
     home = tmp_path / "home"
     home.mkdir()
     cfg = home / ".claude.json"
@@ -1153,9 +1153,8 @@ async def _no_trust_write_query_events(monkeypatch, tmp_path, **query_kwargs) ->
         "workflow_controller.driver.claude_cli.asyncio.create_subprocess_exec", fake_spawn
     )
     events = []
-    async for event in ClaudeCLIDriver(claude_bin="claude").query(
-        "prompt", session_id="sid", env={"HOME": str(home)}, **query_kwargs
-    ):
+    driver = create_driver("claude_cli", for_provider_probe=for_provider_probe)
+    async for event in driver.query("prompt", session_id="sid", env={"HOME": str(home)}, cwd=cwd):
         events.append(event)
     assert not cfg.exists()
     return events
@@ -1176,10 +1175,10 @@ async def test_query_empty_cwd_skips_trust_write(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_query_pre_trust_false_skips_trust_write(tmp_path, monkeypatch):
+async def test_provider_probe_driver_skips_trust_write(tmp_path, monkeypatch):
     # 探测等以内部 scratch 目录为 cwd 的调用关闭信任预写
     events = await _no_trust_write_query_events(
-        monkeypatch, tmp_path, cwd=str(tmp_path), pre_trust=False
+        monkeypatch, tmp_path, cwd=str(tmp_path), for_provider_probe=True
     )
     assert [e.event_type for e in events] == [EventType.ERROR, EventType.ITERATION_END]
 

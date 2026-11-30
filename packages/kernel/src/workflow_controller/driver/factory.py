@@ -43,10 +43,13 @@ def resolve_runtime(runtime: str | None = None, *, default: str | None = None) -
     return resolved or "claude_sdk"
 
 
-def create_driver(runtime: str | None = None, **kwargs: Any) -> Driver:
+def create_driver(
+    runtime: str | None = None, *, for_provider_probe: bool = False, **kwargs: Any
+) -> Driver:
     """Create a Driver instance for the given runtime.
 
     Priority: WORKFLOW_CONTROLLER_DRIVER env var > config runtime > default.
+    Provider probes skip Claude CLI workspace trust prewrites.
 
     Supported runtimes:
     - claude_sdk / claude_code: Claude Agent SDK (in-process)
@@ -67,6 +70,8 @@ def create_driver(runtime: str | None = None, **kwargs: Any) -> Driver:
 
         if cli_wrapper == "cpx":
             kwargs["command_prefix"] = ["cpx"]
+        if for_provider_probe:
+            kwargs["pre_trust"] = False
         return ClaudeCLIDriver(**kwargs)
     if resolved == "opencode":
         from workflow_controller.driver.opencode import OpenCodeDriver

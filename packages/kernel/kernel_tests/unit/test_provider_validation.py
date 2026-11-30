@@ -248,17 +248,15 @@ async def test_candidate_probe_uses_selected_real_driver_path(
 
 
 @pytest.mark.asyncio
-async def test_worker_probe_disables_claude_workspace_trust_pre_write(
+async def test_claude_worker_probe_uses_probe_driver(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """claude_cli worker 探测的 cwd 是内部 scratch 临时目录而非用户选定的
-    workspace：query 显式关闭信任预写，避免每次校验把临时目录条目累积
-    写进用户全局 Claude 配置（探测后目录即删，条目永久残留）。
-    """
+    """Claude worker 探测在构造驱动时指定探测用途，查询使用公共接口。"""
     captured: dict = {}
 
-    def fake_create(runtime, **_kwargs):
+    def fake_create(runtime, *, for_provider_probe=False):
+        captured["creation"] = (runtime, for_provider_probe)
         return _ProbeDriver(captured)
 
     monkeypatch.setattr("workflow_controller.driver.factory.create_driver", fake_create)
@@ -270,7 +268,8 @@ async def test_worker_probe_disables_claude_workspace_trust_pre_write(
     )
 
     assert result["success"] is True
-    assert captured["query"]["pre_trust"] is False
+    assert captured["creation"] == ("claude_cli", True)
+    assert "pre_trust" not in captured["query"]
 
 
 @pytest.mark.asyncio

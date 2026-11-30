@@ -1338,11 +1338,8 @@ class AuthRotator:
         from workflow_controller.driver.factory import create_driver, resolve_runtime
 
         runtime = resolve_runtime(provider.runtime, default=self._runtime)
-        driver = create_driver(runtime)
+        driver = create_driver(runtime, for_provider_probe=True)
         state["driver"] = driver
-        # 探测目录是内部 scratch 目录而非用户选定的 workspace：claude_cli 的
-        # 信任预写在此关闭，避免每次校验把临时目录累积写进用户全局 Claude 配置
-        query_kwargs: dict[str, Any] = {"pre_trust": False} if runtime == "claude_cli" else {}
         env = self._build_api_env({}, provider)
         probe = _probe_settings(runtime, self._runtime)
         async for event in driver.query(
@@ -1357,7 +1354,6 @@ class AuthRotator:
             disallowed_tools=probe.disallowed_tools,
             permission_mode=probe.permission_mode,
             env=env,
-            **query_kwargs,
         ):
             if self._consume_probe_event(event, provider, probe, state):
                 break
