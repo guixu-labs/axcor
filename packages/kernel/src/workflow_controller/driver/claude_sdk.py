@@ -24,7 +24,7 @@ import os
 import re
 import signal
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, override
 
 from workflow_controller.core._subagent import summarize_subagent_transcript
 from workflow_controller.core.auth_rotator.signal import LimitMatch, LimitSignal, Scope
@@ -137,11 +137,8 @@ class ClaudeSDKDriver(CLIDriverBase):
         with contextlib.suppress(ProcessLookupError, OSError):
             os.killpg(os.getpgid(pid), signal.SIGKILL)
 
-    def _query_events(self, prompt: str, opts: QueryOptions) -> AsyncIterator[Event]:
-        """返回 SDK 查询事件流。"""
-        return self._query_event_stream(prompt, opts)
-
-    async def _query_event_stream(self, prompt: str, opts: QueryOptions) -> AsyncIterator[Event]:
+    @override
+    async def _query_events(self, prompt: str, opts: QueryOptions) -> AsyncIterator[Event]:
         """执行一次 SDK 查询（消息转换见 ``_sdk_to_events``）。"""
         iteration = opts.iteration
         session_id = opts.session_id

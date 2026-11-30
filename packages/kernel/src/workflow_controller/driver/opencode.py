@@ -49,7 +49,7 @@ import re
 import shutil
 import subprocess
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, NamedTuple
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, override
 
 from workflow_controller.core._subagent import truncate_subagent_content
 from workflow_controller.driver.cli_base import (
@@ -280,11 +280,8 @@ class OpenCodeDriver(CLIDriverBase):
             )
             return False
 
-    def _query_events(self, prompt: str, opts: QueryOptions) -> AsyncIterator[Event]:
-        """返回 opencode run 查询事件流。"""
-        return self._query_event_stream(prompt, opts)
-
-    async def _query_event_stream(self, prompt: str, opts: QueryOptions) -> AsyncIterator[Event]:
+    @override
+    async def _query_events(self, prompt: str, opts: QueryOptions) -> AsyncIterator[Event]:
         """执行一次 opencode run 查询（行解析与 hook 派发见模块级函数）。"""
         from workflow_controller.session.events import Event, EventType
 

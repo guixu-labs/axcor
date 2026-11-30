@@ -25,7 +25,7 @@ import stat
 import tempfile
 from collections import deque
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, override
 
 from workflow_controller.core.auth_rotator.signal import LimitSignal
 from workflow_controller.driver._content import extract_user_message_blocks
@@ -152,6 +152,7 @@ class ClaudeCLIDriver(CLIDriverBase):
             if start["agent_id"]:
                 await hooks.on_subagent_start(session_id, start)
 
+    @override
     async def _query_events(self, prompt: str, opts: QueryOptions) -> AsyncIterator[Event]:
         """执行一次 claude CLI 查询（stream-json 行解析见模块级函数）。"""
         iteration = opts.iteration

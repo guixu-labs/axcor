@@ -25,7 +25,7 @@ import re
 from collections import deque
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, override
 from urllib.parse import urlsplit, urlunsplit
 
 from workflow_controller.driver.cli_base import (
@@ -439,11 +439,8 @@ class CodexCLIDriver(CLIDriverBase):
         for start in _codex_subagent_starts(data, agent_by_thread):
             await hooks.on_subagent_start(session_id, start)
 
-    def _query_events(self, prompt: str, opts: QueryOptions) -> AsyncIterator[Event]:
-        """返回 codex exec 查询事件流。"""
-        return self._query_event_stream(prompt, opts)
-
-    async def _query_event_stream(self, prompt: str, opts: QueryOptions) -> AsyncIterator[Event]:
+    @override
+    async def _query_events(self, prompt: str, opts: QueryOptions) -> AsyncIterator[Event]:
         """执行一次 codex exec 查询（JSONL 行解析见模块级函数）。"""
         from workflow_controller.session.events import Event, EventType
 
