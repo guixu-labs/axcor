@@ -124,3 +124,27 @@ def test_opencode_driver_accepts_reviewer_and_breather_kwargs():
         fork_session=True,
     )
     assert isinstance(d, OpenCodeDriver)
+
+
+def test_provider_probe_disables_claude_cli_pre_trust():
+    """for_provider_probe 仅在 claude_cli 生效：关闭 workspace 信任预写。"""
+    d = factory.create_driver("claude_cli", for_provider_probe=True)
+    assert isinstance(d, ClaudeCLIDriver)
+    assert d._pre_trust is False
+
+
+def test_provider_probe_ignored_for_other_runtimes():
+    """其他 runtime 无信任预写语义，for_provider_probe 被忽略、不报错。"""
+    for runtime, driver_cls in [
+        ("claude_sdk", ClaudeSDKDriver),
+        ("opencode", OpenCodeDriver),
+        ("codex_cli", CodexCLIDriver),
+    ]:
+        d = factory.create_driver(runtime, for_provider_probe=True)
+        assert isinstance(d, driver_cls)
+
+
+def test_provider_probe_conflicts_with_explicit_pre_trust():
+    """显式 pre_trust 与 for_provider_probe 冲突时按冲突报错，避免静默覆盖。"""
+    with pytest.raises(ValueError, match="for_provider_probe conflicts"):
+        factory.create_driver("claude_cli", for_provider_probe=True, pre_trust=True)
