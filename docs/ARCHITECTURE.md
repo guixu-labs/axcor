@@ -132,6 +132,12 @@ Import Linter 对当前无违规的边界实施零容忍检查：`plugin` SDK �
 
 运行期隔离由根 `tests/conftest.py` 加载的 `tests/support/pytest_hermetic.py` 统一实施。普通测试会在收集阶段前把 `HOME` 与 `XDG_CONFIG_HOME` 切换到会话级临时目录，并禁止外部网络连接及 `getaddrinfo`、`gethostbyname`、`gethostbyname_ex`、`gethostbyaddr`、`getfqdn` 等公开 DNS 查询入口；loopback、Unix Socket 等进程内集成测试仍可使用。每个测试结束时校验进程环境并在报告泄漏前恢复现场，测试会话结束后再恢复启动 Pytest 前的环境、网络函数与临时目录。需要真实 LLM 或外部服务的测试必须标记为 `live_llm` / `reviewer_recall`，默认跳过，只有显式传入 `--live` 才解除外部网络限制。配置隔离完全由测试进程环境实现，生产配置解析不读取测试专用变量，避免测试访问用户真实 Workflow Controller 配置的同时不改变生产行为。
 
+### CI 用词检查
+
+GitHub Actions 的 `forbidden-word-check` job 与 `backend` 并行并独立报告结果。它拉取完整 Git 历史，通过 `scripts/check_ai_words.py --pr` 扫描 base 与 head 的共同祖先到 head 之间的最终差异。PR 使用自身的 base 和 head，合并队列使用 `merge_group` 的 base 和 head，发布流程调用 CI 时使用推送前后的提交。base/head 为全零（如新建分支推送）或 base/head 提交不可获取时，job 以带指引的 `::error` 失败，不静默放行。
+
+拆分后 `backend` 不再承载词检拦截，仓库分支保护（含合并队列的检查清单）必须把 `forbidden-word-check` 登记为必需检查，否则合并前不再强制词检。发布流程中词检失败发生在 `version` job 推送标签之后，会留下已有标签但没有 Release 的中间态；恢复方式与发布流程中其他 CI 检查失败相同（继续向前 bump 版本重发）。
+
 ## Session 生命周期
 
 ### OpenCode 文件归因失败收尾
@@ -151,6 +157,7 @@ CREATING → IDLE → RUNNING            COMPLETED/STOPPED/FAILED
 
 - **SessionAPI.start(project_dir)**：`generate_hook_config` → 读 `workspace.json` 判断是否同项目 → 写 `workspace.json`（记录 project_dir；事件与列表恒守护进程库，换项目不清空）→ 优先用该目录的 `workflow-controller.yaml`（无则全局 config）构造 worker `SessionConfig`（`loop`/`runtime`/`system_prompt`/`starting_prompt` 等取自 yaml）→ `start_session_with_config`
 - **Claude CLI hook 前置**：默认 runtime 为 `claude_cli` 时，controller 启动 Hook Server 后即按当前 endpoint 刷新项目 `.claude/settings.json`；激活任意 `claude_cli` session 前再次刷新目标 cwd 的 hooks，并要求 Hook Server 已在役。刷新失败或 Hook Server 缺失时 activation fail-fast，防止旧 session 继续访问已漂移的历史端口。
+- **Claude hooks 按事件合并**：刷新 `.claude/settings.json` 时不整段覆盖 `hooks`，只认领 controller 自己的条目——`type` 为 `http`、协议为 `http`、主机是当前配置的 hook server 主机或任一回环别名（`localhost`、回环地址）、URL 路径是 9 个 `/hooks/<event>` 端点之一的 matcher 条目。端口不参与判断：旧条目的端口可能已过期，正是要替换的对象；指向其他主机的 http hook 不是 controller 写的，一律保留。每个事件先删掉旧的 controller 条目，保留其余条目，再追加本次生成的条目；`hooks` 以外的顶层键照旧保留。项目原有的 hook（如 harness 安装的 StopFailure / Stop 钩子）不会在起 session 时丢失，重复写入结果一致。
 - **CLI driver hook 归属**：Orchestrator 经 driver factory 创建具体 runtime driver 并调用其 `refresh_hooks`；runtime 分派只存在于 factory，CLI driver 不比较 runtime 字符串。
 - **Hook Server 实际端口**：controller 实例维护 `effective_hook_port`，端口只来自启动参数 CLI `--hook-port`，未指定时使用默认 `18765`；YAML 不再支持 `hook_server.port`。Hook Server 绑定、Claude `.claude/settings.json` 与 Codex `WORKFLOW_CONTROLLER_HOOK_SERVER_URL` 都以 `effective_hook_port` 为唯一事实源。完整设计见 [hook-server-port.md](specs/hook-server-port.md)。
 - **Hook 启动事务回滚**：Hook Server 绑定成功后的任何启动步骤失败（如 Claude hooks 写入失败）都必须先停止已绑定的 Hook Server，再卸载插件并停事件总线；不能只丢弃对象引用，留下仍监听端口的 TCPSite。
