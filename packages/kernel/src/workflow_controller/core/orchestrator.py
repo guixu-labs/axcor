@@ -614,9 +614,11 @@ class Orchestrator:
 
     def schedule_retry(self, sid: str) -> int:
         """Flip session to WAITING_RETRY. Encapsulates the
-        ``_WAIT_RETRY_SECONDS`` constant + the 3 session mutations so they
-        don't leak into the reviewer interceptor. Returns the new
-        retry_count, or 0 if the session isn't in the pool (logs a warning).
+        ``_WAIT_RETRY_SECONDS`` constant + the 4 session mutations so they
+        don't leak into the reviewer interceptor. ``loop_hold`` 与 ``state``
+        同置：loop 的等待分支按 ``loop_hold`` 进入退避，SubagentTracker 按
+        ``state`` 精确唤醒。Returns the new retry_count, or 0 if the session
+        isn't in the pool (logs a warning).
         """
         session_obj = self.pool.get(sid)
         if session_obj is None:
@@ -626,6 +628,7 @@ class Orchestrator:
             )
             return 0
         session_obj.state = SessionState.WAITING_RETRY
+        session_obj.loop_hold = "waiting_retry"
         session_obj.retry_scheduled_at = time.monotonic() + _WAIT_RETRY_SECONDS
         session_obj.retry_count += 1
         return session_obj.retry_count

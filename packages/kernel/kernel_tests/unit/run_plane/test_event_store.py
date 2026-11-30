@@ -81,6 +81,27 @@ async def test_get_events_since_zero_returns_all(tmp_store: EventStore) -> None:
 
 
 @pytest.mark.asyncio
+async def test_partial_roster_upsert_keeps_unlisted_columns(tmp_store: EventStore) -> None:
+    """名册 UPSERT 只更新传入列：部分字段写入不得把 last_stop_reason 等清回默认值。"""
+    await tmp_store.upsert_roster(
+        {
+            "id": "s1",
+            "name": "worker",
+            "config_json": "{}",
+            "created_at": "2026-01-01T00:00:00",
+            "last_activity": "2026-01-01T00:00:00",
+            "last_stop_reason": "auth_switch",
+        }
+    )
+    await tmp_store.upsert_roster({"id": "s1", "state": "stopped"})
+
+    row = tmp_store.get_session_sync("s1")
+    assert row is not None
+    assert row["last_stop_reason"] == "auth_switch"
+    assert row["state"] == "stopped"
+
+
+@pytest.mark.asyncio
 async def test_get_events_since_returns_only_newer(tmp_store: EventStore) -> None:
     for _ in range(3):
         await tmp_store.store(_make_event())
@@ -108,6 +129,31 @@ async def test_get_events_since_no_new_returns_empty(tmp_store: EventStore) -> N
 
     assert next_id == max_id
     assert events == []
+
+
+@pytest.mark.asyncio
+async def test_get_events_since_sync_limit_batches_by_high_watermark(tmp_store: EventStore) -> None:
+    """limit 分批：批内最大 id 作下一游标，不把游标之后的全部事件一次读入。"""
+    for _ in range(5):
+        await tmp_store.store(_make_event())
+
+    new_id, events = tmp_store.get_events_since_sync(0, limit=2)
+    assert len(events) == 2
+    new_id, events = tmp_store.get_events_since_sync(new_id, limit=2)
+    assert len(events) == 2
+    new_id, events = tmp_store.get_events_since_sync(new_id, limit=2)
+    assert len(events) == 1
+    assert tmp_store.get_events_since_sync(new_id, limit=2) == (new_id, [])
+
+
+@pytest.mark.asyncio
+async def test_get_recent_sync_returns_bounded_tail_ascending(tmp_store: EventStore) -> None:
+    """全库最近 N 条按 id 升序返回尾部；limit 非正返回空。"""
+    for i in range(5):
+        await tmp_store.store(_make_event(iteration=i))
+
+    assert [e.iteration for e in tmp_store.get_recent_sync(2)] == [3, 4]
+    assert tmp_store.get_recent_sync(0) == []
 
 
 async def test_recent_and_replay_queries_return_only_bounded_tail(tmp_store: EventStore) -> None:

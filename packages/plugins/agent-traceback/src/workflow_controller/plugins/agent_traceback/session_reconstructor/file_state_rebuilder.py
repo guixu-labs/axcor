@@ -309,6 +309,9 @@ class FileStateRebuilder:
         if not fp:
             return
         dest = self._rewrite_path(fp)
+        if dest is None:
+            logger.warning("replay: write target escapes target_cwd — skipped: %s", fp)
+            return
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(content.encode("utf-8"))
 
@@ -324,6 +327,9 @@ class FileStateRebuilder:
         if not fp or not old_s:
             return
         dest = self._rewrite_path(fp)
+        if dest is None:
+            logger.warning("replay: edit target escapes target_cwd — skipped: %s", fp)
+            return
         if not dest.is_file():
             logger.warning("replay: edit target not exists: %s — skipped", dest)
             return
@@ -354,6 +360,9 @@ class FileStateRebuilder:
         if not fp:
             return
         dest = self._rewrite_path(fp)
+        if dest is None:
+            logger.warning("replay: multi_edit target escapes target_cwd — skipped: %s", fp)
+            return
         if not dest.is_file():
             logger.warning("replay: multi_edit target not exists: %s — skipped", dest)
             return
@@ -431,7 +440,7 @@ class FileStateRebuilder:
         if not raw:
             return self.target_cwd
         rewritten = self._rewrite_path(raw)
-        if rewritten == self.target_cwd or not rewritten.is_absolute():
+        if rewritten is None or rewritten == self.target_cwd or not rewritten.is_absolute():
             return self.target_cwd
         # workdir 可能在前序 mkdir 之前被引用（如 build/Ascend950 仓内命令
         # 早于 mkdir build）——best-effort 建出目录让脚本 cwd 存在。
@@ -748,27 +757,25 @@ class FileStateRebuilder:
             return f"task({sub})" if sub else "task"
         return ""
 
-    def _rewrite_path(self, p: str) -> Path:
-        """绝对路径 prefix 匹配：origin_cwd → target_cwd/rel。
+    def _rewrite_path(self, p: str) -> Path | None:
+        """绝对路径 prefix 匹配：origin_cwd → target_cwd/rel；相对路径相对 target_cwd 解析。
 
-        相对路径或非 origin_cwd 绝对路径不动。
+        返回值恒在 target_cwd 内；解析后越界（非 origin 绝对路径、`..`）返回 None，
+        调用方跳过——argsJson 的 filePath 属外部数据，重放不得写到 target_cwd 之外。
         """
         if not p:
             return self.target_cwd
         try:
             rp = Path(p).expanduser()
             if not rp.is_absolute():
-                # 相对路径：相对 target_cwd 解析
-                return (self.target_cwd / rp).resolve(strict=False)
-            rp = rp.resolve(strict=False)
-            origin_resolved = Path(self.origin_cwd).expanduser().resolve(strict=False)
-            if rp.is_relative_to(origin_resolved):
-                rel = rp.relative_to(origin_resolved)
-                return Path(self.target_cwd) / rel
+                resolved = (self.target_cwd / rp).resolve(strict=False)
+            else:
+                origin_resolved = Path(self.origin_cwd).expanduser().resolve(strict=False)
+                rp = rp.resolve(strict=False)
+                resolved = self.target_cwd / rp.relative_to(origin_resolved)
         except (ValueError, OSError):
-            pass
-        # 非 origin_cwd 绝对路径，返回原值（best-effort）
-        return Path(p)
+            return None
+        return resolved if resolved.is_relative_to(self.target_cwd) else None
 
     def _rewrite_command_paths(self, command: str) -> str:
         """重写 bash 命令文本里的绝对路径（path-prefix-aware）。"""

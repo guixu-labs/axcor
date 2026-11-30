@@ -21,9 +21,12 @@ instead of a single key + exhausted_keys dict.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import logging
+import os
 import re
+import tempfile
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
@@ -35,6 +38,31 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 MAX_PERSISTED_ERROR_CHARS = 10_000
+
+
+def key_fingerprint(key: str | None) -> str | None:
+    """key 的 SHA-256 截断摘要：auth_state.json 只落它，不落明文。"""
+    if not key:
+        return None
+    return hashlib.sha256(key.encode("utf-8")).hexdigest()[:32]
+
+
+def write_private_file(path: Path, text: str) -> None:
+    """原子写仅本机用户可读的文件：目录 0700、临时文件 0600，再 os.replace 到位。"""
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with contextlib.suppress(OSError):
+        path.parent.chmod(0o700)
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fp:
+            fp.write(text)
+            fp.flush()
+            os.fsync(fp.fileno())
+        os.replace(tmp_name, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name)
+        raise
 
 
 _KEY_LINE_RE = re.compile(r"^\s*ANTHROPIC_API_KEY\s*=\s*[\"']?(?P<value>[^\"'\s]+)[\"']?\s*$")
@@ -191,6 +219,9 @@ class AuthProvider:
 
     key: str | None = None
 
+    # 重启后与 settings.conf 条目匹配旧 provider 的依据；明文 key 不落盘。
+    key_fingerprint: str | None = None
+
     model: str | None = None
 
     base_url: str | None = None
@@ -243,7 +274,7 @@ class AuthProvider:
         return cls(
             provider_type=provider_type,
             status=KeyStatus(d.get("status", "unused")),
-            key=d.get("key"),
+            key_fingerprint=d.get("key_fingerprint") or key_fingerprint(d.get("key")),
             model=d.get("model"),
             base_url=d.get("base_url"),
             runtime=d.get("runtime"),
@@ -265,11 +296,15 @@ class AuthProvider:
             ),
         )
 
+    def effective_key_fingerprint(self) -> str | None:
+        """provider 的 key 指纹：内存有明文 key 时现算，否则用落盘恢复的指纹。"""
+        return key_fingerprint(self.key) or self.key_fingerprint
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "type": self.provider_type.value,
             "status": self.status.value,
-            "key": self.key,
+            "key_fingerprint": self.effective_key_fingerprint(),
             "model": self.model,
             "base_url": self.base_url,
             "runtime": self.runtime,
@@ -378,7 +413,7 @@ class AuthStateStore:
             "providers": providers,
             "last_limit_event": snapshot.last_limit_event,
         }
-        self._path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        write_private_file(self._path, json.dumps(payload, indent=2))
 
 
 def _migrate_from_exhausted_keys(data: dict[str, Any]) -> list[AuthProvider]:

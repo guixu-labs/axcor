@@ -22,6 +22,7 @@ from workflow_controller.core.auth_rotator.persistence import (
     APIKeyStore,
     AuthStateSnapshot,
     AuthStateStore,
+    key_fingerprint,
 )
 
 if TYPE_CHECKING:
@@ -245,3 +246,60 @@ def test_auth_state_store_validation_roundtrip(tmp_path: Path) -> None:
     assert loaded.worker_validation.fingerprint == "fingerprint"
     assert loaded.reviewer_validation.status == ValidationStatus.INVALID
     assert loaded.reviewer_validation.error == "bad route"
+
+
+def test_auth_state_store_persists_key_fingerprint_not_plaintext(tmp_path: Path) -> None:
+    """auth_state.json 不落明文 key：只落 SHA-256 截断指纹，加载后 key 为空、指纹可匹配。"""
+    from workflow_controller.core.auth_rotator.persistence import (
+        AuthProvider,
+        AuthProviderType,
+        KeyStatus,
+    )
+
+    path = tmp_path / "auth_state.json"
+    AuthStateStore(path).save(
+        AuthStateSnapshot(
+            providers=[
+                AuthProvider(
+                    provider_type=AuthProviderType.API_KEY,
+                    key="sk-test",
+                    status=KeyStatus.ACTIVE,
+                )
+            ]
+        )
+    )
+
+    raw = path.read_text(encoding="utf-8")
+    assert "sk-test" not in raw
+    assert key_fingerprint("sk-test") in raw
+    loaded = AuthStateStore(path).load().providers[0]
+    assert loaded.key is None
+    assert loaded.status == KeyStatus.ACTIVE
+    assert loaded.effective_key_fingerprint() == key_fingerprint("sk-test")
+
+
+def test_auth_state_store_reads_legacy_plaintext_key_as_fingerprint(tmp_path: Path) -> None:
+    """旧文件的明文 key 只用于推算指纹，不读入内存。"""
+    path = tmp_path / "auth_state.json"
+    path.write_text(
+        '{"mode": "API", "providers": [{"type": "api_key", "key": "sk-legacy"}]}',
+        encoding="utf-8",
+    )
+
+    loaded = AuthStateStore(path).load().providers[0]
+
+    assert loaded.key is None
+    assert loaded.effective_key_fingerprint() == key_fingerprint("sk-legacy")
+
+
+def test_private_files_are_owner_only(tmp_path: Path) -> None:
+    """settings.conf 与 auth_state.json 目录 0700、文件 0600。"""
+    from workflow_controller.core.auth_rotator.settings import GlobalSettings
+
+    conf_dir = tmp_path / "nested" / "conf"
+    GlobalSettings(api_keys=[{"key": "sk"}]).save(conf_dir / "settings.conf")
+    AuthStateStore(conf_dir / "auth_state.json").save(AuthStateSnapshot())
+
+    assert conf_dir.stat().st_mode & 0o777 == 0o700
+    assert (conf_dir / "settings.conf").stat().st_mode & 0o777 == 0o600
+    assert (conf_dir / "auth_state.json").stat().st_mode & 0o777 == 0o600

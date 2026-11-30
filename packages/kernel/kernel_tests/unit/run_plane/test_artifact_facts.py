@@ -211,6 +211,31 @@ class TestBuildArtifactFacts:
         assert "有内容" in table
         assert "项目目录" in table
 
+    @staticmethod
+    def test_path_escaping_roots_is_reported_missing(tmp_path: Path) -> None:
+        """worker 自述的绝对路径 / `..` 路径解析后逃出沙箱与项目目录 → 按缺失处理，不读外部文件。"""
+        outside = tmp_path / "secret.md"
+        outside.write_text("real content that must not be read", encoding="utf-8")
+        sandbox = tmp_path / "a" / "work"
+        sandbox.mkdir(parents=True)
+
+        table = build_artifact_facts([str(outside), "../secret.md", "../../secret.md"], sandbox)
+
+        assert table.count("缺失") == 3
+        assert "real content" not in table
+
+    @staticmethod
+    def test_oversized_file_is_content_without_reading_body(tmp_path: Path, monkeypatch) -> None:
+        """超过读取上限的文件直接判有内容：不把 worker 叙述里的大文件读进内存。"""
+        (tmp_path / "big.bin").write_bytes(b"x" * (70 * 1024))
+
+        def refuse_read(self, *args, **kwargs):
+            raise AssertionError("oversized file body must not be read")
+
+        monkeypatch.setattr(type(tmp_path), "read_text", refuse_read)
+        table = build_artifact_facts(["big.bin"], tmp_path)
+        assert "有内容" in table
+
 
 class TestBuildStopArtifactFacts:
     @staticmethod

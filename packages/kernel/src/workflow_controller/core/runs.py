@@ -60,6 +60,7 @@ from workflow_controller.store.event_store import (
     IDX_RUN_EVENTS_DDL,
     RUN_EVENTS_DDL,
     ensure_sessions_table,
+    upsert_session_roster,
 )
 
 if TYPE_CHECKING:
@@ -402,15 +403,6 @@ class RunStore:
         conn.execute(
             "UPDATE run_sessions SET native_session_id = ? WHERE session_id = ?",
             (native_session_id, session_id),
-        )
-
-    @staticmethod
-    def _upsert_roster(conn: sqlite3.Connection, fields: dict) -> None:
-        cols = list(fields)
-        conn.execute(
-            f"INSERT OR REPLACE INTO sessions ({', '.join(cols)})"
-            f" VALUES ({', '.join('?' for _ in cols)})",
-            [fields[c] for c in cols],
         )
 
     def close(self) -> None:
@@ -1205,7 +1197,7 @@ class RunStore:
                     # roster 在铸号前序列化（run_id 事后才可知），旁证在此补齐——
                     # 首次落库即带归属，不等下一次 persist
                     _stamp_roster_run_id(roster, run_id)
-                    self._upsert_roster(conn, roster)
+                    upsert_session_roster(conn, roster)
                 conn.execute("COMMIT")
             except BaseException:
                 conn.execute("ROLLBACK")

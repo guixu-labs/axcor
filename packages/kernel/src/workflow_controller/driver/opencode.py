@@ -337,6 +337,9 @@ class OpenCodeDriver(CLIDriverBase):
         # 探测是同步 subprocess（首查最长 15s）：经 to_thread 免吊事件循环，
         # 命中缓存后这里只是一次线程跳的零头
         run_flags = await asyncio.to_thread(_detect_run_flags, self._opencode_bin)
+        if restricted_agent and not run_flags:
+            # 探测失败的空集不得常驻缓存：受限调用会据此 fail-closed，下次须重新探测
+            _detect_run_flags.cache_clear()
         args = _build_args(
             bin_path=self._opencode_bin,
             prompt=prompt,
@@ -434,6 +437,8 @@ class OpenCodeDriver(CLIDriverBase):
         # proc.wait 与 ITERATION_END 之后——stdout 关闭到进程退出之间的
         # 尾窗内 subagent 进度事件仍需上报。
         pollers: list[asyncio.Task[None]] = []
+        saw_step_finish = False
+        saw_error = False
         try:
             if proc.stdin is None:
                 raise RuntimeError("opencode 子进程 stdin 未创建")
@@ -442,12 +447,28 @@ class OpenCodeDriver(CLIDriverBase):
             proc.stdin.close()
             self._stderr_task = asyncio.ensure_future(_drain_stderr(proc))
             async for event in self._stream_line_events(proc, run, hooks, pollers):
+                saw_step_finish = saw_step_finish or event.event_type == EventType.STEP_FINISH
+                saw_error = saw_error or event.event_type == EventType.ERROR
                 yield event
             try:
                 await asyncio.wait_for(proc.wait(), timeout=5.0)
             except TimeoutError:
                 kill_proc_group(proc)
                 await proc.wait()
+            # 与 codex_cli 同口径：崩溃/非零退出不得伪装成正常结束（用户停止除外）
+            if (
+                proc.returncode
+                and not saw_step_finish
+                and not saw_error
+                and not self._stop_event.is_set()
+            ):
+                logger.error("opencode exited with code %s session=%s", proc.returncode, session_id)
+                yield Event.create(
+                    session_id=session_id,
+                    iteration=iteration,
+                    event_type=EventType.ERROR,
+                    data={"error": f"opencode exited with code {proc.returncode}"},
+                )
             yield Event.create(
                 session_id=session_id,
                 iteration=iteration,
@@ -700,7 +721,16 @@ def _build_args(
     # opencode has no --permission-mode; headless runs must auto-approve.
     # v2 用 --auto（保留显式 deny）；v1 沿用全跳过旗标
     if permission_mode in ("", "bypassPermissions"):
-        args.append("--auto" if "--auto" in run_flags else "--dangerously-skip-permissions")
+        if "--auto" in run_flags:
+            args.append("--auto")
+        elif restricted:
+            # 受限 agent 的显式 deny 只在 --auto 下有强制力：探测失败宁可不起子进程（fail-closed）
+            raise RuntimeError(
+                "opencode run 旗标探测失败：受限 agent 需要 --auto 保留显式 deny，"
+                "拒绝回落到 --dangerously-skip-permissions"
+            )
+        else:
+            args.append("--dangerously-skip-permissions")
     # 工作目录经子进程 cwd 传入（opencode 按 cwd 做项目发现）。不能用
     # `--dir` 旗标：opencode v2 的 run 子命令已移除该旗标，传入直接报
     # "Unrecognized flag" 拒绝执行。

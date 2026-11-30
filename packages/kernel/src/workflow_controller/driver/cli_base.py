@@ -33,6 +33,7 @@ from typing import TYPE_CHECKING, NamedTuple
 from workflow_controller.driver.protocol import Driver
 
 if TYPE_CHECKING:
+    from asyncio import StreamReader
     from collections.abc import AsyncIterator, Callable
 
     from workflow_controller.driver.hooks import DriverHooks
@@ -168,6 +169,27 @@ async def iter_proc_line_batches(proc: asyncio.subprocess.Process) -> AsyncItera
         yield [buf.decode("utf-8", errors="replace").strip()]
 
 
+async def iter_reader_lines(reader: StreamReader) -> AsyncIterator[bytes]:
+    """Read 64KB chunks from *reader* and yield newline-terminated lines,
+    buffering across chunk boundaries; a trailing line without a newline at
+    EOF is yielded too.
+
+    用 bytearray 累积避免 bytes 的整块重分配 + 全量拷贝——大 JSON 单行下
+    `buf += chunk` 每次把已累积的几 MB 全拷一遍会退化成 O(n²)。
+    """
+    buf = bytearray()
+    while True:
+        chunk = await reader.read(65536)
+        if not chunk:
+            break
+        buf += chunk
+        while b"\n" in buf:
+            line_bytes, buf = buf.split(b"\n", 1)
+            yield bytes(line_bytes)
+    if buf:
+        yield bytes(buf)
+
+
 async def drain_proc_stderr(
     proc: asyncio.subprocess.Process,
     handle_line: Callable[[str], None],
@@ -176,7 +198,9 @@ async def drain_proc_stderr(
     try:
         if proc.stderr is None:
             raise RuntimeError("CLI 子进程 stderr 未创建")
-        async for line_bytes in proc.stderr:
+        # 同 stdout 的分块切行：readline 的 64KB 行上限被击穿会让 drain 提前结束，
+        # 子进程随后阻塞在写满的 stderr 管道上
+        async for line_bytes in iter_reader_lines(proc.stderr):
             line = line_bytes.decode("utf-8", errors="replace").strip()
             if line:
                 handle_line(line)

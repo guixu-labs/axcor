@@ -70,6 +70,7 @@ class SessionPool:
             else None,
             "final_loop_status": fls,
             "retry_count": session.retry_count,
+            "last_stop_reason": session.last_stop_reason,
         }
 
     def set_event_router(self, router: Any) -> None:

@@ -7,7 +7,7 @@ enabled: false
 # 快照默认由 config.yaml 的 enabled 控制——设为 true 则加载即启用。
 snapshot_dir: .workflow-controller/snapshots
 ignore: []
-max_checkpoints: 200
+# 检查点不自动清理：释放磁盘由用户删除 session，级联清快照仓。
 # ── 内部 git 状态捕获（checkpoint 保真 workflow 自建的 .git 历史）──
 # true：每个检查点把 project_dir/.git 整目录镜像进快照仓保留路径
 # working/.workflow-controller-inner-git/（restore 后改回 .git，git log/status 与检查点时刻

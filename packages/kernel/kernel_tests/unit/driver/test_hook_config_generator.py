@@ -74,6 +74,22 @@ class TestWriteSettings:
         assert data["hooks"]["StopFailure"] == [COMMAND_HOOK]
         assert "PreToolUse" in data["hooks"]
 
+    @staticmethod
+    @pytest.mark.parametrize("raw", ["", "// comment only\n{", '["not", "an", "object"]'])
+    def test_write_settings_backs_up_unreadable_file_and_continues(
+        tmp_path: Path,
+        raw: str,
+    ) -> None:
+        claude_dir = tmp_path / ".claude"
+        claude_dir.mkdir()
+        settings_file = claude_dir / "settings.json"
+        settings_file.write_text(raw)
+
+        HookConfigGenerator().write_settings(tmp_path)
+
+        assert "PreToolUse" in json.loads(settings_file.read_text())["hooks"]
+        assert (claude_dir / "settings.json.bak").read_text() == raw
+
 
 class TestWriteSettingsToFile:
     @staticmethod

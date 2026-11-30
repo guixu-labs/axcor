@@ -26,6 +26,8 @@ from typing import TYPE_CHECKING, Any
 
 import yaml
 
+from workflow_controller.core.auth_rotator.persistence import write_private_file
+
 if TYPE_CHECKING:
     from pathlib import Path
 
@@ -102,15 +104,15 @@ class GlobalSettings:
         )
 
     def save(self, path: Path) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
+        """原子写 settings.conf（目录 0700 / 文件 0600）：明文 key 只对本机用户可读。"""
         data = {
             "api_keys": self.api_keys,
             "default_model": self.default_model,
             "default_url": self.default_url,
         }
-        path.write_text(
+        write_private_file(
+            path,
             yaml.dump(data, default_flow_style=False, sort_keys=False, allow_unicode=True),
-            encoding="utf-8",
         )
 
 

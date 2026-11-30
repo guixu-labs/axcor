@@ -110,6 +110,28 @@ def ensure_sessions_table(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE sessions RENAME COLUMN sdk_session_id TO native_session_id")
 
 
+def upsert_session_roster(conn: sqlite3.Connection, fields: dict[str, Any]) -> None:
+    """按传入列 UPSERT 名册行（调用方事务内）：先 UPDATE、无行才 INSERT。
+
+    不用 INSERT OR REPLACE / ON CONFLICT DO UPDATE：REPLACE 是整行重置，
+    而 SQLite 在 DO UPDATE 生效前就按 INSERT 值检查 NOT NULL——部分字段的
+    写入要么清掉未传入列，要么直接违反约束。
+    """
+    cols = [c for c in fields if c != "id"]
+    if not cols:
+        return
+    updated = conn.execute(
+        f"UPDATE sessions SET {', '.join(f'{c} = ?' for c in cols)} WHERE id = ?",
+        [fields[c] for c in cols] + [fields["id"]],
+    )
+    if updated.rowcount == 0:
+        names = ", ".join(fields)
+        conn.execute(
+            f"INSERT INTO sessions ({names}) VALUES ({', '.join('?' for _ in fields)})",
+            list(fields.values()),
+        )
+
+
 def _create_eval_tables(conn: sqlite3.Connection) -> None:
     """evaluations + loop_results 建表与索引（幂等；DDL 文本保持与内联版逐字节一致）。"""
     conn.execute("""
@@ -373,12 +395,17 @@ class EventStore:
             ).fetchone()
         return self._row_to_event(row) if row is not None else None
 
-    def get_events_since_sync(self, last_id: int) -> tuple[int, list[Event]]:
+    def get_events_since_sync(
+        self, last_id: int, limit: int | None = None
+    ) -> tuple[int, list[Event]]:
+        """``id > last_id`` 的增量读；limit 为正时按批读，返回批内最大 id 作下一游标。"""
+        sql = f"SELECT id, {_EVENT_COLS} FROM events WHERE id > ? ORDER BY id"
+        params: tuple[int, ...] = (last_id,)
+        if limit is not None and limit > 0:
+            sql += " LIMIT ?"
+            params = (last_id, limit)
         with self._connect() as conn:
-            rows = conn.execute(
-                f"SELECT id, {_EVENT_COLS} FROM events WHERE id > ? ORDER BY id",
-                (last_id,),
-            ).fetchall()
+            rows = conn.execute(sql, params).fetchall()
         if not rows:
             return last_id, []
         new_max = rows[-1][0]
@@ -419,12 +446,16 @@ class EventStore:
             )
         return [self._row_to_event(row) for row in rows]
 
-    def get_all_events_sync(self) -> list[Event]:
+    def get_recent_sync(self, limit: int) -> list[Event]:
+        """全库最近 limit 条（按 id 升序）；limit 非正返回空，不读全表。"""
+        if limit <= 0:
+            return []
         with self._connect() as conn:
             rows = conn.execute(
-                f"SELECT {_EVENT_COLS} FROM events ORDER BY id",
+                f"SELECT {_EVENT_COLS} FROM events ORDER BY id DESC LIMIT ?",
+                (limit,),
             ).fetchall()
-        return [self._row_to_event(row) for row in rows]
+        return [self._row_to_event(row) for row in reversed(rows)]
 
     def get_usage_events_sync(self) -> list[Event]:
         with self._connect() as conn:
@@ -893,12 +924,7 @@ class EventStore:
 
     def _upsert_roster_locked(self, fields: dict) -> None:
         with self._lock, self._connect_write() as conn:
-            cols = list(fields)
-            conn.execute(
-                f"INSERT OR REPLACE INTO sessions ({', '.join(cols)})"
-                f" VALUES ({', '.join('?' for _ in cols)})",
-                [fields[c] for c in cols],
-            )
+            upsert_session_roster(conn, fields)
 
     def _update_roster_state_locked(
         self,

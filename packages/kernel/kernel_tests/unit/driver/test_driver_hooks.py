@@ -406,6 +406,25 @@ async def test_subagent_stop_no_wake_when_in_flight_remain(tmp_path, monkeypatch
     engine.wake_retry.assert_not_called()
 
 
+def test_schedule_retry_sets_loop_hold_for_loop_wait(tmp_path, monkeypatch):
+    """schedule_retry 同时置 state 与 loop_hold——loop 等待分支与 SubagentTracker 唤醒口径一致。"""
+    from types import SimpleNamespace
+
+    from workflow_controller.core.orchestrator import Orchestrator
+    from workflow_controller.session.session import SessionState
+
+    orch = Orchestrator.create_default(config_dir=tmp_path)
+    session = SimpleNamespace(state=None, loop_hold=None, retry_scheduled_at=None, retry_count=0)
+    monkeypatch.setattr(orch.pool, "get", lambda sid: session)
+
+    count = orch.schedule_retry("mig-9")
+
+    assert count == 1
+    assert session.state is SessionState.WAITING_RETRY
+    assert session.loop_hold == "waiting_retry"
+    assert session.retry_scheduled_at is not None
+
+
 # ── Phase 3: transcript summary + SUBAGENT_STOP event emission ──
 
 

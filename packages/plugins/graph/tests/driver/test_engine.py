@@ -1344,12 +1344,20 @@ class TestAgentNode:
         actions = decide(driver2, sessions=(member("s9", "idle", "user_pause"),))
         restart = first(actions, RestartSession)
         assert restart.context_override == "node=w"
-        decide(
-            driver2,
-            [activation("s9", restart.context_override)],
-        )
+        # 复用的活动先切到出生等待相：出生回执才会挂定时器（否则节点永不超时）
+        reactivated = decide(driver2, [activation("s9", restart.context_override)])
+        assert first(reactivated, ArmTimer)
         actions = decide(driver2, [outcome("s9", "completed")])
         assert first(actions, FinishRun).outcome.value == "completed"
+
+        # 同一分支的出生失败回执按执行侧收口，不静默丢弃
+        driver3 = build_driver(tmp_path, [agent_node("w", acceptance={"enabled": False})])
+        driver3.state.set_node_status("w", "running", session_id="s9")
+        driver3.on_control(_resumed_control())
+        decide(driver3, sessions=(member("s9", "idle", "user_pause"),))
+        failed = decide(driver3, [activation("s9", "node=w", ok=False, error="boom")])
+        assert first(failed, FinishRun).outcome.value == "failed"
+        assert node_status(driver3, "w") == "failed"
 
     @staticmethod
     def test_group_resume_keeps_inflight_birth_for_stuck_receipt(tmp_path):

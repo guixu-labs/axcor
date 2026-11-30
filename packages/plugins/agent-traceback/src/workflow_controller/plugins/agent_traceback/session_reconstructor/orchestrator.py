@@ -639,7 +639,11 @@ class _ImportLogger:
         self._fp: TextIO | None = None
         if log_path is not None:
             log_path.parent.mkdir(parents=True, exist_ok=True)
-            self._fp = open(log_path, "w", encoding="utf-8", buffering=1)  # noqa: SIM115
+            # 日志含重放命令摘要，只对本机用户可读：创建即 0600，不留默认 umask 的可读窗口
+            fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with contextlib.suppress(OSError):
+                os.fchmod(fd, 0o600)
+            self._fp = os.fdopen(fd, "w", encoding="utf-8", buffering=1)
         # 终态 phase 是否已写出（成功 phase=complete 或显式失败 phase=failed）
         self.finalized = False
 

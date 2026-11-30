@@ -64,7 +64,7 @@ def _install_plugin(o: Orchestrator, *, extra: dict | None = None) -> AgentTrace
     """构造并 install 一个 agent_traceback 插件到 registry（含 bus wiring）。"""
     from ._plugin_harness import install_plugin
 
-    return install_plugin(o, extra={"max_checkpoints": 5, **(extra or {})})
+    return install_plugin(o, extra=extra)
 
 
 @pytest.fixture

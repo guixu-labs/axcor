@@ -719,15 +719,19 @@ class GraphDriver:
         error: str,
         actions: list[RunAction],
     ) -> None:
-        """出生失败回执：按所处相位分别记执行错误或验收失败。"""
+        """出生失败回执：按所处相位分别记执行错误或验收失败（暂停等待相按各自侧兜底）。"""
         if act.restoring_missing:
             self._drop_activity(act)
             self._reset_node_for_rerun(act.node_id, keep_attempts=True)
             return
-        if act.phase in (_PHASE_SPAWN, _PHASE_CONTINUE):
+        if act.phase in (_PHASE_SPAWN, _PHASE_CONTINUE, _PHASE_PAUSED_WAIT):
             act.executor_error = f"agent session 出生失败: {error}"
             self._after_executor(act, actions)
-        elif act.phase in (_PHASE_VERIFY_SPAWN, _PHASE_VERIFY_CONTINUE):
+        elif act.phase in (
+            _PHASE_VERIFY_SPAWN,
+            _PHASE_VERIFY_CONTINUE,
+            _PHASE_VERIFY_PAUSED_WAIT,
+        ):
             self._conclude_verify(act, False, f"验收 agent 出生失败: {error}", actions)
         elif act.phase == _PHASE_VERDICT_SPAWN:
             self._conclude_verify(act, False, "兜底判定 agent 出生失败", actions)
@@ -1298,6 +1302,9 @@ class GraphDriver:
         elif member is not None and member.state == "idle" and member.stop_reason == "user_pause":
             act = self._reuse_activity(nid, recon_sid)
             if act is not None:
+                # 与成员级 resume 同口径：复用的活动停在暂停等待相，须先切到出生等待相，
+                # 出生/失败回执才有相位可落
+                self._spawn_wait_phase(act)
                 actions.append(self._resume_member_action(act, recon_sid))
         elif recon_sid and member is not None and self._naturally_finished(member):
             self._replay_finished_member(nid, recon_sid, verify_side, actions)

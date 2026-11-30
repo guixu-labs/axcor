@@ -224,10 +224,12 @@ def _apply_hook_server(cfg: AppConfig, partial: dict[str, Any]) -> None:
 
 
 def _apply_reviewer_fields(cfg: AppConfig, partial: dict[str, Any]) -> None:
-    """应用 reviewer 段字段（model/timeout/thinking；task_goal 是项目字段不在此处理）。"""
+    """应用 reviewer 段字段（enabled/model/timeout/thinking；task_goal 是项目字段不在此处理）。"""
     rv = partial.get("reviewer")
     if not isinstance(rv, dict):
         return
+    if isinstance(rv.get("enabled"), bool):
+        cfg.reviewer.enabled = rv["enabled"]
     if "model" in rv:
         cfg.reviewer.model = rv["model"]
     if "timeout_seconds" in rv:

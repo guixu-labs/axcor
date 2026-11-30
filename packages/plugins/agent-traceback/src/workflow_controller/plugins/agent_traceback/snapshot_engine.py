@@ -72,9 +72,6 @@ DEFAULT_IGNORE_PATTERNS: list[str] = [
 # （无 git_ref，不可重放）。30s 既给足余量又不至于在真正卡死时长时间阻塞 workflow。
 DEFAULT_SNAPSHOT_TIMEOUT_SECONDS: float = 30.0
 
-# 单 session 检查点上限，超出滚降最早的。
-DEFAULT_MAX_CHECKPOINTS: int = 200
-
 # 内部 git 状态捕获总开关默认值（false = 完全维持旧行为，逃生舱）。
 DEFAULT_SNAPSHOT_GIT_STATE: bool = True
 # 内部 .git 镜像体积上限（MB）。0 = 不限制；超限跳过捕获，重放走降级路径。
@@ -622,7 +619,6 @@ class SnapshotEngine:
         ignore_patterns: Sequence[str] | None = None,
         snapshot_timeout_seconds: float = DEFAULT_SNAPSHOT_TIMEOUT_SECONDS,
         enabled: bool = True,
-        max_checkpoints: int = DEFAULT_MAX_CHECKPOINTS,
         snapshot_git_state: bool = DEFAULT_SNAPSHOT_GIT_STATE,
         snapshot_git_state_max_mb: int = DEFAULT_SNAPSHOT_GIT_STATE_MAX_MB,
     ) -> None:
@@ -641,7 +637,6 @@ class SnapshotEngine:
             self.ignore_patterns.append(INNER_GIT_RESERVED_PATH)
         self.snapshot_timeout = snapshot_timeout_seconds
         self.enabled = enabled
-        self.max_checkpoints = max_checkpoints
         self.snapshot_git_state = snapshot_git_state
         self.snapshot_git_state_max_mb = snapshot_git_state_max_mb
         self._lock = asyncio.Lock()
@@ -698,12 +693,24 @@ class SnapshotEngine:
         sanity（半残镜像会在此降级复制 origin 当刻 ``.git``）。
 
         空检查点（``working/`` 无文件）的 commit 不含 ``working`` tree 条目，
-        ``git archive`` 会失败——此情况视为「成功恢复空文件态」。
+        ``git archive`` 会失败——此情况视为「成功恢复空文件态」。ref 不存在
+        或快照仓损坏则返回 ``ok=False``，不与空检查点混为一谈。
         """
         if not self._ensure_repo():
             return RestoreResult(ok=False)
         dest_dir = Path(dest_dir).expanduser().resolve()
-        dest_dir.mkdir(parents=True, exist_ok=True)
+        probe = _run_sync(
+            ["git", "cat-file", "-e", f"{git_ref}^{{commit}}"],
+            cwd=self.snapshot_dir,
+            timeout=5.0,
+        )
+        if probe.returncode != 0:
+            logger.warning(
+                "snapshot restore: ref %s not found: %s", git_ref, probe.stderr.strip()[:200]
+            )
+            return RestoreResult(ok=False)
+        if not self._clear_restore_dest(dest_dir):
+            return RestoreResult(ok=False)
         # 空检查点：tree 不含 working 条目 → 视为空文件态恢复成功
         ls = _run_sync(
             ["git", "ls-tree", git_ref, "--", "working"],
@@ -731,6 +738,17 @@ class SnapshotEngine:
         except OSError as exc:
             logger.warning("snapshot restore failed: %s", exc)
             return RestoreResult(ok=False)
+
+    def _clear_restore_dest(self, dest_dir: Path) -> bool:
+        """解包前清空 dest_dir（复用目录不残留旧文件）；dest 是项目/快照仓本体或其祖先时拒绝。"""
+        for guarded in (self.project_dir, self.snapshot_dir):
+            if dest_dir == guarded or guarded.is_relative_to(dest_dir):
+                logger.warning("snapshot restore: refusing to clear dest %s", dest_dir)
+                return False
+        if dest_dir.exists():
+            shutil.rmtree(dest_dir)
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        return True
 
     def list_files(self, git_ref: str, subpath: str = "") -> list[dict[str, Any]]:
         """列出某检查点 git_ref 下 ``working/<subpath>`` 的直接子项。

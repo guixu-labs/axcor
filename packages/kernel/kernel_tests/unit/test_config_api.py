@@ -271,6 +271,20 @@ def test_update_config_persists_hook_server_enabled(tmp_path, enabled):
     assert not hasattr(AppConfig.from_yaml(config_path).hook_server, "port")
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+def test_update_config_persists_reviewer_enabled(tmp_path, enabled):
+    """全局 reviewer.enabled 是 get_config_dict 暴露的字段，update_config 必须能改并落盘。"""
+    config_path = tmp_path / "workflow-controller-config.yaml"
+    cfg = AppConfig()
+    cfg.reviewer.enabled = not enabled
+    api = ConfigAPI(_orch(cfg), config_path)
+
+    updated = api.update_config({"reviewer": {"enabled": enabled}})
+
+    assert updated["reviewer"]["enabled"] is enabled
+    assert AppConfig.from_yaml(config_path).reviewer.enabled is enabled
+
+
 # ── watchdog 配置：闭合模型，仅检测字段、仅全局 ─────────────────────────────
 
 

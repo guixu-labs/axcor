@@ -14,13 +14,18 @@
 
 from __future__ import annotations
 
+import contextlib
 import ipaddress
 import json
+import logging
+import shutil
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+logger = logging.getLogger(__name__)
 
 
 class HookConfigGenerator:
@@ -74,9 +79,7 @@ class HookConfigGenerator:
         settings = self.generate_settings()
         settings_file.parent.mkdir(parents=True, exist_ok=True)
 
-        existing: dict[str, Any] = {}
-        if settings_file.exists():
-            existing = json.loads(settings_file.read_text())
+        existing = _load_existing_settings(settings_file)
 
         managed_paths = _managed_hook_paths(settings["hooks"])
         hooks = existing.get("hooks")
@@ -91,6 +94,27 @@ class HookConfigGenerator:
             ] + generated
         existing["hooks"] = hooks
         settings_file.write_text(json.dumps(existing, indent=2))
+
+
+def _load_existing_settings(settings_file: Path) -> dict[str, Any]:
+    """读现有 settings.json；空文件 / 非对象 / 解析失败时备份为 .bak 并返回空 dict。"""
+    if not settings_file.exists():
+        return {}
+    try:
+        existing = json.loads(settings_file.read_text())
+    except (OSError, ValueError):
+        existing = None
+    if isinstance(existing, dict):
+        return existing
+    backup = settings_file.with_name(settings_file.name + ".bak")
+    with contextlib.suppress(OSError):
+        shutil.copy2(settings_file, backup)
+    logger.warning(
+        "hooks: %s unreadable, backed up to %s and rewritten from scratch",
+        settings_file,
+        backup,
+    )
+    return {}
 
 
 def _managed_hook_paths(hooks: dict[str, Any]) -> frozenset[str]:

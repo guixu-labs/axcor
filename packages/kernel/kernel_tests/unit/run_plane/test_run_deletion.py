@@ -310,6 +310,18 @@ class TestWorkflowDelete:
         assert not root.exists()  # run 根整体删除（program/export）
         assert (work / "artifact.txt").read_text(encoding="utf-8") == "产物"  # work_dir 零触碰
 
+    async def test_malformed_run_id_refuses_delete(self, tmp_path):
+        """非铸造格式或逃出 runs 根的 run_id 整体拒绝：账面与磁盘都不碰。"""
+        h = Harness(tmp_path)
+        victim = tmp_path / "victim"
+        victim.mkdir()
+        (victim / "keep.txt").write_text("x", encoding="utf-8")
+
+        for bad_id in ("../../victim", str(victim), "../" + "a" * 12, "A" * 12):
+            await h.coord.delete_run(bad_id)
+
+        assert (victim / "keep.txt").exists()
+
 
 # ── pool 纯内存驱逐 ────────────────────────────────────────────────
 

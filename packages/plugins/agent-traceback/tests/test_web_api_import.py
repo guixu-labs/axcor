@@ -64,6 +64,7 @@ class _StubPlugin:
     def __init__(self, result: dict[str, Any] | None = None) -> None:
         self.calls: list[dict[str, Any]] = []
         self.traceback_calls: list[dict[str, Any]] = []
+        self.extra: dict[str, Any] = {"reconstruct": {"enabled": True}}
         self._result = result or {
             "ok": True,
             "session_id": "stub_session_001",
@@ -74,8 +75,12 @@ class _StubPlugin:
     def config(self) -> Any:
         class _C:
             name = "agent_traceback"
+            extra = self.extra
 
         return _C()
+
+    def cfg(self, key: str, default: Any = None) -> Any:
+        return self.extra.get(key, default)
 
     async def import_session(
         self,
@@ -196,6 +201,7 @@ class TestImportSessionRoute:
                 json={
                     "db_path": "/tmp/cannbot.db",
                     "target_cwd": "/tmp/target",
+                    "confirm": True,
                 },
             )
         data = r.json()
@@ -239,6 +245,7 @@ class TestImportSessionRoute:
                 json={
                     "db_path": "/tmp/cannbot.db",
                     "target_cwd": str(target),
+                    "confirm": True,
                 },
             )
         data = r.json()
@@ -264,7 +271,7 @@ class TestImportSessionRoute:
         # 不 monkeypatch：瞬态判定生效，登记被卫生谓词拒绝
         target = tmp_path / "target"
         target.mkdir()
-        payload = {"db_path": "/tmp/cannbot.db", "target_cwd": str(target)}
+        payload = {"db_path": "/tmp/cannbot.db", "target_cwd": str(target), "confirm": True}
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             r = await client.post("/api/sessions/import-db", json=payload)
         assert r.status_code == 200
@@ -272,6 +279,64 @@ class TestImportSessionRoute:
         # 重建本身成功，但 recent_dirs.json 不落盘（登记被卫生谓词拒绝）
         assert not (tmp_path / "recent_dirs.json").exists()
         assert str(target) not in api_obj.config.get_recent_dirs()
+
+
+class TestImportDbPreconditions:
+    """导入会重放录制的 mutating 命令：回环客户端、显式 confirm、reconstruct.enabled 三道前置。"""
+
+    @pytest.mark.asyncio
+    async def test_rejects_without_explicit_confirm(self, stub_orch_with_plugin):
+        orch, plugin = stub_orch_with_plugin
+        from fastapi import FastAPI
+        from httpx import ASGITransport, AsyncClient
+
+        app = FastAPI()
+        app.include_router(build_router(_plugin_finder(orch)))
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            r = await client.post(
+                "/api/sessions/import-db",
+                json={"db_path": "/tmp/x.db", "target_cwd": "/tmp/x", "confirm": "yes"},
+            )
+        assert r.status_code == 200
+        assert r.json()["ok"] is False
+        assert "confirm" in r.json()["error"]
+        assert plugin.calls == []
+
+    @pytest.mark.asyncio
+    async def test_rejects_non_loopback_client(self, stub_orch_with_plugin):
+        orch, plugin = stub_orch_with_plugin
+        from fastapi import FastAPI
+        from httpx import ASGITransport, AsyncClient
+
+        app = FastAPI()
+        app.include_router(build_router(_plugin_finder(orch)))
+        transport = ASGITransport(app=app, client=("10.0.0.9", 4321))
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            r = await client.post(
+                "/api/sessions/import-db",
+                json={"db_path": "/tmp/x.db", "target_cwd": "/tmp/x", "confirm": True},
+            )
+        assert r.status_code == 403
+        assert plugin.calls == []
+
+    @pytest.mark.asyncio
+    async def test_rejects_when_reconstruct_disabled(self, stub_orch_with_plugin):
+        orch, plugin = stub_orch_with_plugin
+        from fastapi import FastAPI
+        from httpx import ASGITransport, AsyncClient
+
+        plugin.extra["reconstruct"] = {"enabled": False}
+        app = FastAPI()
+        app.include_router(build_router(_plugin_finder(orch)))
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            r = await client.post(
+                "/api/sessions/import-db",
+                json={"db_path": "/tmp/x.db", "target_cwd": "/tmp/x", "confirm": True},
+            )
+        assert r.status_code == 200
+        assert r.json()["ok"] is False
+        assert "disabled" in r.json()["error"]
+        assert plugin.calls == []
 
 
 @pytest.mark.parametrize("cli_wrapper", ["cpx", ""])

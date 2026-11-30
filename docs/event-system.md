@@ -325,7 +325,7 @@ CREATE TABLE IF NOT EXISTS events (
 纯代理 EventStoreRouter，提供两个方法供 SSE 和内核 HTTP API（`api/http/routes`）调用：
 
 - `get_since(last_ts, session_id="")` → `(new_ts, list[EventInfo])`：timestamp 高水位增量查询
-- `get_recent(limit=50)` → `list[EventInfo]`：跨库最近 N 条
+- `get_recent(limit=50)` → `list[EventInfo]`：跨库最近 N 条（SQL `ORDER BY id DESC LIMIT` 取尾部后反转，不读全表）
 
 `EventInfo`（event_api.py:15）是 Event 的扁平化 dataclass，`event_type` 是字符串（非 enum），`rowid` 字段保留但始终为 0（多 db 路由后无意义）。
 

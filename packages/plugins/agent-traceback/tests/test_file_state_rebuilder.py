@@ -565,6 +565,24 @@ class TestReplay:
         assert (target / "rel" / "a.txt").read_text() == "rel"
 
     @staticmethod
+    def test_replay_never_writes_outside_target_cwd(tmp_path: Path):
+        """argsJson 的 filePath 属外部数据：绝对路径 / `..` 越界一律跳过，不写到 target_cwd 之外。"""
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        target, rebuilder = _rebuilder_under(tmp_path, origin_cwd="/workspace/orig")
+        tl = [
+            _make_raw_tool_entry(
+                1, "write", {"file_path": str(outside / "abs.txt"), "content": "x"}, "c1"
+            ),
+            _make_raw_tool_entry(
+                2, "write", {"file_path": "../outside/rel.txt", "content": "x"}, "c2"
+            ),
+        ]
+        rebuilder.replay(tl)
+        assert list(outside.iterdir()) == []
+        assert not list(target.rglob("*.txt"))
+
+    @staticmethod
     def test_bash_mkdir_file_op_replays(tmp_path: Path):
         """git_and_file_ops 模式：mkdir 重放（§4.2.2）。"""
         target, rebuilder = _rebuilder_under(

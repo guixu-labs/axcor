@@ -30,10 +30,15 @@ _NEGATED_PASS_LINE_RE = re.compile(
     re.IGNORECASE,
 )
 
-# 三级判定关键词：子串匹配，负面词优先——「不通过」含「通过」、「failed」
-# 含「pass」等重叠必须先查负面。
-_VERDICT_NEG = ("fail", "failed", "失败", "不通过", "未通过", "拒绝")
-_VERDICT_POS = ("pass", "通过", "已验证", "验收通过")
+# 三级判定关键词：英文按词边界（password 不命中 pass、failures 与 failed 同为负面），
+# 中文子串——「不通过」含「通过」，负面词优先。
+_VERDICT_NEG_RE = re.compile(r"\bfail(?:ed|s|ure|ures)?\b|失败|不通过|未通过|拒绝", re.IGNORECASE)
+_VERDICT_POS_RE = re.compile(r"\bpass(?:ed|es)?\b|通过|已验证", re.IGNORECASE)
+# 「0 failed」这类对失败的否定不是负面结论：命中时一级不判定，放行到二级整行 verdict
+_ZERO_FAILURE_RE = re.compile(
+    r"\b0\s*failed\b|\bfailed\s*[:=]?\s*0\b|\bno\s+failures?\b|\bzero\s+failures?\b|0\s*个?\s*失败",
+    re.IGNORECASE,
+)
 
 
 def parse_verifier_verdict(text: str) -> bool:
@@ -59,14 +64,20 @@ def parse_verifier_verdict(text: str) -> bool:
 
 
 def judge_verdict_last_line(text: str) -> bool | None:
-    """一级判定：最后一个非空行关键词子串匹配，命中返回 bool，未命中 None。"""
+    """一级判定：最后一个非空行按词边界匹配关键词，命中返回 bool，未命中 None。
+
+    负面词命中但整行只是「0 failed」这类零失败表述时不判定，交给二级。
+    """
     lines = [line.strip() for line in (text or "").strip().splitlines() if line.strip()]
     if not lines:
         return None
-    last = lines[-1].lower()
-    if any(w in last for w in _VERDICT_NEG):
+    last = lines[-1]
+    if _VERDICT_NEG_RE.search(last):
+        zero = _ZERO_FAILURE_RE.search(last)
+        if zero and not _VERDICT_NEG_RE.search(last[: zero.start()] + last[zero.end() :]):
+            return None
         return False
-    if any(w in last for w in _VERDICT_POS):
+    if _VERDICT_POS_RE.search(last):
         return True
     return None
 

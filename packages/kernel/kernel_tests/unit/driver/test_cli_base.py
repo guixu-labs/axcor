@@ -50,3 +50,26 @@ def test_stderr_error_line_matches_explicit_markers(line: str) -> None:
 )
 def test_stderr_error_line_ignores_plain_error_word(line: str) -> None:
     assert not is_stderr_error_line(line)
+
+
+@pytest.mark.asyncio
+async def test_drain_stderr_survives_line_over_readline_limit() -> None:
+    """单行超 64KB 不再中断 drain：后续行照常送达，子进程不会阻塞在写满的 stderr 管道。"""
+    from types import SimpleNamespace
+
+    from workflow_controller.driver.cli_base import drain_proc_stderr
+
+    class _ChunkReader:
+        def __init__(self) -> None:
+            self._chunks = iter([b"x" * 70000, b"\nsecond line\n"])
+
+        async def read(self, n: int) -> bytes:
+            try:
+                return next(self._chunks)
+            except StopIteration:
+                return b""
+
+    lines: list[str] = []
+    await drain_proc_stderr(SimpleNamespace(stderr=_ChunkReader()), lines.append)
+
+    assert lines == ["x" * 70000, "second line"]

@@ -46,6 +46,33 @@ def test_cmd_run_reports_hook_startup_failure_as_json(tmp_path: Path, monkeypatc
     start.assert_awaited_once()
 
 
+def test_cmd_run_shuts_down_inside_the_run_event_loop(tmp_path: Path, monkeypatch) -> None:
+    """run 与 shutdown 必须同一事件循环；shutdown 异常只留痕，不改退出码。"""
+    import asyncio
+
+    from workflow_controller.__main__ import cli
+    from workflow_controller.headless import HeadlessRunner
+
+    monkeypatch.chdir(tmp_path)
+    loops: list = []
+
+    async def fake_run(self) -> None:
+        loops.append(asyncio.get_running_loop())
+
+    async def fake_shutdown(self) -> None:
+        loops.append(asyncio.get_running_loop())
+        raise RuntimeError("loop-bound teardown failed")
+
+    monkeypatch.setattr(HeadlessRunner, "run", fake_run)
+    monkeypatch.setattr(HeadlessRunner, "shutdown", fake_shutdown)
+
+    result = CliRunner().invoke(cli, ["run", "--headless", "--settings-dir", str(tmp_path)])
+
+    assert result.exit_code == 0, result.output
+    assert len(loops) == 2 and loops[0] is loops[1]
+    assert "loop-bound teardown failed" in result.output
+
+
 def test_configure_logging_unblocks_disabled_logger(tmp_path: Path) -> None:
     """uvicorn 启动跑 dictConfig(disable_existing_loggers=True)，会把 workflow_controller
     logger 的 ``.disabled`` 置 True。configure_logging 必须清掉它——否则 web

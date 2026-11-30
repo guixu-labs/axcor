@@ -91,7 +91,8 @@ packages/plugins/agent-traceback/src/workflow_controller/plugins/agent_traceback
 ### 2.2 从 cannbot db 重建会话
 
 ```
-POST /api/sessions/import-db {db_path, target_cwd}
+POST /api/sessions/import-db {db_path, target_cwd, confirm: true}
+  ↓ 前置：仅回环客户端（非回环 IP → 403）；缺 confirm → {ok:false}；reconstruct.enabled=false → {ok:false}
   ↓ plugin.import_session → ReconstructOrchestrator.import_session
   ↓   0. CannbotDbReader.validate + read_session + read_timeline + read_bridges
   ↓        └─ framework 校验（opencode / claude-code-proxy，见 §4.8.1 方言归一化）
@@ -179,7 +180,7 @@ if sub_agent_id in str((part.get("state") or {}).get("output", "")):
 | `on_session_complete` | loop 完成回调 | 是 | 否（best-effort） | 落 `status=error`，不阻塞 loop |
 | `on_session_delete` | event_router 删除回调 | **否** | — | try/except 回退，绝不抛 |
 | `run_traceback` | web API `POST /traceback` | 是 | 起 fork session 后即返回 | 失败返回 `{ok:false, error}` |
-| `import_session` | web API `POST /import-db` | 是 | 同步走完后返回 | 失败返回 `{ok:false, error}` |
+| `import_session` | web API `POST /import-db`（仅回环客户端、须 `confirm:true`、`reconstruct.enabled` 开着；`reconstruction.log` 创建即 0600） | 是 | 同步走完后返回 | 失败返回 `{ok:false, error}` |
 
 注意 `on_subagent_start` 是 `await`，**不是 fire-and-forget**——driver 端 poller/解析逻辑在等这个 await 返回前不会继续推进，worker 子进程的 stdout 管道会被背压暂停。于是 `engine.snapshot(...)` 有窗口把文件态冻结在「subagent X 真正动手写之前」。
 
@@ -292,6 +293,8 @@ def restore(self, git_ref: str, dest_dir: Path) -> bool:
 ```
 
 用管道 `git archive | tar -x` 而不是 `git checkout`：**不污染快照仓的工作树**，直接抽出某 ref 的整树到任意 dest_dir。`--strip-components=1` 剥掉 `working/` 前缀。空检查点回退（`snapshot_engine.py:510-516`）是实时/重建共享 fix：首个 `subagent_start` 前若无 write，commit 不含 `working` tree 条目 → `git archive` 会失败，此情况视为「成功恢复空文件态」返回 True。
+
+ref 本身先用 `git cat-file -e <ref>^{commit}` 校验：ref 不存在或快照仓损坏返回 `ok=False`，不得与「空检查点」混为同一成功分支（否则重放会从空目录静默开始）。`dest_dir` 解包前先清空（目录不保留则 rmtree 后重建），与 docstring 一致——复用目录不残留上一次的旧文件。
 
 #### 预览（`list_files` / `read_file`）
 
@@ -411,7 +414,7 @@ self._plugin.register_fork_root(session.id, str(fork_root))  # 清理责任移�
 | POST | `/api/sessions/{sid}/traceback` | 发起重放，body `{checkpoint_id, runtime?}` |
 | GET | `/api/sessions/{sid}/checkpoints/{cpid}/files` | 列某检查点文件态直接子项（`?path=<sub>` 下钻） |
 | GET | `/api/sessions/{sid}/checkpoints/{cpid}/file` | 读某检查点单文件内容（`?path=<rel>`） |
-| POST | `/api/sessions/import-db` | 从 cannbot db 重建，body `{db_path, target_cwd}` |
+| POST | `/api/sessions/import-db` | 从 cannbot db 重建，body `{db_path, target_cwd, confirm: true}`；仅回环客户端，`reconstruct.enabled: false` 时拒绝 |
 
 **插件 reload 友好**（`web_api.py`）：路由在 app 启动时注册一次，闭包持有**按名解析插件的回调**（`PluginServices.plugin_by_name`）而非插件实例。每个请求经该回调解析当前已加载的 `agent_traceback` 实例——Settings 页 runtime `reload_plugin`（卸载旧、装入新）后，API 端点仍然落到**活跃**实例，不会指向已卸载的实例。
 
@@ -486,6 +489,8 @@ self._plugin.register_fork_root(session.id, str(fork_root))  # 清理责任移�
 **重放 = 逐字节回放 `argsJson`，非 LLM 重生成**（保真的根基）。`write` 的 `content`、`edit` 的 `oldString`/`newString` 都是 db 里原样录制的完整文本，重放时直接写盘——不经过任何 LLM。因此 `write`/`edit` 产出的文件与原始 session **逐字节一致**。
 
 `_apply_write`（`file_state_rebuilder.py:247-256`）用 `write_bytes(content.encode("utf-8"))` 而非 `write_text`——不转码、不加尾换行，逐字节一致（含中文「hello\n世界」等）。`_apply_edit`（`:258-286`）精确匹配替换；oldString 不匹配 best-effort 跳过 + warning。
+
+**路径重写只产出 `target_cwd` 内的路径**（`_rewrite_path`）：`argsJson` 的 `filePath` / `workdir` 属外部数据，绝对路径或 `..` 都可能逃出重建目录。解析后不在 `target_cwd` 内的目标一律跳过并记 warning（write/edit 不落盘、子进程 cwd 回退 `target_cwd`），重放永远不会写到 `target_cwd` 之外。
 
 **参数键双方言 + `multi_edit`**：`_apply_write`/`_apply_edit` 对 opencode 的 camelCase（`filePath`/`oldString`/`newString`）与 Claude Code 原生 snake_case（`file_path`/`old_string`/`new_string`）都接受——cpx 方言录制的参数键是后者。`MultiEdit`（Claude Code 同文件多组替换，归一化为 `multi_edit`）由 `_apply_multi_edit` 按序逐条精确匹配应用，任一条不匹配 best-effort 跳过该条 + warning，其余条继续。每条 edit 按 Claude 语义读 `replace_all`：缺省/false 仅替换首处匹配，true 全替换——区别于 `_apply_edit` 恒全替换（后者对齐 opencode Edit 的 replaceAll 语义）。
 
@@ -622,8 +627,8 @@ version: 0.1.0
 enabled: false                 # 设为 true 才会触发 on_subagent_start 快照
 snapshot_dir: .opsbot/snapshots # 相对 project_dir
 ignore: []                     # 留空则用 DEFAULT_IGNORE_PATTERNS
-max_checkpoints: 200           # 单 session 检查点上限，超出滚降最早的
 snapshot_timeout_seconds: 30.0  # 单次快照硬超时（须远大于 git 本身耗时）
+# 检查点不自动清理：每个 session 的检查点持续累积，释放磁盘由用户删除 session（级联清快照仓）。
 
 # ── 从 cannbot session db 文件重建会话 ──
 reconstruct:

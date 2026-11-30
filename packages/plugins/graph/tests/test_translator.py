@@ -208,6 +208,31 @@ class TestTranslateProgram:
             translator.translate_program(p)
 
     @staticmethod
+    def test_numeric_fields_are_normalized_and_bounded(tmp_path):
+        """max_parallel / rollback_budget 翻译期转 int 并校验下界；显式 0 的 rollback_budget 不被改成 2。"""
+
+        def _program(**extra):
+            p = _write_yaml(
+                tmp_path,
+                {
+                    "workflow": "w",
+                    "nodes": [{"id": "a", "task_type": "bash", "command": "true"}],
+                    **extra,
+                },
+            )
+            return translator.translate_program(p)
+
+        program = _program(max_parallel="3", rollback_budget="0")
+        assert (program.max_parallel, program.rollback_budget) == (3, 0)
+        assert (_program().max_parallel, _program().rollback_budget) == (2, 2)
+        with pytest.raises(ValueError, match="max_parallel must be an integer >= 1"):
+            _program(max_parallel=0)
+        with pytest.raises(ValueError, match="max_parallel must be an integer >= 1"):
+            _program(max_parallel="two")
+        with pytest.raises(ValueError, match="rollback_budget must be an integer >= 0"):
+            _program(rollback_budget=-1)
+
+    @staticmethod
     def test_on_exhaust_out_of_vocab_rejected(tmp_path):
         p = _write_yaml(
             tmp_path,

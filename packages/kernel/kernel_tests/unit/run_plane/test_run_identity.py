@@ -502,6 +502,36 @@ class TestImplicitMint:
         assert cfg["name"] == "会话-1"
         assert await store.list_session_ids(run_id) == ["sess-1"]
 
+    async def test_mint_implicit_roster_upsert_keeps_unlisted_columns(self, tmp_path):
+        """名册行已在账：铸号时的名册写只更新传入列，不把 last_stop_reason 清回 NULL。"""
+        import sqlite3
+
+        from workflow_controller.store.event_store import EventStore
+
+        db_path = tmp_path / "events.db"
+        roster = {
+            "id": "sess-1",
+            "name": "会话-1",
+            "role": "worker",
+            "state": "idle",
+            "loop_status": "yes",
+            "config_json": '{"name": "会话-1", "run_id": null}',
+            "created_at": "2026-09-10T10:00:00",
+            "last_activity": "2026-09-10T10:00:00",
+        }
+        await EventStore(db_path).upsert_roster({**roster, "last_stop_reason": "auth_switch"})
+        store = RunStore(db_path)
+
+        await store.mint_implicit(
+            session_id="sess-1", role="worker", label="会话-1", roster=dict(roster)
+        )
+
+        with sqlite3.connect(db_path) as conn:
+            row = conn.execute(
+                "SELECT last_stop_reason, name FROM sessions WHERE id = 'sess-1'"
+            ).fetchone()
+        assert row == ("auth_switch", "会话-1")
+
     async def test_discard_affiliation_cleans_memberless_implicit_run(self, tmp_path):
         """回滚清理：归属行删除，无成员的隐式 run 连行清（不留孤儿账面行）。"""
         store = RunStore(tmp_path / "events.db")
@@ -1111,6 +1141,22 @@ def _runs_row_count(tmp_path) -> int:
         if has is None:
             return 0
         return conn.execute("SELECT COUNT(*) FROM runs").fetchone()[0]
+
+
+class TestRosterPersistence:
+    """名册字段跨重启回填。"""
+
+    async def test_stop_reason_survives_restart(self, orch, tmp_path, monkeypatch):
+        """last_stop_reason 随名册持久化：auth_switch 停止的 session 重启后不再回落 user_stop。"""
+        _fake_activate(orch, monkeypatch)
+        session = await orch.start_session_with_config(SessionConfig(name="n", cwd=str(tmp_path)))
+        session.last_stop_reason = "auth_switch"
+        await orch.pool.persist(session)
+
+        rebooted = _boot_orch(tmp_path)
+        rebooted.pool.load_sessions()
+
+        assert rebooted.pool.get(session.id).last_stop_reason == "auth_switch"
 
 
 class TestAffiliationRecovery:

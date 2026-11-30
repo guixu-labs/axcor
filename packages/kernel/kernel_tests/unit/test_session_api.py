@@ -655,6 +655,17 @@ def test_delete_preserves_undeclared_files(tmp_path):
     assert (tmp_path / "README.md").exists()
 
 
+def test_delete_refuses_artifact_resolving_to_cwd(tmp_path):
+    """`.` / `docs/..` 这类解析回 cwd 本身的产物不删——否则整个项目目录被 rmtree。"""
+    (tmp_path / "spec.md").write_text("spec", encoding="utf-8")
+    (tmp_path / "docs").mkdir()
+    stages = [{"name": "a", "artifact": "."}, {"name": "b", "artifact": "docs/.."}]
+    orch, _pool, _er = _orch_for_delete(str(tmp_path), stages)
+    asyncio.run(SessionAPI(orch, None).delete("s1"))
+    assert (tmp_path / "spec.md").exists()
+    assert (tmp_path / "docs").exists()
+
+
 def test_delete_no_stages_cleans_nothing(tmp_path):
     """没声明 stages 的 session → delete 不碰磁盘(只 stop/remove/清 events)。"""
     (tmp_path / "spec.md").write_text("spec", encoding="utf-8")

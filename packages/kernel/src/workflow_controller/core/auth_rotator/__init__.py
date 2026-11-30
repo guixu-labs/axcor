@@ -53,6 +53,7 @@ from workflow_controller.core.auth_rotator.persistence import (
     KeyStatus,
     ProviderValidation,
     ValidationStatus,
+    key_fingerprint,
 )
 
 logger = logging.getLogger(__name__)
@@ -1767,7 +1768,7 @@ class AuthRotator:
                 and provider.model_catalog_path == pk.model_catalog_path
             )
             slot_unused = index not in used_old
-            same_key = provider.key == pk.key
+            same_key = provider.effective_key_fingerprint() == key_fingerprint(pk.key)
             position_or_shape = index == position or same_shape
             if slot_unused and same_key and position_or_shape:
                 used_old.add(index)
@@ -1781,6 +1782,8 @@ class AuthRotator:
         kind_url: str | None,
     ) -> AuthProvider:
         """把 settings.conf 条目合并进匹配到的旧 provider，保留探测 kind 缓存语义。"""
+        # 明文 key 只在 settings.conf：落盘恢复的 provider 先回填 key，配置指纹才与持久化时一致
+        existing.key = pk.key
         old_fingerprint = self._provider_fingerprint(existing)
         worker_fingerprint_current = existing.worker_validation.fingerprint == old_fingerprint
         reviewer_fingerprint_current = existing.reviewer_validation.fingerprint == old_fingerprint

@@ -26,7 +26,6 @@ from workflow_controller.plugins.agent_traceback.plugin import AgentTracebackPlu
 
 _DEFAULT_EXTRA: dict[str, Any] = {
     "snapshot_timeout_seconds": 10.0,
-    "max_checkpoints": 200,
     "snapshot_dir": ".workflow-controller/snapshots",
     "ignore": [],
 }

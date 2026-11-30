@@ -29,9 +29,9 @@ from workflow_controller.driver.claude_cli import (
     _build_args,
     _cli_line_to_events,
     _log_stderr_line,
-    _split_lines,
     ensure_workspace_trusted,
 )
+from workflow_controller.driver.cli_base import iter_reader_lines
 from workflow_controller.driver.factory import create_driver
 from workflow_controller.session.events import EventType
 
@@ -855,7 +855,7 @@ class TestToolEventAlignment:
 
 
 class TestSplitLines:
-    """_split_lines 分块切行：跨 chunk 长行、单 chunk 多行、EOF 无换行尾串。
+    """iter_reader_lines 分块切行：跨 chunk 长行、单 chunk 多行、EOF 无换行尾串。
     用假 StreamReader（async read）覆盖 stdout/stderr 相同循环的边界。
     """
 
@@ -871,7 +871,7 @@ class TestSplitLines:
                 except StopIteration:
                     return b""
 
-        return [line async for line in _split_lines(_ChunkReader())]
+        return [line async for line in iter_reader_lines(_ChunkReader())]
 
     async def test_long_line_spanning_chunks(self) -> None:
         # 单行 JSON > 64KB，换行符出现在第二个 chunk 内——

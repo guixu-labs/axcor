@@ -89,7 +89,7 @@ RunView 的恢复请求走 `POST /api/v1/runs/{run_id}/resume`。驱动在下一
 
 | 节点状态 | 成员事实 | 行为 | session 结果 |
 | --- | --- | --- | --- |
-| `stopped` | 原执行/验收成员仍 `running`，或 `idle + user_pause` | 恢复等待活动；必要时发 `RestartSession(RESUME_IF_PAUSED)` | 复用原 session |
+| `stopped` | 原执行/验收成员仍 `running`，或 `idle + user_pause` | 恢复等待活动；必要时发 `RestartSession(RESUME_IF_PAUSED)`——`idle + user_pause` 分支先把活动相位切到出生等待再发动作，出生回执才有相位可落、挂上成员定时器 | 复用原 session |
 | `stopped` | 成员在记录中但运行时暂时不在池中 | 发恢复动作，等待重新挂载 | 仍复用原 session |
 | `stopped` | 没有成员、成员已终态，或 bash 已被终止 | 清理节点成员字段并回到 `pending` | 新建 session/进程 |
 | `failed` / `skipped` | 任意 | 清理执行和验收成员，回到 `pending` | 新建 session/进程 |

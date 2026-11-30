@@ -178,12 +178,21 @@ def cmd_run(
         settings_dir=settings_dir,
         hook_port=hook_port,
     )
+
+    async def run_and_shutdown() -> None:
+        # run 与 shutdown 必须同一事件循环：runtime task / HookServer / bus 都绑定在创建它们的循环上
+        try:
+            await runner.run()
+        finally:
+            try:
+                await runner.shutdown()
+            except Exception as exc:  # 收尾异常只留痕，不掩盖 run() 的退出码
+                click.echo(json.dumps({"event": "error", "msg": f"shutdown failed: {exc}"}))
+
     try:
-        asyncio.run(runner.run())
+        asyncio.run(run_and_shutdown())
     except BootExitError as exc:
         raise click.exceptions.Exit(exc.exit_code) from None
-    finally:
-        asyncio.run(runner.shutdown())
 
 
 @cli.command("web")

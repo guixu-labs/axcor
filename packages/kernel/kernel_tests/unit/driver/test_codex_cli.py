@@ -893,18 +893,13 @@ async def test_drain_stderr_downgrades_known_and_unknown_noise(caplog):
     """Hook trust、cpx 状态、stdin 提示与普通文本都降级为 debug。"""
 
     class FakeStderr:
-        """逐行输出预设 stderr。"""
+        """StreamReader 形态的 stderr：每个预设行一个 chunk，读空返回 b""。"""
 
         def __init__(self, lines: list[str]):
-            self.lines = lines
+            self._chunks = [line.encode() + b"\n" for line in lines]
 
-        def __aiter__(self):
-            return self
-
-        async def __anext__(self):
-            if self.lines:
-                return self.lines.pop(0).encode()
-            raise StopAsyncIteration
+        async def read(self, _n: int) -> bytes:
+            return self._chunks.pop(0) if self._chunks else b""
 
     hook_warning = (
         "`--dangerously-bypass-hook-trust` is enabled. Enabled hooks may run "
@@ -1223,19 +1218,13 @@ class _FakeCodexOpenOut:
 
 
 class _FakeCodexErr:
+    """StreamReader 形态的 stderr：每个预设行一个 chunk，读空返回 b""。"""
+
     def __init__(self, lines: list[bytes]) -> None:
-        self._lines = list(lines)
-        self._index = 0
+        self._chunks = list(lines)
 
-    def __aiter__(self) -> _FakeCodexErr:
-        return self
-
-    async def __anext__(self) -> bytes:
-        if self._index >= len(self._lines):
-            raise StopAsyncIteration
-        line = self._lines[self._index]
-        self._index += 1
-        return line
+    async def read(self, _n: int = -1) -> bytes:
+        return self._chunks.pop(0) if self._chunks else b""
 
 
 class _FakeCodexProc:

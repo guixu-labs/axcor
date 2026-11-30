@@ -215,13 +215,27 @@ def translate_program(
         config=config,
         dag=dag,
         variables=_merge_variables(config, variables),
-        max_parallel=config.get("max_parallel", 2),
-        rollback_budget=int(config.get("rollback_budget", 2) or 2),
+        max_parallel=_int_field(config, "max_parallel", 2, minimum=1),
+        rollback_budget=_int_field(config, "rollback_budget", 2, minimum=0),
         agents_dir=_resolve_agents_dir(
             config.get("agents_dir"),
             agents_dir_base or yaml_path.parent,
         ),
     )
+
+
+def _int_field(config: dict[str, Any], key: str, default: int, *, minimum: int) -> int:
+    """翻译期把数值配置归一为 int 并校验下界：缺省 / None 取 default，非法值报错不进调度。"""
+    raw = config.get(key)
+    if raw is None or raw == "":
+        return default
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        value = -1
+    if value < minimum:
+        raise ValueError(f"{key} must be an integer >= {minimum}, got {raw!r}")
+    return value
 
 
 def _merge_variables(

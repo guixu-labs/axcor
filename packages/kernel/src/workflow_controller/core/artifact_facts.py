@@ -121,6 +121,9 @@ def _expand_braces(token: str) -> list[str]:
 _STUB_MAX_BYTES = 32
 _STUB_TOKENS = {"placeholder", "todo", "tbd", "wip", "stub", "占位", "待补充"}
 
+# 占位判定只对小文件读正文；超过该体积直接判「有内容」，不把 worker 叙述里的大文件读进内存
+_BODY_READ_MAX_BYTES = 64 * 1024
+
 
 def _looks_like_path(tok: str) -> bool:
     """True if a backtick-quoted span looks like a file/dir path."""
@@ -162,6 +165,8 @@ def _classify(full: Path) -> str:
     if full.is_dir():
         return "✓ 目录"
     size = full.stat().st_size
+    if size > _BODY_READ_MAX_BYTES:
+        return f"✓ 有内容 ({size}B)"
     try:
         body = full.read_text(encoding="utf-8", errors="ignore").strip().lower()
     except OSError:
@@ -171,18 +176,26 @@ def _classify(full: Path) -> str:
     return f"✓ 有内容 ({size}B)"
 
 
+def _resolve_within(root: Path, candidate: Path) -> Path | None:
+    """candidate 解析后仍落在 root 内返回解析路径，否则 None（worker 自述路径不可信）。"""
+    resolved = candidate.resolve()
+    return resolved if resolved.is_relative_to(root) else None
+
+
 def _classify_with_parent(rel: str, sandbox_root: Path) -> str:
     """Like _classify, but if sandbox_root/rel doesn't exist, also check
     sandbox_root.parent (project dir). Files like workflows/op-dev.yaml
     live one level above the graph work_dir; without this fallback the
     truth table marks them "缺失" and the reviewer LLM blocks the worker
-    on a false positive.
+    on a false positive. A path that resolves outside both roots is "缺失".
     """
-    full = sandbox_root / rel
-    if full.exists():
+    root = sandbox_root.resolve()
+    full = _resolve_within(root, root / rel)
+    if full is not None and full.exists():
         return _classify(full)
-    parent = sandbox_root.parent / rel
-    if parent.exists():
+    project = root.parent
+    parent = _resolve_within(project, project / rel)
+    if parent is not None and parent.exists():
         # 父目录回退同样要过占位/空壳检测——0B 或 TODO 占位产物若被
         # 一律报告成"存在"，reviewer 会据此放过未完成产物。
         return f"{_classify(parent)}（项目目录）"

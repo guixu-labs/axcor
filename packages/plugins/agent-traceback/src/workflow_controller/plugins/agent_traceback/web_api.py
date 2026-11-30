@@ -24,11 +24,12 @@ SPA catch-all 之前 include，与核心 /api/* 路由并列。
 
 from __future__ import annotations
 
+import ipaddress
 import logging
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse
 
 if TYPE_CHECKING:
@@ -237,10 +238,12 @@ async def _import_db_session(
 ) -> dict[str, Any]:
     """从 cannbot session db 文件重建 Workflow Controller session（含检查点）。
 
-    Body: ``{"db_path": "<cannbot db>", "target_cwd": "<空目录>"}``。
+    Body: ``{"db_path": "<cannbot db>", "target_cwd": "<空目录>", "confirm": true}``。
     路径用 ``/import-db`` 而非 ``/import``（后者已被
     ``sessions_routes.import_session`` 占用）。
 
+    导入会重放 db 内录制的 mutating bash：只接受回环客户端、要求显式
+    ``confirm: true``、插件配置 ``reconstruct.enabled: false`` 时拒绝。
     同步阻塞到完成；响应带 ``log_path``，可经 ``GET /import-db/log`` 下载。
 
     重建成功后把 ``target_cwd`` 登记进「最近项目」：重建 session 落在
@@ -251,10 +254,17 @@ async def _import_db_session(
     plugin = resolve_plugin("agent_traceback")
     if plugin is None:
         return {"ok": False, "error": "agent_traceback plugin not loaded", "log_path": ""}
+    if not _is_loopback_client(request):
+        raise HTTPException(status_code=403, detail="import-db only accepts loopback clients")
     db_path = (body.get("db_path") or "").strip()
     target_cwd_raw = (body.get("target_cwd") or "").strip()
     if not db_path or not target_cwd_raw:
         return {"ok": False, "error": "db_path and target_cwd are required", "log_path": ""}
+    if body.get("confirm") is not True:
+        return {"ok": False, "error": "confirm=true is required", "log_path": ""}
+    reconstruct = plugin.cfg("reconstruct")
+    if isinstance(reconstruct, dict) and reconstruct.get("enabled") is False:
+        return {"ok": False, "error": "reconstruct is disabled", "log_path": ""}
     # 与 orchestrator 内部保持同一解析：expanduser + resolve，
     # 保证返回给客户端的 log_path 即磁盘真实路径。
     resolved_cwd = Path(target_cwd_raw).expanduser().resolve()
@@ -268,6 +278,15 @@ async def _import_db_session(
         _register_recent_dir(request, resolved_cwd)
     result["log_path"] = log_path
     return result
+
+
+def _is_loopback_client(request: Request) -> bool:
+    """请求方是否本机：回环 IP 放行；非 IP 形态（unix socket / 测试客户端）视同本机。"""
+    host = request.client.host if request.client else ""
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return True
 
 
 def _register_recent_dir(request: Request, resolved_cwd: Path) -> None:
@@ -303,8 +322,6 @@ def _get_import_log(target_cwd: str) -> Any:
 
     Query: ``?target_cwd=<encoded>``。target_cwd 非法/日志不存在 → 404。
     """
-    from fastapi import HTTPException
-
     if not target_cwd:
         raise HTTPException(status_code=404, detail="target_cwd is required")
     base = Path(target_cwd).expanduser().resolve()

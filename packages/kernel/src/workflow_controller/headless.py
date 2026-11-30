@@ -55,6 +55,10 @@ class BootExitError(Exception):
         self.exit_code = exit_code
 
 
+# 事件增量读的单批行数：满批即继续读，不足一批视为追平
+_DRAIN_BATCH = 500
+
+
 class HeadlessRunner:
     """Headless 模式 runner。
 
@@ -164,9 +168,9 @@ class HeadlessRunner:
             _prev_pipeline = self._emit_pipeline(api, _prev_pipeline)
 
     def _drain_events(self, api: CoreAPI, event_cursor: str) -> str:
-        """输出自上次游标以来的事件行，返回新游标。"""
-        event_cursor, events = api.event.get_since_cursor(event_cursor)
-        if events:
+        """输出自上次游标以来的事件行（分批读到追平），返回新游标。"""
+        while True:
+            event_cursor, events = api.event.get_since_cursor(event_cursor, limit=_DRAIN_BATCH)
             for ev in events:
                 data = dict(ev.data) if isinstance(ev.data, dict) else {}
                 if ev.event_type == "assistant_message":
@@ -184,7 +188,8 @@ class HeadlessRunner:
                         "data": data,
                     }
                 )
-        return event_cursor
+            if len(events) < _DRAIN_BATCH:
+                return event_cursor
 
     def _emit_sessions_snapshot(
         self, api: CoreAPI, prev: dict[str, Any]

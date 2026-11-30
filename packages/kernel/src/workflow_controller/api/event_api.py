@@ -89,10 +89,12 @@ class EventAPI:
         self,
         cursor: str,
         session_id: str = "",
+        limit: int | None = None,
     ) -> tuple[str, list[EventInfo]]:
         new_cursor, events = self._store.get_events_since_cursor(
             cursor,
             session_id=session_id,
+            limit=limit,
         )
         return new_cursor, [EventInfo.from_event(0, event) for event in events]
 

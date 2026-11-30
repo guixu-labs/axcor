@@ -60,6 +60,8 @@ async def boot(
 | Web（控制台发行包） | `web/app.py:lifespan` | `await boot(cfg, _config_path)`，保留自己的组合根 |
 
 > `boot()` 的生产调用点由架构门禁固定（`tests/architecture/test_boot_call_sites.py`）：本仓两处（内核 HTTP 应用与 Headless），控制台 Web 组合根住控制台发行包并保留自己的调用。
+>
+> Headless 的 `run()` 与 `shutdown()` 必须在同一事件循环内顺序执行（同一协程内 try/finally）：runtime task、aiohttp HookServer 与事件总线都绑定在创建它们的循环上，跨 `asyncio.run` 清理会抛「Event loop is closed」并掩盖原退出码；shutdown 自身异常只留痕，不改变退出码。
 
 ## 内核与控制台边界
 
@@ -157,7 +159,7 @@ CREATING → IDLE → RUNNING            COMPLETED/STOPPED/FAILED
 
 - **SessionAPI.start(project_dir)**：`generate_hook_config` → 读 `workspace.json` 判断是否同项目 → 写 `workspace.json`（记录 project_dir；事件与列表恒守护进程库，换项目不清空）→ 优先用该目录的 `workflow-controller.yaml`（无则全局 config）构造 worker `SessionConfig`（`loop`/`runtime`/`system_prompt`/`starting_prompt` 等取自 yaml）→ `start_session_with_config`
 - **Claude CLI hook 前置**：默认 runtime 为 `claude_cli` 时，controller 启动 Hook Server 后即按当前 endpoint 刷新项目 `.claude/settings.json`；激活任意 `claude_cli` session 前再次刷新目标 cwd 的 hooks，并要求 Hook Server 已在役。刷新失败或 Hook Server 缺失时 activation fail-fast，防止旧 session 继续访问已漂移的历史端口。
-- **Claude hooks 按事件合并**：刷新 `.claude/settings.json` 时不整段覆盖 `hooks`，只认领 controller 自己的条目——`type` 为 `http`、协议为 `http`、主机是当前配置的 hook server 主机或任一回环别名（`localhost`、回环地址）、URL 路径是 9 个 `/hooks/<event>` 端点之一的 matcher 条目。端口不参与判断：旧条目的端口可能已过期，正是要替换的对象；指向其他主机的 http hook 不是 controller 写的，一律保留。每个事件先删掉旧的 controller 条目，保留其余条目，再追加本次生成的条目；`hooks` 以外的顶层键照旧保留。项目原有的 hook（如 harness 安装的 StopFailure / Stop 钩子）不会在起 session 时丢失，重复写入结果一致。
+- **Claude hooks 按事件合并**：刷新 `.claude/settings.json` 时不整段覆盖 `hooks`，只认领 controller 自己的条目——`type` 为 `http`、协议为 `http`、主机是当前配置的 hook server 主机或任一回环别名（`localhost`、回环地址）、URL 路径是 9 个 `/hooks/<event>` 端点之一的 matcher 条目。端口不参与判断：旧条目的端口可能已过期，正是要替换的对象；指向其他主机的 http hook 不是 controller 写的，一律保留。每个事件先删掉旧的 controller 条目，保留其余条目，再追加本次生成的条目；`hooks` 以外的顶层键照旧保留。项目原有的 hook（如 harness 安装的 StopFailure / Stop 钩子）不会在起 session 时丢失，重复写入结果一致。现有文件为空、非 JSON 对象或解析失败时，先把原文件备份为 `settings.json.bak`，再以空对象继续写入，不让 hooks 因坏文件静默缺失。
 - **CLI driver hook 归属**：Orchestrator 经 driver factory 创建具体 runtime driver 并调用其 `refresh_hooks`；runtime 分派只存在于 factory，CLI driver 不比较 runtime 字符串。
 - **Hook Server 实际端口**：controller 实例维护 `effective_hook_port`，端口只来自启动参数 CLI `--hook-port`，未指定时使用默认 `18765`；YAML 不再支持 `hook_server.port`。Hook Server 绑定、Claude `.claude/settings.json` 与 Codex `WORKFLOW_CONTROLLER_HOOK_SERVER_URL` 都以 `effective_hook_port` 为唯一事实源。完整设计见 [hook-server-port.md](specs/hook-server-port.md)。
 - **Hook 启动事务回滚**：Hook Server 绑定成功后的任何启动步骤失败（如 Claude hooks 写入失败）都必须先停止已绑定的 Hook Server，再卸载插件并停事件总线；不能只丢弃对象引用，留下仍监听端口的 TCPSite。
@@ -169,7 +171,7 @@ CREATING → IDLE → RUNNING            COMPLETED/STOPPED/FAILED
 - **恢复与超时**：崩溃遗留的 running 会话恢复成 idle/user_pause，保留 SDK 会话身份供 Run 驱动复用；Graph 成员显式 `timeout <= 0` 表示不挂超时定时器，未配置则沿用 7200 秒默认值。复用成员时由 GraphDriver 在 RestartSession 动作中提交当前模型配置，RunHost 在续跑前应用。若恢复时发现成员已自然结束，GraphDriver 请求 Run 平面回放该成员的持久结局，再据此推进执行或验收，不重建验收 session。通用 resume 状态机测试不得触发 OpenCode 宿主 DB 兜底，应预置 SDK/native session ID 或显式隔离恢复入口；OpenCode 恢复启发式由专用测试守护。
 - **上下文管理**：插件以通用能力声明是否管理上下文窗口；Orchestrator 将布尔策略交给 driver，OpenCode driver 据此配置自动 compaction，核心不依赖插件名称。事件读连接按次关闭，SSE 的共享快照限定在单个 Web 应用实例内，事件回放与最近活动通过 SQL LIMIT 限量读取。
 
-> **WAITING_RETRY**：reviewer 返回 `wait_and_retry` 时设置（10 分钟退避窗口），窗口结束自动唤醒回 `RUNNING`。
+> **WAITING_RETRY**：reviewer 返回 `wait_and_retry` 时由 `schedule_retry` 同时置 `state=WAITING_RETRY` 与 `loop_hold=waiting_retry`（两者同置同清）：loop 的等待分支按 `loop_hold` 进入 600 秒可中断退避，`SubagentTracker` 按 `state` 在在途归零时精确唤醒；窗口结束自动唤醒回 `RUNNING`。
 > **终态映射**：`LoopStatus`（`COMPLETED` / `MAX_ITERATIONS` / `BLOCKED` / `ERROR` / `MANUAL_STOP`）映射到 `SessionState` 时，**`MAX_ITERATIONS` 也坍缩为 `COMPLETED`** —— 真实终止原因看 `final_loop_status` 字段（SessionInfo 已暴露）。
 
 ### Claude CLI 会话文件定位
@@ -289,7 +291,8 @@ class RunRecord:
   重锚）；work_dir 显式解析传入（必填——直连 workflow 启动在 API 层强制，graph
   shim 显式解析）且不设在数据根内——数据根只装 Workflow Controller 记录
   （program/export），agent 文件产物（work_dir 内）的删除不归宿主管，
-  delete_run 删除面 = 账面 + 数据根。
+  delete_run 删除面 = 账面 + 数据根；物理删除前校验 run_id 为 12 位十六进制且解析后
+  仍是 runs 根的严格子路径，越界即拒绝，账面无此 run 时也只做经校验的物理补删（重试收敛）。
 - **格式派发表**：`FormatInterpreter` 协议住 plugin SDK（`start(run, program_path, params)`
   / `stop(run_id)`），Plugin 子类可选覆写 `get_format_interpreters()` 登记
   `{format: 解释器}`；core 经 SDK 协议查注册表，不 import 具体插件（依赖门禁）。
@@ -314,7 +317,8 @@ class RunRecord:
   `session_v2`/`session_message`，miss 回落旧三表，多 runtime 演进见设计稿 §16）；
   产物落 run 根 `export/{run_id}-bundle/`，任意非
   pending 状态可导（时点快照），隐式 run 拒绝；`workflow.json` 的 `verification.status` 支持 `stopped`，用于 graph 导出中被停止的 reviewer/verifier 成员；该值是对既有三态的兼容扩展，旧包与既有 worker 导出仍合法。贡献者超时/异常与 zip 写入失败映射
-  503，不落 run 任何状态）。路由经 CoreAPI 新增的 RunAPI
+  503，不落 run 任何状态）。`archive_name` 只取文件名（basename），落点限定在 run 根
+  `export/` 内，绝对路径与 `..` 一律压平。路由经 CoreAPI 新增的 RunAPI
   子 API 操作，不直摸 orchestrator（依赖门禁）。
 - **与 Graph Runner 的关系**：graph 插件的 `graph_id` 维持插件级身份不动；runs 是宿主级
   公共记账（多解释器共享同一账面，消费者按 run_id 聚合）。目标形态是 graph 并入 run
@@ -386,10 +390,11 @@ class RunRecord:
   - `run_events (id, run_id, context, timestamp, event_type, data, created_at)` — run 键事件（bash 输出/驱动事件/状态迁移），按 run_id 归属
   - `evaluations (id, session_id, iteration, is_complete, progress, summary, feedback, artifacts, created_at)` — reviewer 每轮评估
   - `loop_results (id, session_id, iterations, status, error, final_evaluation_id, started_at, completed_at, created_at)` — 每次 loop 终态 + 最终评估引用
-  - `sessions (id, name, role, state, loop_status, stop_reason, loop_hold, config_json, native_session_id, created_at, last_activity, current_iteration, birth_handoff_doc, result, last_error, plugin_metadata, final_loop_status, successor_name, successor_id, last_stop_reason, retry_count)` — session 元数据快照（`_persist_session` 每次状态变更 UPSERT 一行）
+  - `sessions (id, name, role, state, loop_status, stop_reason, loop_hold, config_json, native_session_id, created_at, last_activity, current_iteration, birth_handoff_doc, result, last_error, plugin_metadata, final_loop_status, successor_name, successor_id, last_stop_reason, retry_count)` — session 元数据快照（`_persist_session` 每次状态变更按传入列 UPSERT 一行——先 UPDATE、无行才 INSERT，未传入列保留原值；`last_stop_reason` 随名册写入，重启回填不再回落 `user_stop`）
 - **增量查询**：cursor 是 events 表持久主键高水位的字符串形式。SSE 建连先
   `snapshot_event_cursor()` 取当前最大 id 形成快照，经 `get_recent_at_cursor` 回放快照前的
-  最近事件；回放结束后用 `get_events_since_cursor` 执行 `id > cursor` 增量查询，并在每批
+  最近事件；回放结束后用 `get_events_since_cursor` 执行 `id > cursor` 增量查询（SQL LIMIT 分批，
+  批内最大 id 作为下一次的游标），并在每批
   响应后推进位置。游标不依赖事件 timestamp，因此即使提交顺序与事件时间不同，也不会漏读或跳跃。
 
 > **Session 元数据持久化（events.db sessions 表，单一来源）**：
@@ -506,7 +511,9 @@ CLI 子进程启动失败时按实际执行的第一个命令报错；配置了 
 
 > **GLM / 第三方端点**有两条路：`claude_cli`（合并式 env，继承 `os.environ`，对 `ANTHROPIC_BASE_URL` 重定向与 `ANTHROPIC_AUTH_TOKEN` Bearer 原生支持）或 `opencode`（provider-agnostic，GLM 经自定义 provider 成一等公民，不用 ANTHROPIC env 把戏）。SDK 是替换式 env（依赖 Workflow Controller 白名单透传）。`codex_cli` 复用 `OPENAI_API_KEY` / access token 等 Codex 自有认证入口。详见 README「Driver 与 GLM 支持」。
 
-> **CLI stdout 读取**：`claude_cli` 对子进程 stdout/stderr 用**分块读取自行切行**（`read(64K)` + `\n` 切分 + 余量缓冲），不依赖 asyncio `StreamReader.readline`——后者 64KB 的行上限会被长 JSON 行（大工具结果）击穿，抛 `LimitOverrunError` 导致 query 崩溃。切行后的每一行经 `_line_events` 解码并转换为事件；EOF 时残余无换行尾串同样处理。`codex_cli` / `opencode` 经 `cli_base` 共享读取器走同一分块策略，但**按 chunk 批量产出**（一批 = 一个已读 chunk 切出的全部行；EOF 尾行单独一批）：消费方在**批间**而非行间检查 stop——已读入 chunk 的行必须完整转换并派发，EOF 尾行无条件处理（`opencode` 尾行可能是 `task` tool_use，须照常触发 `on_subagent_stop` 与其检查点快照）。stop/kill 竞态下保持块级消费语义，已缓冲输出不得因 stop 置位而丢弃。
+> **CLI stdout 读取**：`claude_cli` 对子进程 stdout/stderr 用**分块读取自行切行**（`read(64K)` + `\n` 切分 + 余量缓冲），不依赖 asyncio `StreamReader.readline`——后者 64KB 的行上限会被长 JSON 行（大工具结果）击穿，抛 `LimitOverrunError` 导致 query 崩溃。切行后的每一行经 `_line_events` 解码并转换为事件；EOF 时残余无换行尾串同样处理。`codex_cli` / `opencode` 经 `cli_base` 共享读取器走同一分块策略，但**按 chunk 批量产出**（一批 = 一个已读 chunk 切出的全部行；EOF 尾行单独一批）：消费方在**批间**而非行间检查 stop——已读入 chunk 的行必须完整转换并派发，EOF 尾行无条件处理（`opencode` 尾行可能是 `task` tool_use，须照常触发 `on_subagent_stop` 与其检查点快照）。stop/kill 竞态下保持块级消费语义，已缓冲输出不得因 stop 置位而丢弃。stderr 泵（`cli_base.drain_proc_stderr`）同走 `cli_base.iter_reader_lines` 分块切行，不依赖 `readline`：单行超 64KB 不再中断排空，子进程不会因 stderr 管道写满而阻塞。
+
+> **opencode 受限 reviewer 的权限旗标 fail-closed**：opencode v2 下显式 `deny` 只在 `--auto` 下有强制力，`--dangerously-skip-permissions` 会把受限 agent 放成全跳过。受限调用（有 allowed_tools）在旗标探测失败（结果为空集）时直接报错不启动子进程，不回落到全跳过旗标；探测为空集时清掉进程内缓存，下次调用重新探测。
 
 > **实时上下文与累计用量**：Claude CLI 每收到主会话 assistant 消息中的有效 `message.usage`，立即发布独立 `context_usage` 事件，携带单请求快照与 model；子代理消息（带 `parent_tool_use_id`）不覆盖主会话快照，无效读数不覆盖上一个有效快照。事件经正常事件存储与 SSE 到达页面，不携带费用与轮次，不参与累计用量统计。最终 `step_finish.usage` 保留 result 的一次 query 内多次 API 调用累计量，`step_finish.context_usage` 保留最后一个有效主会话快照——累计量不能当作当前上下文，实时快照也不能计入累计计费。旧事件缺少快照时展示侧才回退到累计量。UsageAPI 现有的短期快照缓存仅服务聚合查询，不参与此事件口径转换。
 
@@ -634,7 +641,7 @@ def _register_observers(self, ctx):
     ctx.bus.observe("session_complete", self._on_session_complete)  # fire-and-forget
 ```
 
-> **Claude CLI 检查点重放**：`agent_traceback` 先根据源会话配置、原生 session ID 和 JSONL 文件判定源 runtime；通过 `PluginServices` 的 runtime 解析端口校验只使用相同 runtime 续跑。Claude CLI 源会话从原项目的 JSONL 找到检查点前匹配的 Agent 调用，截断后改写 session ID 与路径，写入 fork 独立的 `CLAUDE_CONFIG_DIR`；最终状态检查点保留完整对话。OpenCode 仍走隔离 `opencode.db`。重放弹窗查询源 runtime 作默认值，后端再次校验，防止用另一 runtime 读取错误格式的对话。Claude CLI 非正常退出应带退出码与 stderr 原因上报；用户主动停止时不报 CLI 失败。
+> **Claude CLI 检查点重放**：`agent_traceback` 先根据源会话配置、原生 session ID 和 JSONL 文件判定源 runtime；通过 `PluginServices` 的 runtime 解析端口校验只使用相同 runtime 续跑。Claude CLI 源会话从原项目的 JSONL 找到检查点前匹配的 Agent 调用，截断后改写 session ID 与路径，写入 fork 独立的 `CLAUDE_CONFIG_DIR`；最终状态检查点保留完整对话。OpenCode 仍走隔离 `opencode.db`。重放弹窗查询源 runtime 作默认值，后端再次校验，防止用另一 runtime 读取错误格式的对话。Claude CLI 非正常退出应带退出码与 stderr 原因上报；用户主动停止时不报 CLI 失败。opencode 同口径：进程非零退出且未见 `step_finish`、未已报错、非用户停止时，先发 `error` 事件再发 `iteration_end`，崩溃不会伪装成正常结束。
 
 > **session 删除清理链路**：`SessionAPI.delete` 在 `pool.remove` 前捕获 `birth_traceback` 透传进 `session_delete` 事件 data，插件 `_on_session_delete` 据此即时清理——
 > - **重放 fork session**（`birth_traceback.fork_root`）：先无条件 pop in-memory `_fork_roots`，再按事件 data → in-memory 值 → `_read_birth_traceback` 全库扫描选择目录；rmtree 隔离 tempdir（~2GB）前做路径安全校验（须在系统 tempdir 且 `workflow-controller-tb-*` 前缀），实际删除 offload 到工作线程，避免阻塞事件循环。重放在 Session 注册前失败时立即清除尚未移交生命周期管理的 fork_root。
@@ -647,7 +654,7 @@ def _register_observers(self, ctx):
 - **翻译层（`Plugin._on_*_intercept`，plugin 层 owns）**：把 `StopHookResult` / `PreToolUseResult` / `IterationGateResult` 翻成 `InterceptResult` + 调度插件自己的 `on_let_exit` 回调 + 日志。**纯翻译，不碰框架内部状态**。
 - **副作用层（orchestrator 的控制事件消费点 owns）**：`_decide_stop` / `_decide_pre_tool_use` / `_run_iteration_boundary_gates` 拿到 `InterceptResult` 后做框架级反应——经 `HookDecisionEmitter`（`core/reviewer.py`）发 `LOG_AUTO` 决策事件、`SingleLoopEngine.mark_reviewer_let_exit`。reviewer 的 LLM 判定编排（`_run_llm_stop_review` / `_run_nl_question_review`）移入 `ReviewerInterceptor`，副作用（`mark_reviewer_let_exit` / `schedule_retry` / `inject_prompt`）仍经 `ReviewerHost` 回调 orchestrator。插件不再伸手进 `single_loop`。
 
-通用 Stop Hook 的 reviewer 根据配置的任务目标、worker 末条回复和磁盘事实判定完成。放行需要末条回复提供覆盖整个任务范围的明确完成依据，并满足已知的验证要求。磁盘事实只证明所列文件的落盘和占位状态。若回复只汇报一组路径检查、报告更新或提交结果，且无法确认这些工作覆盖完整目标，返回 `block_with_feedback`，要求核对其余必需项。若已知任务的完整范围就是这些检查，且回复逐项给出结果，可以放行。
+通用 Stop Hook 的 reviewer 根据配置的任务目标、worker 末条回复和磁盘事实判定完成。放行需要末条回复提供覆盖整个任务范围的明确完成依据，并满足已知的验证要求。磁盘事实只证明所列文件的落盘和占位状态。若回复只汇报一组路径检查、报告更新或提交结果，且无法确认这些工作覆盖完整目标，返回 `block_with_feedback`，要求核对其余必需项。若已知任务的完整范围就是这些检查，且回复逐项给出结果，可以放行。磁盘事实的路径来自 worker 自述，解析后必须落在 sandbox 根（回退时为项目目录）内，越界按「缺失」处理；文件先按体积短路，超过读取上限直接判「有内容」，不把大文件读进内存。
 
 `InterceptResult` 的 action 语义（控制事件链的通用契约，plugin 与 reviewer 共用）：
 
@@ -758,7 +765,7 @@ AuthRotator
 ├── providers[0..N]: API keys（from settings.conf），解析 "key | model" 行（key_store.py）
 │   每个 provider 绑定单一 worker runtime；worker_validation 与
 │   reviewer_validation 分别记录真实 driver / Anthropic HTTP 检测结果、
-│   配置指纹、检查时间和脱敏错误。探测错误先替换密钥、规整空白；内存及即时验证结果保留全文供诊断。所有 auth_state.json 写入路径统一将 Worker/Reviewer 错误限制在 10K 字符，避免上游大响应使状态文件无界膨胀；重新加载的超限错误在下一次保存时按上限截断。两种能力互不连坐。
+│   配置指纹、检查时间和脱敏错误。探测错误先替换密钥、规整空白；内存及即时验证结果保留全文供诊断。所有 auth_state.json 写入路径统一将 Worker/Reviewer 错误限制在 10K 字符，避免上游大响应使状态文件无界膨胀；重新加载的超限错误在下一次保存时按上限截断。两种能力互不连坐。auth_state.json 不落明文 key：每个 provider 只落 `key_fingerprint`（key 的 SHA-256 截断摘要），用于重启后与 `settings.conf` 条目匹配旧 provider（保留 exhausted / validation 缓存），匹配命中后 key 由 `settings.conf` 回填；旧文件里的明文 `key` 只用于推算指纹，不再读入内存。
 │
 ├── 查询：get_mode / get_active_provider / get_provider_count /
 │         get_available_count / get_exhausted_count / get_providers /
@@ -842,6 +849,8 @@ api_keys:
     base_url: "https://api.deepseek.com/anthropic"
 ```
 
+> `settings.conf` 与 `auth_state.json` 都只对本机用户可读：写入为同目录临时文件 + `os.replace` 的原子写，目录 `0700`、文件 `0600`；`.env` 的既有 `0600` 口径不变。
+
 ## 关闭与清理
 
 ```
@@ -875,6 +884,7 @@ orch.shutdown()
 > - **Dashboard 过滤改用 `logicalProjectDir`**（`DashboardView`）：`sessions.filter(s => logicalProjectDir(s) === projectDir)`，点进 origin 项目能看到其全部 fork。
 > - **fork / 重建 session 删除对称清理 `recent_dirs.json`**（`agent_traceback._on_session_delete`）：fork tempdir cwd 若被误登记进 json（旧版残留 / 用户手选），删 session 时一并 `remove_recent_dir`（与重建对称），否则侧边栏留指向已 rmtree 的 tempdir 的幽灵条目。
 > - **从 cannbot db 重建的 session 目录持久登记**：`POST /api/sessions/import-db` 重建成功后把 `target_cwd` 写入 `recent_dirs.json`。重建 session 的账面与检查点均落守护进程库（重启可还原），`target_cwd` 只承载会话态/文件态产物；session 删除后其 cwd 失去收集来源 → 侧边栏丢失该项目，显式登记兜底运行期可见。
+> - **import-db 的前置条件**：导入会重放 db 内录制的 mutating bash，端点只接受回环客户端（非回环 IP 403）、要求 body 显式 `confirm: true`，且插件配置 `reconstruct.enabled: false` 时直接拒绝；`reconstruction.log` 创建即 `0600`。
 
 ### Insight 启动命令（控制台侧）
 

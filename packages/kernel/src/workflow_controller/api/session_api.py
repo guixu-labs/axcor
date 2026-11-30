@@ -167,6 +167,8 @@ def _remove_artifact(base: Path, artifact: str) -> str | None:
     try:
         target = (base / artifact.rstrip("/")).resolve()
         target.relative_to(base)  # ValueError → 逃出 cwd，跳过
+        if target == base:
+            raise ValueError  # `.` / `docs/..` 解析回 cwd 本身，不得整删
     except (OSError, ValueError):
         logger.warning("delete: skip out-of-cwd or invalid artifact %r", artifact)
         return None

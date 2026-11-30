@@ -64,6 +64,21 @@ class TestTier1LastLineKeyword:
     def test_no_keyword():
         assert judge_verdict_last_line("详见报告 docs/x.md") is None
 
+    @staticmethod
+    def test_zero_failure_phrases_fall_through_to_next_tier():
+        # 「0 failed」是对失败的否定：一级不判失败；stats 行非整行 verdict → 三级兜底 agent
+        assert judge_verdict_last_line("All 13 tests passed, 0 failed") is None
+        assert judge_verdict_last_line("No failures detected") is None
+        assert judge_verify_output("All 13 tests passed, 0 failed") is None
+
+    @staticmethod
+    def test_english_keywords_match_on_word_boundary():
+        # password 不是 pass；failures / fails 与 failed 同为负面
+        assert judge_verdict_last_line("password reset done") is None
+        assert judge_verdict_last_line("13 tests / 0 passed / 13 failed") is False
+        assert judge_verdict_last_line("1 failed, 2 passed") is False
+        assert judge_verdict_last_line("verification PASSED") is True
+
 
 class TestTier2FullLineVerdict:
     @staticmethod
