@@ -401,19 +401,6 @@ class CodexCLIDriver(CLIDriverBase):
         for start in _codex_subagent_starts(data, agent_by_thread):
             await hooks.on_subagent_start(session_id, start)
 
-    def refresh_hooks(
-        self,
-        project_dir: Path,
-        *,
-        hook_server_active: bool,
-        hook_server_host: str,
-        hook_server_port: int,
-    ) -> None:
-        """Refresh managed hooks and require a live Hook Server."""
-        if not hook_server_active:
-            raise HookServerStartupError("Codex CLI session requires an active Hook Server")
-        CodexHookConfigWriter().prepare(project_dir)
-
     def query_for_evaluation(
         self, prompt: str, *, model: str | None, env: dict[str, str]
     ) -> AsyncIterator[Event]:
@@ -438,6 +425,19 @@ class CodexCLIDriver(CLIDriverBase):
             permission_mode="read-only",
             env=env,
         )
+
+    def refresh_hooks(
+        self,
+        project_dir: Path,
+        *,
+        hook_server_active: bool,
+        hook_server_host: str,
+        hook_server_port: int,
+    ) -> None:
+        """Refresh managed hooks and require a live Hook Server."""
+        if not hook_server_active:
+            raise HookServerStartupError("Codex CLI session requires an active Hook Server")
+        CodexHookConfigWriter().prepare(project_dir)
 
     def _query_events(self, prompt: str, opts: QueryOptions) -> AsyncIterator[Event]:
         """返回 codex exec 查询事件流。"""

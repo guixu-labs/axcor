@@ -234,7 +234,6 @@ class ReconstructOrchestrator:
             if not log.finalized:
                 with contextlib.suppress(Exception):
                     log.write("phase=failed error=unexpected exception")
-            log.close()
 
     async def _run_transcribe(
         self,
@@ -658,9 +657,6 @@ class _ImportLogger:
         """写出终态 phase 行；finally 据此判断是否需补写意外失败行。"""
         self.write(line)
         self.finalized = True
-
-    def close(self) -> None:
-        """逐行打开写无需持有句柄；接口保留以兼容调用方的 finally 收尾。"""
 
 
 def _capture_dir_flags(target_cwd: Path) -> tuple[bool, bool]:

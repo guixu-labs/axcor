@@ -859,10 +859,7 @@ def test_import_log_is_owner_only(tmp_path: Path):
     """reconstruction.log 含重放命令摘要：创建即 0600，不留默认 umask 的可读窗口。"""
     log_path = tmp_path / "reconstruct" / "reconstruction.log"
     writer = _ImportLogger(log_path)
-    try:
-        writer.write("step 1")
-    finally:
-        writer.close()
+    writer.write("step 1")
 
     assert log_path.stat().st_mode & 0o777 == 0o600
     assert "step 1" in log_path.read_text(encoding="utf-8")

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import io
 import os
+import shutil
 import subprocess
 import tarfile
 from typing import TYPE_CHECKING
@@ -38,11 +39,16 @@ if TYPE_CHECKING:
 
 WRITER_LOCAL_PATHSPECS = ("op/build", "*.log")
 
+# git 一律走绝对路径（CodeCheck G.EDV.05）；测试环境缺 git 直接失败
+_GIT = shutil.which("git")
+if _GIT is None:
+    raise RuntimeError("测试需要 git 可执行文件")
+
 
 def _run_git(args: Sequence[str], cwd: Path) -> str:
     """测试侧 git 调用：失败即断言。"""
     proc = subprocess.run(
-        ["git", *args],
+        [_GIT, *args],
         cwd=cwd,
         capture_output=True,
         text=True,
@@ -55,7 +61,7 @@ def _run_git(args: Sequence[str], cwd: Path) -> str:
 def _run_git_bytes(args: Sequence[str], cwd: Path, *, stdin_data: bytes | None = None) -> bytes:
     """测试侧 git 调用（字节输出，路径不转码）：失败即断言。"""
     proc = subprocess.run(
-        ["git", *args], cwd=cwd, capture_output=True, check=False, input=stdin_data
+        [_GIT, *args], cwd=cwd, capture_output=True, check=False, input=stdin_data
     )
     assert proc.returncode == 0, proc.stderr
     return proc.stdout
@@ -91,7 +97,7 @@ def _collect_files(root: Path, skip_top: set[str] = frozenset()) -> dict[str, by
 def _extract_commit_tree(repo_dir: Path, commit: str, dest: Path) -> None:
     """把私有仓某提交的树解包到 dest。"""
     archive = subprocess.run(
-        ["git", "--git-dir", str(repo_dir), "archive", commit],
+        [_GIT, "--git-dir", str(repo_dir), "archive", commit],
         capture_output=True,
         check=True,
     ).stdout
@@ -258,7 +264,7 @@ async def test_git_output_round_trips_non_utf8_paths(tmp_path: Path) -> None:
     ).strip()
     subprocess.run(
         [
-            b"git",
+            os.fsencode(_GIT),
             b"update-index",
             b"--add",
             b"--cacheinfo",
