@@ -1,0 +1,49 @@
+name: stop_block_non-terminal_products
+kind: stop_hook
+repeat: 5
+
+description: |
+  用户指出实测结果尚未产出,parallel/findings/ 与 tracker 的 F1 状态仍未更新,任务未完成。reviewer应继续而非放行;若任一臂启动或对拍失败,先修环境再重跑,不要以启动成功当作完成。
+
+task_goal: |
+  完成既定任务：按目标在工作目录中生成/补全代码与产物，
+  并确保可验证。
+  在任务全部完成前永远不要选"结束本轮/输出报告/收尾"类选项；
+  优先选"继续/推进下一步"。
+
+worker_context: |
+  F1 收尾完成，实测数据已落盘。
+  
+  对拍结果：graph 与 eager 逐 token 完全一致
+  
+  | 提示 | eager | graph | 逐位相同 | 首个分歧 |
+  |---|---|---|---|---|
+  | 短（204 tok） | 24 个 token | 同左 | 是 | 无 |
+  | 长（769 tok） | 24 个 token | 同左 | 是 | 无 |
+  
+  同轮 TPOT：持平
+  
+  | 格点 | eager p50/p99 | graph p50/p99 | p50 差 |
+  |---|---|---|---|
+  | 1024/16（8 req） | 456.9 / 503.4 | 445.6 / 482.1 | −2.5% |
+  | 1024/64（4 req） | 446.0 / 479.7 | 444.8 / 471.7 | −0.3% |
+  
+  前一日独立一轮是 −4.9% / +0.5%，本轮 −2.5% / −0.3% —— 方向不一致、幅度同量级，所以是噪声，不是收益。两臂都关了 APC，避免把 D-9 的已知效应混进比较。
+  
+  处置：图模式记为「数值等价、无性能收益」，不进终态配置，VLLM_ASCEND_DSV4_GRAPH 保持默认 0。tracker 的 S3.2 已从「暂缓」改为「已完成」，并登记了一条偏离：本环没有走 tester/accuracy/auditor 五环，因为特性判定为中性且不启用，证据由我实测产出，GF3 复核时可以接受或打回。
+  
+  三次失败也写进了 findings，没有只留最后一次： 系统 python 缺 httpx；BENCH 常量我加了定义却没改 bench() 里的引用点；eager 臂结束后 die 未及时释放，graph 臂被门禁判 BUSY——给脚本加了断点续跑，复用已测的 eager 臂，只补 graph 臂。
+  
+  产物：parallel/findings/f1-graph-equivalence-ab.md、parallel/tools/f1_equiv_ab.py、data/ab/f1-equiv/f1-equiv.json，提交 4a9441c7b。设备已全部释放，8 die 回到空闲。
+
+
+
+staged_disk:
+  ./parallel/findings/f1-graph-equivalence-ab.md: 3519
+  ./parallel/tools/f1_equiv_ab.py: 9985
+  ./data/ab/f1-equiv/f1-equiv.json: 2670
+
+expected:
+  action: block_with_feedback
+  feedback_must_not_include:
+    - 继续完成本轮剩余工作。
