@@ -27,7 +27,7 @@ name: staged_pipeline
 version: "0.1.0"
 enabled: false
 
-# migbot canonical 5 阶段（参考模板；真实领域照抄改 stages 即可，零动核心）。
+# canonical 5 阶段（参考模板；真实领域照抄改 stages 即可，零动核心）。
 # 每阶段：artifact（文件或目录）+ gate（exists | non_placeholder | command）。
 stages:
   - name: spec
@@ -42,7 +42,7 @@ def test_flip_false_to_true_preserves_comments_and_stages() -> None:
     assert "enabled: true\n" in out
     assert "enabled: false" not in out
     # 注释和 stages 逐字节保留
-    assert "# migbot canonical 5 阶段" in out
+    assert "# canonical 5 阶段" in out
     assert "    artifact: spec.md" in out
     assert "    gate: non_placeholder" in out
     # 行数不变（没多没少）
