@@ -1870,3 +1870,24 @@ async def test_context_probe_uses_session_settings_and_always_stops(monkeypatch,
     assert captured["model"] == "test-model"
     assert result.percentage == (80.0 if outcome == "snapshot" else None)
     driver.stop.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_context_probe_prepare_failure_degrades_to_unknown(monkeypatch):
+    """prepare_model_and_env 失败（如 settings 读取异常）降级为 unknown 并
+    照常停 driver，不逃逸出 check()——handoff 请求期间表现为
+    context_usage_unknown 而非 HTTP 错误。
+    """
+    session = _make_session()
+    session.config.runtime = "claude_cli"
+    driver = MagicMock()
+    driver.prepare_model_and_env.side_effect = RuntimeError("settings broken")
+    driver.stop = AsyncMock()
+    factory = MagicMock(return_value=driver)
+
+    tracker = ContextTracker(MagicMock(), session, "auto", 70, driver_factory=factory)
+    result = await getattr(tracker, "_check_from_command")()
+
+    assert result.percentage is None
+    assert result.method == "context_command"
+    driver.stop.assert_awaited_once()

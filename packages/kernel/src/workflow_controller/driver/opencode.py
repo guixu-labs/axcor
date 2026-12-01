@@ -258,7 +258,11 @@ class _OpenCodeProviderEnvBuilder(ProviderEnvBuilder):
         if kind and settings.provider_kind_url in (None, base_url):
             env["ANTHROPIC_MODEL"] = _inject_opencode_provider(env, settings, base_url, kind, model)
         else:
-            logger.debug("opencode provider %s: no usable provider_kind", model)
+            logger.debug(
+                "opencode provider %s: no probed provider_kind, skipping "
+                "OPENCODE_CONFIG_CONTENT injection (run test-key to probe)",
+                model,
+            )
         return env
 
     def _select_model(self, model: str, env: dict[str, str], host_env: dict[str, str]) -> str:

@@ -76,7 +76,7 @@ class ProviderEnvBuilder:
         """Resolve the model before applying session environment overrides."""
         if for_provider_probe:
             env = self.apply_provider_settings({}, settings) if settings is not None else {}
-            return env.get("ANTHROPIC_MODEL") or requested_model, env
+            return env.get("ANTHROPIC_MODEL") or requested_model, filter_driver_env(env)
 
         env = {}
         if settings is not None:

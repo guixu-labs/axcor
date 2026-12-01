@@ -180,13 +180,10 @@ class ContextTracker:
         carry: list[ContextResult | None] = [None]
         try:
             model, driver_env = self.session.prepare_model_and_env(driver)
-            try:
-                async with asyncio.timeout(15):
-                    await self._probe_latest_result(driver, driver_env, config, model, carry)
-            except Exception:
-                logger.warning(
-                    "Context probe failed for session %s", self.session.id, exc_info=True
-                )
+            async with asyncio.timeout(15):
+                await self._probe_latest_result(driver, driver_env, config, model, carry)
+        except Exception:
+            logger.warning("Context probe failed for session %s", self.session.id, exc_info=True)
         finally:
             await driver.stop()
         last = carry[0]
