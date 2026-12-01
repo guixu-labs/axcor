@@ -42,5 +42,5 @@ def test_overlap_conservative_for_mid_wildcard_shapes() -> None:
 
 
 def test_overlap_prefers_false_positive_when_probe_is_blind() -> None:
-    """探测盲区宁可误拒：b/y 不真被 */x 覆盖，交由集成期判定兜底。"""
+    """探测盲区宁可误拒：b/y 不真被 */x 覆盖，交由集成期判定作后备。"""
     assert claims_overlap("*/x", "b/y")
