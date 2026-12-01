@@ -118,6 +118,8 @@ class SessionConfig(BaseModel):
         None  # per-session driver runtime（覆盖全局）；None → 用全局 config runtime
     )
     cli_wrapper: str = ""  # 可选命令前缀，当前仅支持 cpx
+    # 内核写入的订阅会话归属，用于续跑与转录定位。
+    codex_subscription_home: str | None = None
     loop: LoopConfig | None = None
     system_prompt: str = ""
     agent_name: str = (

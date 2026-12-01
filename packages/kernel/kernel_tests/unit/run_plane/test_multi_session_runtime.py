@@ -29,6 +29,7 @@ from workflow_controller.config.settings import (
 from workflow_controller.core.loop import SingleLoopEngine
 from workflow_controller.core.orchestrator import Orchestrator
 from workflow_controller.core.subagent_tracker import SubagentTracker
+from workflow_controller.driver.protocol import SubscriptionBinding
 from workflow_controller.session.events import Event, EventType
 from workflow_controller.session.session import Session, SessionState
 
@@ -503,9 +504,11 @@ async def test_auth_switch_does_not_resurrect_concurrently_stopped_session() -> 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("binding_changed", [False, True])
 async def test_provider_exhaustion_drains_runtime_and_persists_failed(
     tmp_path,
     monkeypatch,
+    binding_changed,
 ) -> None:
     config = AppConfig(project_dir=str(tmp_path), reviewer=ReviewerConfig(enabled=False))
     orchestrator = Orchestrator(config, default_project_dir=tmp_path)
@@ -515,6 +518,7 @@ async def test_provider_exhaustion_drains_runtime_and_persists_failed(
     rotator.get_default_provider_index.return_value = None
     rotator.ensure_provider_capability = AsyncMock()
     rotator.rotate_bound_provider.return_value = None
+    rotator.resolve_provider_binding.return_value = None
     orchestrator.auth_rotator = rotator
     session = await orchestrator.start_session_with_config(
         SessionConfig(
@@ -527,6 +531,10 @@ async def test_provider_exhaustion_drains_runtime_and_persists_failed(
         )
     )
 
+    if binding_changed:
+        rotator.resolve_provider_binding.return_value = SubscriptionBinding(
+            tmp_path / "subscription"
+        )
     handled = await getattr(orchestrator, "_handle_session_limit")(
         Event.create(
             session_id=session.id,
@@ -540,7 +548,15 @@ async def test_provider_exhaustion_drains_runtime_and_persists_failed(
     assert session.state is SessionState.FAILED
     assert session.loop_status == "no"
     assert session.stop_reason == "error"
-    assert session.last_error == "No available provider after rate limit"
+    if binding_changed:
+        rotator.rotate_bound_provider.assert_not_called()
+        assert (
+            session.last_error
+            == "Codex session belongs to a different authentication configuration"
+        )
+    else:
+        rotator.rotate_bound_provider.assert_called_once()
+        assert session.last_error == "No available provider after rate limit"
     assert session.id not in getattr(orchestrator, "_loops")
     assert session.id not in getattr(orchestrator, "_loop_tasks")
 
@@ -636,6 +652,96 @@ async def test_codex_session_requires_explicit_provider_even_when_default_availa
     rotator.ensure_provider_capability.assert_not_awaited()
 
 
+async def test_codex_subscription_activation_pins_home_for_resume(tmp_path, monkeypatch) -> None:
+    """A restarted worker must still use its original subscription directory."""
+    orchestrator = _blocking_loop_orchestrator(tmp_path, monkeypatch)
+    driver = MagicMock(validate_session_hooks=AsyncMock())
+    monkeypatch.setattr(orchestrator, "_refresh_runtime_hooks", MagicMock(return_value=driver))
+    home = tmp_path / "codex-subscription"
+    rotator = MagicMock()
+    rotator.get_provider_count.return_value = 1
+    rotator.get_default_provider_index.return_value = None
+    rotator.resolve_provider_binding.return_value = SubscriptionBinding(home)
+    rotator.ensure_provider_capability = AsyncMock()
+    orchestrator.auth_rotator = rotator
+    session = await orchestrator.start_session_with_config(
+        SessionConfig(
+            name="worker",
+            cwd=str(tmp_path),
+            runtime="codex_cli",
+            provider_index=0,
+            reviewer=SessionReviewerConfig(enabled=False),
+        )
+    )
+
+    assert session.config.codex_subscription_home == str(home)
+    driver.validate_session_hooks.assert_awaited_once()
+    assert driver.validate_session_hooks.await_args.kwargs["provider_binding"] == (
+        SubscriptionBinding(home)
+    )
+    await orchestrator.stop_session(session.id)
+    await orchestrator.resume_session(session.id)
+    assert driver.validate_session_hooks.await_count == 2
+    await orchestrator.stop_session(session.id)
+    driver.validate_session_hooks.side_effect = ValueError("hook trust required")
+    with pytest.raises(ValueError, match="hook trust required"):
+        await orchestrator.resume_session(session.id)
+    assert session.state is SessionState.STOPPED
+    assert session.id not in getattr(orchestrator, "_loops")
+
+    rotator.resolve_provider_binding.return_value = None
+    with pytest.raises(ValueError, match="different authentication configuration"):
+        await orchestrator.resume_session(session.id)
+
+
+@pytest.mark.parametrize("starts_with_subscription", [False, True])
+async def test_codex_fresh_restart_rebinds_subscription_home(
+    tmp_path, monkeypatch, starts_with_subscription
+) -> None:
+    """A fresh run may change authentication after validation clears the old thread."""
+    orchestrator = _blocking_loop_orchestrator(tmp_path, monkeypatch)
+    driver = MagicMock(validate_session_hooks=AsyncMock())
+    monkeypatch.setattr(orchestrator, "_refresh_runtime_hooks", MagicMock(return_value=driver))
+    home = tmp_path / "codex-subscription"
+    rotator = MagicMock()
+    rotator.get_provider_count.return_value = 2
+    rotator.get_default_provider_index.return_value = None
+    rotator.resolve_provider_binding.side_effect = lambda index: (
+        SubscriptionBinding(home) if index == 1 else None
+    )
+    rotator.ensure_provider_capability = AsyncMock()
+    orchestrator.auth_rotator = rotator
+    original_index = int(starts_with_subscription)
+    session = await orchestrator.start_session_with_config(
+        SessionConfig(
+            name="worker",
+            cwd=str(tmp_path),
+            runtime="codex_cli",
+            provider_index=original_index,
+            reviewer=SessionReviewerConfig(enabled=False),
+        )
+    )
+    session.native_session_id = "old-codex-thread"
+    await orchestrator.apply_session_overrides(session.id, {"provider_index": 1 - original_index})
+
+    rotator.ensure_provider_capability.side_effect = ValueError("new provider failed validation")
+    with pytest.raises(ValueError, match="new provider failed validation"):
+        await orchestrator.restart_session(session.id)
+    assert session.native_session_id == "old-codex-thread"
+    assert session.config.codex_subscription_home == (
+        str(home) if starts_with_subscription else None
+    )
+
+    rotator.ensure_provider_capability.side_effect = None
+    await orchestrator.restart_session(session.id)
+
+    assert session.native_session_id is None
+    assert session.config.codex_subscription_home == (
+        None if starts_with_subscription else str(home)
+    )
+    await orchestrator.stop_session(session.id)
+
+
 @pytest.mark.asyncio
 async def test_auth_error_switch_clears_native_session_before_next_driver(
     tmp_path,
@@ -656,6 +762,7 @@ async def test_auth_error_switch_clears_native_session_before_next_driver(
     rotator.get_default_provider_index.return_value = None
     rotator.ensure_provider_capability = AsyncMock()
     rotator.rotate_bound_provider.return_value = 1
+    rotator.resolve_provider_binding.return_value = None
     rotator.get_provider.return_value = replacement_provider
     orchestrator.auth_rotator = rotator
     session = await orchestrator.start_session_with_config(

@@ -45,7 +45,8 @@ class GlobalSettings:
       - default_url: str (optional, fallback for keys without base_url)
 
     Each entry in ``api_keys`` is a dict with:
-      - key: str (required)
+      - type: str (optional, defaults to api_key)
+      - key: str (required for api_key)
       - model: str (optional, falls back to default_model)
       - base_url: str (optional, falls back to default_url)
       - runtime: str (optional, e.g. "opencode" — prefix-stripping rule for probes)
@@ -75,7 +76,7 @@ class GlobalSettings:
         # 违反 str 字段契约：_provider_fingerprint 的 "\0".join 会抛
         # TypeError 使启动失败。or "" 把 null 归一化为空串。
         return cls(
-            api_keys=_normalize_keys(data.get("api_keys", [])),
+            api_keys=normalize_keys(data.get("api_keys", [])),
             default_model=data.get("default_model") or "",
             default_url=data.get("default_url") or "",
         )
@@ -117,10 +118,16 @@ class GlobalSettings:
 
 
 def _normalize_key_entry(item: dict[str, Any]) -> dict[str, str] | None:
-    """dict 条目规整：key 必填，其余字段非空才保留；无 key 返回 None。"""
-    if not item.get("key"):
+    """dict 条目规整：API key 条目必须有 key，其余字段非空才保留。"""
+    provider_type = str(item.get("type") or "").strip()
+    key = str(item["key"]).strip() if item.get("key") else ""
+    if not key and provider_type in ("", "api_key"):
         return None
-    entry: dict[str, str] = {"key": str(item["key"]).strip()}
+    entry: dict[str, str] = {}
+    if item.get("key"):
+        entry["key"] = key
+    if provider_type:
+        entry["type"] = provider_type
     if item.get("model"):
         entry["model"] = str(item["model"]).strip()
     if item.get("base_url"):
@@ -152,7 +159,7 @@ def _normalize_key_line(item: str) -> dict[str, str] | None:
     return entry
 
 
-def _normalize_keys(raw: list) -> list[dict[str, str]]:
+def normalize_keys(raw: list) -> list[dict[str, str]]:
     """Normalize api_keys entries to dict format.
 
     Accepts:

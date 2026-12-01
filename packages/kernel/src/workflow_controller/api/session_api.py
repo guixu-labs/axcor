@@ -644,6 +644,7 @@ class SessionAPI:
             "cwd": getattr(config, "cwd", "") or "",
             "env_overrides": getattr(config, "env_overrides", None),
             "cli_wrapper": getattr(config, "cli_wrapper", "") or "",
+            "codex_subscription_home": getattr(config, "codex_subscription_home", None),
         }
 
     def providers_snapshot(self) -> dict[str, Any]:

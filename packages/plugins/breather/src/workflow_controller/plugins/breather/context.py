@@ -28,6 +28,7 @@ logger = logging.getLogger(__name__)
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from workflow_controller.driver.protocol import SubscriptionBinding
     from workflow_controller.session.session import Session
 
 
@@ -127,6 +128,7 @@ class ContextTracker:
         config: Any,
         model: str,
         carry: list[ContextResult | None],
+        binding: SubscriptionBinding | None,
     ) -> None:
         """消费探测 driver 的事件流，最新有效读数经 ``carry`` 即时回填。
 
@@ -142,6 +144,7 @@ class ContextTracker:
             env=driver_env,
             cwd=config.cwd,
             model=model,
+            **({"provider_binding": binding} if binding is not None else {}),
         ):
             if event.event_type in (EventType.CONTEXT_USAGE, EventType.STEP_FINISH):
                 window_hint = window_hint or self._model_usage_window(event.data)
@@ -164,6 +167,7 @@ class ContextTracker:
 
         config = self.session.config
         try:
+            binding = self.session.resolve_query_binding()
             driver = self.driver_factory(
                 config.runtime,
                 permission_mode="bypassPermissions",
@@ -181,7 +185,7 @@ class ContextTracker:
         try:
             model, driver_env = self.session.prepare_model_and_env(driver)
             async with asyncio.timeout(15):
-                await self._probe_latest_result(driver, driver_env, config, model, carry)
+                await self._probe_latest_result(driver, driver_env, config, model, carry, binding)
         except Exception:
             logger.warning("Context probe failed for session %s", self.session.id, exc_info=True)
         finally:

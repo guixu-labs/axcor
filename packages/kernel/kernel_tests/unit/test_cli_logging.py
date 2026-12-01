@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock
 
@@ -71,6 +72,29 @@ def test_cmd_run_shuts_down_inside_the_run_event_loop(tmp_path: Path, monkeypatc
     assert result.exit_code == 0, result.output
     assert len(loops) == 2 and loops[0] is loops[1]
     assert "loop-bound teardown failed" in result.output
+
+
+def test_headless_forwards_explicit_provider_index(tmp_path: Path, monkeypatch) -> None:
+    """Headless session start uses the selected provider index, including zero."""
+    from workflow_controller.__main__ import cli
+
+    start_session = AsyncMock(return_value={"session_id": "worker"})
+    orchestrator = SimpleNamespace(auth_rotator=None, shutdown=AsyncMock())
+    api = SimpleNamespace(
+        session=SimpleNamespace(start=start_session, set_reviewer_mode=lambda _: None),
+        event=SimpleNamespace(snapshot_cursor=lambda: "cursor"),
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        "workflow_controller.api.core_api.boot", AsyncMock(return_value=(orchestrator, api))
+    )
+    monkeypatch.setattr("workflow_controller.headless.HeadlessRunner._pump_events", AsyncMock())
+    monkeypatch.setattr("workflow_controller.headless.HeadlessRunner._emit_usage", lambda *_: None)
+
+    result = CliRunner().invoke(cli, ["run", "--provider-index", "0"])
+
+    assert result.exit_code == 0, result.output
+    start_session.assert_awaited_once_with(".", provider_index=0)
 
 
 def test_configure_logging_unblocks_disabled_logger(tmp_path: Path) -> None:

@@ -25,7 +25,7 @@ from workflow_controller.driver.claude_cli import ClaudeCLIDriver
 from workflow_controller.driver.claude_sdk import ClaudeSDKDriver
 from workflow_controller.driver.codex_cli import CodexCLIDriver
 from workflow_controller.driver.opencode import OpenCodeDriver
-from workflow_controller.driver.protocol import Driver
+from workflow_controller.driver.protocol import Driver, SubscriptionBinding
 from workflow_controller.session.events import Event, EventType
 
 
@@ -363,16 +363,47 @@ class TestFeedbackEvaluatorLLMCall:
         # Claude 驱动自带评估默认模型，基类不声明 Claude 专属回退。
         assert options.model == "claude-sonnet-4-6"
 
-    @pytest.mark.parametrize("configured_model", [None, "explicit-model"])
+    def test_default_evaluation_passes_subscription_binding_to_query(self, tmp_path) -> None:
+        """The default evaluator forwards the binding for the query to handle."""
+        binding = SubscriptionBinding(tmp_path)
+        driver = OpenCodeDriver()
+        with patch.object(driver, "query") as query:
+            result = driver.query_for_evaluation(
+                "evaluate", model=None, env={}, provider_binding=binding
+            )
+
+        assert result is query.return_value
+        assert query.call_args.kwargs["provider_binding"] is binding
+
+    @pytest.mark.parametrize("entrypoint", ["query", "query_for_evaluation"])
+    def test_driver_without_subscription_support_rejects_binding(
+        self, tmp_path, entrypoint
+    ) -> None:
+        """An unsupported runtime rejects the binding before entering its query."""
+        driver = OpenCodeDriver()
+        with (
+            patch.object(driver, "_query_events") as events,
+            pytest.raises(ValueError, match="does not support subscription bindings"),
+        ):
+            getattr(driver, entrypoint)(
+                "prompt", model="test", env={}, provider_binding=SubscriptionBinding(tmp_path)
+            )
+        events.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("configured_model", "subscription"), [(None, False), ("explicit-model", True)]
+    )
     async def test_codex_feedback_uses_read_only_and_resolves_model(
-        self, monkeypatch, configured_model
+        self, monkeypatch, tmp_path, configured_model, subscription
     ):
         """The Codex feedback query keeps its sandbox and model selection."""
         monkeypatch.setenv("WORKFLOW_CONTROLLER_DRIVER", "codex_cli")
         env = {"ANTHROPIC_MODEL": "provider-model"}
         rotator = Mock()
         rotator.env_for_driver.return_value = env
-        evaluator = FeedbackEvaluator(model=configured_model)
+        binding = SubscriptionBinding(tmp_path) if subscription else None
+        rotator.resolve_provider_binding.return_value = binding
+        evaluator = FeedbackEvaluator(model=configured_model, provider_index=0)
         evaluator.set_auth_rotator(rotator)
 
         async def feedback_events():
@@ -383,5 +414,9 @@ class TestFeedbackEvaluatorLLMCall:
 
         assert result.is_complete
         query.assert_called_once_with(
-            ANY, model=configured_model or "provider-model", permission_mode="read-only", env=env
+            ANY,
+            model=configured_model or "provider-model",
+            permission_mode="read-only",
+            env=env,
+            **({"provider_binding": binding} if binding else {}),
         )

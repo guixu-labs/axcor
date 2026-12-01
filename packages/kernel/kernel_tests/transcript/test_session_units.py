@@ -426,6 +426,32 @@ def test_codex_source_missing_rollout_rejected(tmp_path: Path) -> None:
         )
 
 
+def test_codex_roster_uses_recorded_subscription_home(tmp_path: Path) -> None:
+    """Subscription export finds the rollout after restoring the roster."""
+    home = tmp_path / "codex-subscription"
+    rollout = home / "sessions" / "rollout-thread-1.jsonl"
+    rollout.parent.mkdir(parents=True)
+    rollout.write_text(
+        json.dumps({"type": "session_meta", "payload": {"id": "thread-1"}}),
+        encoding="utf-8",
+    )
+    row = {
+        "native_session_id": "thread-1",
+        "config_json": json.dumps(
+            {
+                "runtime": "codex_cli",
+                "cwd": str(tmp_path / "workspace"),
+                "codex_subscription_home": str(home),
+            }
+        ),
+    }
+
+    source = resolve_roster_source(row)
+
+    assert source is not None
+    assert source.path == rollout
+
+
 def test_codex_source_skips_rollout_removed_before_stat(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

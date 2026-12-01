@@ -35,6 +35,31 @@ class _QueryDriver(Driver):
         """Stop the fake driver."""
 
 
+async def test_codex_query_refuses_authentication_change_on_resume(monkeypatch, tmp_path):
+    """A stored subscription session cannot continue under an API provider."""
+    from workflow_controller.session.events import EventType
+
+    session = Session(
+        name="test",
+        config=SessionConfig(
+            name="test",
+            runtime="codex_cli",
+            codex_subscription_home=str(tmp_path / "codex-subscription"),
+        ),
+    )
+    session.native_session_id = "thread-1"
+
+    def unexpected_driver(*args, **kwargs):
+        pytest.fail("authentication mismatch must stop before creating the driver")
+
+    monkeypatch.setattr("workflow_controller.driver.factory.create_driver", unexpected_driver)
+
+    events = [event async for event in session.query("resume", iteration=2)]
+
+    assert [event.event_type for event in events] == [EventType.ERROR, EventType.ITERATION_END]
+    assert "different authentication configuration" in events[0].data["error"]
+
+
 class TestSession:
     @staticmethod
     def test_initial_state():
@@ -379,6 +404,10 @@ class TestSession:
             def provider_settings(provider_index=None):
                 return ProviderSettings(model="new-model")
 
+            @staticmethod
+            def resolve_provider_binding(index):
+                return None
+
         session.set_auth_rotator(_Rotator())  # type: ignore[arg-type]
         captured = {}
 
@@ -429,6 +458,10 @@ class TestSession:
             @staticmethod
             def provider_settings(provider_index=None):
                 return ProviderSettings(key="test-key")
+
+            @staticmethod
+            def resolve_provider_binding(index):
+                return None
 
         session.set_auth_rotator(_Rotator())  # type: ignore[arg-type]
         captured = {}
@@ -524,6 +557,10 @@ class TestSession:
             @staticmethod
             def provider_settings(provider_index=None):
                 return ProviderSettings(key="test-key", model="gpt-test")
+
+            @staticmethod
+            def resolve_provider_binding(index):
+                return None
 
         session.set_auth_rotator(_Rotator())  # type: ignore[arg-type]
 

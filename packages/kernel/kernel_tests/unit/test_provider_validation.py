@@ -33,7 +33,7 @@ from workflow_controller.core.auth_rotator import (
 from workflow_controller.driver.anthropic_http import AnthropicHttpClient, HttpResult
 from workflow_controller.driver.codex_cli import CodexCLIDriver
 from workflow_controller.driver.factory import get_provider_env_builder
-from workflow_controller.driver.protocol import Driver
+from workflow_controller.driver.protocol import Driver, SubscriptionBinding
 from workflow_controller.session.events import Event, EventType
 
 if TYPE_CHECKING:
@@ -2440,3 +2440,115 @@ async def test_probed_kind_failure_is_not_cached(
     assert calls["probe_http"] == 2
     assert await rotator.probe_provider_kind("sk", url, "m") is None
     assert calls["probe_http"] == 4
+
+
+async def test_codex_subscription_saves_worker_only_and_reloads(tmp_path, monkeypatch):
+    """The keyless provider survives reload and uses its service-local login."""
+    captured = {}
+    driver = _CodexProbeDriver(captured)
+
+    async def reject_reviewer_probe(*args, **kwargs):
+        pytest.fail("subscription must not invoke an Anthropic reviewer probe")
+
+    monkeypatch.setattr("workflow_controller.driver.factory.create_driver", lambda *a, **kw: driver)
+    monkeypatch.setattr(AnthropicHttpClient, "request", reject_reviewer_probe)
+    rotator = _rotator(tmp_path)
+    await rotator.set_keys_validated(
+        [{"type": "chatgpt_subscription", "runtime": "codex_cli", "model": "gpt-test"}]
+    )
+
+    reloaded = _rotator(tmp_path)
+    provider = reloaded.get_provider(0)
+    assert provider.provider_type == AuthProviderType.CHATGPT_SUBSCRIPTION
+    assert provider.key is None
+    assert provider.worker_validation.status == ValidationStatus.VALID
+    assert provider.reviewer_validation.status == ValidationStatus.INVALID
+    assert reloaded.get_default_provider_index(capability="reviewer") is None
+    assert reloaded.get_api_keys_for_ui()[0]["type"] == "chatgpt_subscription"
+    assert reloaded.get_key_status_dict()["has_api_key"] is False
+    assert reloaded.get_available_count() == 1
+    assert reloaded.get_available_count(provider_type="api_key") == 0
+    assert reloaded.get_available_count(provider_type="chatgpt_subscription") == 1
+    home = tmp_path.resolve() / "codex-subscription"
+    expected = {
+        "ANTHROPIC_MODEL": "gpt-test",
+    }
+    assert reloaded.resolve_provider_binding(0) == SubscriptionBinding(home)
+    assert reloaded.resolve_provider_binding(None) is None
+    assert reloaded.resolve_provider_binding(1) is None
+    assert reloaded.provider_settings(None) is None
+    assert reloaded.provider_settings(1) is None
+    assert captured["query"]["env"] == expected
+    assert captured["query"]["provider_binding"] == SubscriptionBinding(home)
+    assert captured["query"]["permission_mode"] == "read-only"
+    assert reloaded.env_for_driver({"ANTHROPIC_API_KEY": "host-secret"}, 0) == expected
+    assert reloaded.env_for_driver({}, None) == {}
+
+    def unexpected_probe(*args, **kwargs):
+        pytest.fail("session activation should reuse the subscription worker validation")
+
+    provider.reviewer_validation.checked_at = datetime.now(tz=UTC) - timedelta(minutes=5)
+    monkeypatch.setattr("workflow_controller.driver.factory.create_driver", unexpected_probe)
+    await reloaded.ensure_provider_capability(0, "worker", runtime="codex_cli")
+
+    assert reloaded.delete_provider(0)
+    assert reloaded.get_provider_count() == 0
+
+
+def test_codex_subscription_and_api_provider_do_not_replace_each_other(tmp_path):
+    """An exhausted subscription cannot silently switch to API-key billing."""
+    rotator = _rotator(tmp_path)
+    subscription = {"type": "chatgpt_subscription", "runtime": "codex_cli", "model": "m"}
+    api = {"key": "sk", "runtime": "codex_cli", "model": "m", "base_url": "https://example.test"}
+    rotator.set_keys([subscription, api])
+
+    with pytest.raises(ValueError, match="only one chatgpt_subscription"):
+        rotator.set_keys([subscription, {**subscription, "model": "other"}])
+    with pytest.raises(ValueError, match="cannot use key"):
+        rotator.set_keys([{**subscription, "key": "sk"}])
+
+    assert rotator.get_provider(1).provider_type == AuthProviderType.API_KEY
+    assert rotator.env_for_driver(
+        {"WORKFLOW_CONTROLLER_CODEX_AUTH_MODE": "chatgpt_subscription"}, 1
+    ) == {
+        "ANTHROPIC_AUTH_TOKEN": "sk",
+        "ANTHROPIC_API_KEY": "sk",
+        "ANTHROPIC_BASE_URL": "https://example.test",
+        "ANTHROPIC_MODEL": "m",
+    }
+    assert rotator.find_alternative_provider(0, "codex_cli") is None
+    assert rotator.find_alternative_provider(1, "codex_cli") is None
+    assert rotator.rotate_bound_provider(0, scope="weekly", runtime="codex_cli") is None
+    assert rotator.resolve_available_provider(0, "codex_cli") is None
+    assert rotator.resolve_available_provider(1, "codex_cli") == 1
+    assert rotator.get_active_provider_index() == 0
+
+
+async def test_stale_codex_probe_does_not_write_catalog_to_replacement(tmp_path, monkeypatch):
+    """A pending API probe cannot add its model catalog to a subscription."""
+    from workflow_controller.core.auth_rotator.settings import GlobalSettings
+
+    rotator = _rotator(tmp_path)
+    rotator.set_keys(
+        [
+            {
+                "key": "test-api",
+                "model": "m",
+                "base_url": "https://example.test",
+                "runtime": "codex_cli",
+            }
+        ]
+    )
+    subscription = {"type": "chatgpt_subscription", "model": "m", "runtime": "codex_cli"}
+
+    async def finish_old_probe(*args, **kwargs):
+        rotator.set_global_settings(api_keys=[subscription])
+        return {"model_catalog_path": str(tmp_path / "old-catalog.json")}
+
+    monkeypatch.setattr(rotator, "validate_candidate", finish_old_probe)
+
+    with pytest.raises(ValueError, match="changed during validation"):
+        await rotator.validate_provider(0, force=True)
+
+    assert GlobalSettings.load(tmp_path / "settings.conf").api_keys == [subscription]
+    assert _rotator(tmp_path).get_provider(0).provider_type == AuthProviderType.CHATGPT_SUBSCRIPTION

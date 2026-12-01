@@ -71,11 +71,14 @@ class HeadlessRunner:
         config_path: str = "workflow-controller-config.yaml",
         settings_dir: str | None = None,
         hook_port: int | None = None,
+        *,
+        provider_index: int | None = None,
     ) -> None:
         self._config = config
         self._config_path = config_path
         self._settings_dir = settings_dir
         self._hook_port = hook_port
+        self._provider_index = provider_index
         self._orchestrator: Orchestrator | None = None
         self._api: CoreAPI | None = None
 
@@ -138,14 +141,14 @@ class HeadlessRunner:
                 {
                     "event": "auth",
                     "mode": rotator.get_mode().value,
-                    "api_keys": rotator.get_available_count(),
+                    "api_keys": rotator.get_available_count(provider_type="api_key"),
                 }
             )
 
     async def _start_session(self, api: CoreAPI, project_dir: str) -> str | None:
         """启动会话并输出 session_started；失败输出 error 并返回 None。"""
         try:
-            result = await api.session.start(project_dir)
+            result = await api.session.start(project_dir, provider_index=self._provider_index)
             if result.get("error"):
                 self._emit({"event": "error", "msg": result["error"]})
                 return None

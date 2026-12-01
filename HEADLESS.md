@@ -78,6 +78,7 @@ Options:
                             (default: ~/.config/workflow-controller/)
   -p, --port INTEGER        Hook server port (default: 18765)
   --headless                (default) JSON lines to stdout (CI/scripts)
+  --provider-index INTEGER  Explicit Worker provider index
   --no-reviewer             Disable reviewer
   --help                    Show this message and exit.
 ```
@@ -99,6 +100,49 @@ Options:
 | `ANTHROPIC_BASE_URL` | 第三方端点（GLM: `https://open.bigmodel.cn/api/anthropic`） |
 | `ANTHROPIC_AUTH_TOKEN` | Bearer token（GLM 鉴权走它，非 `x-api-key`） |
 | `ANTHROPIC_MODEL` | 模型名（如 `glm-5.2`） |
+
+### Codex CLI 使用 ChatGPT 订阅
+
+在服务主机上，以启动 Workflow Controller 的同一系统用户和同一个 Codex CLI 登录。将 `settings_dir` 设为服务的配置目录。
+
+```bash
+settings_dir="$HOME/.config/workflow-controller"
+install -d -m 700 "$settings_dir/codex-subscription"
+CODEX_HOME="$settings_dir/codex-subscription" codex login
+CODEX_HOME="$settings_dir/codex-subscription" codex login status
+```
+
+无浏览器的主机可使用 `codex login --device-auth`。登录状态应为 ChatGPT。CLI 管理专用目录内的登录凭证与会话转录，服务重启后需要继续使用该目录。
+
+把以下条目添加到 `settings.conf` 已有的 `api_keys` 列表，每个服务配置目录限一个订阅条目。将示例模型换成订阅可用的模型 ID。订阅条目只填写类型、运行时、模型和可选的显示名。
+
+```yaml
+api_keys:
+  - type: chatgpt_subscription
+    runtime: codex_cli
+    model: gpt-5.3-codex
+    custom_name: Codex 订阅
+```
+
+启动带同一 `--settings-dir` 的 HTTP 服务后，可以先验证候选配置，再从状态响应找到该 provider 的 `index`。候选验证会执行一次只读推理。
+
+```bash
+curl -s -X POST http://127.0.0.1:18600/api/v1/auth/test-key \
+  -H 'Content-Type: application/json' \
+  -d '{"type":"chatgpt_subscription","runtime":"codex_cli","model":"gpt-5.3-codex"}'
+curl -s http://127.0.0.1:18600/api/v1/auth/status
+```
+
+使用 Headless CLI 时，在应用配置中设置 `runtime: codex_cli`，并通过 `--provider-index` 选择对应条目。下面的命令适用于订阅条目位于列表首位的单 Worker 任务。
+
+```bash
+workflow-controller run --config workflow-controller.yaml --settings-dir "$settings_dir" \
+  --provider-index 0 --no-reviewer
+```
+
+通过 HTTP 新建会话时，显式传入 `runtime: codex_cli` 和订阅条目的 `provider_index`。订阅 Worker 直接调用 Codex CLI，`cli_wrapper` 留空。需要评审时请单独绑定 API provider。
+
+订阅 Worker 启动或恢复时会用 Codex app-server 的 `hooks/list` 校验项目 hooks。若提示无法确认信任，使用同一个 `CODEX_HOME` 打开项目中的 Codex CLI，信任该项目，并在 `/hooks` 审核和启用所需 hook。CLI 须支持 `hooks/list`，hook 变更后需要重新审核。 [Codex hooks 文档](https://learn.chatgpt.com/docs/hooks)
 
 ## 适用于 CI/CD
 

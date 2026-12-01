@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import stat
@@ -28,6 +29,7 @@ from workflow_controller.core.auth_rotator.persistence import (
     AuthProviderType,
     KeyStatus,
 )
+from workflow_controller.core.auth_rotator.settings import GlobalSettings
 from workflow_controller.session.session import Session
 
 
@@ -41,9 +43,12 @@ def _fake_codex_bin(tmp_path):
             [
                 "#!/usr/bin/env python3",
                 "import json, os, pathlib, sys",
+                "assert sys.argv[1] == 'exec'",
+                "assert sys.stdin.read() == ''",
                 "home = pathlib.Path(os.environ['CODEX_HOME'])",
                 "record = {'argv': sys.argv, "
-                "'api_key': os.environ['WORKFLOW_CONTROLLER_CODEX_API_KEY'], 'home': str(home)}",
+                "'api_key': os.environ.get('WORKFLOW_CONTROLLER_CODEX_API_KEY'), "
+                "'ambient_api_key': os.environ.get('CODEX_API_KEY'), 'home': str(home)}",
                 "with open(os.environ['WORKFLOW_CONTROLLER_TEST_CODEX_RECORD'], 'a') as stream:",
                 "    stream.write(json.dumps(record) + '\\n')",
                 "print(json.dumps({'type': 'thread.started', 'thread_id': 'codex-thread'}))",
@@ -116,8 +121,9 @@ async def test_codex_session_streams_events_with_provider_config(tmp_path, monke
     session = _codex_worker_session(tmp_path)
     session.set_auth_rotator(rotator)
 
-    first_events = [event async for event in session.query("Reply OK")]
-    [event async for event in session.query("Reply again")]
+    async with asyncio.timeout(5):
+        first_events = [event async for event in session.query("Reply OK")]
+        [event async for event in session.query("Reply again")]
     run_records = [json.loads(line) for line in record_path.read_text().splitlines()]
     first_argv = run_records[0]["argv"]
     assert Path(run_records[0]["argv"][0]).name == "codex"
@@ -139,3 +145,43 @@ async def test_codex_session_streams_events_with_provider_config(tmp_path, monke
         "step_finish",
         "iteration_end",
     ]
+
+
+async def test_codex_subscription_session_resumes_with_same_home(tmp_path, monkeypatch):
+    """Exercise settings, auth projection, login preflight and CLI resume together."""
+    codex_bin = _fake_codex_bin(tmp_path)
+    monkeypatch.setenv("PATH", f"{codex_bin.parent}:{os.environ['PATH']}")
+    monkeypatch.delenv("WORKFLOW_CONTROLLER_DRIVER", raising=False)
+    monkeypatch.setenv("CODEX_API_KEY", "ambient")
+    record_path = tmp_path / "runs.jsonl"
+    monkeypatch.setenv("WORKFLOW_CONTROLLER_TEST_CODEX_RECORD", str(record_path))
+    GlobalSettings(
+        api_keys=[{"type": "chatgpt_subscription", "runtime": "codex_cli", "model": "gpt-test"}],
+    ).save(tmp_path / "settings.conf")
+    home = str(tmp_path.resolve() / "codex-subscription")
+    session = _codex_worker_session(tmp_path)
+    session.config.codex_subscription_home = home
+    session.config.env_overrides = {
+        "WORKFLOW_CONTROLLER_CODEX_AUTH_MODE": "api_key",
+        "WORKFLOW_CONTROLLER_CODEX_HOME": str(tmp_path / "unrelated"),
+    }
+    session.native_session_id = "codex-thread"
+    session.set_auth_rotator(
+        AuthRotator(
+            state_path=tmp_path / "auth_state.json",
+            env_path=tmp_path / ".env",
+            runtime="codex_cli",
+        )
+    )
+
+    async with asyncio.timeout(5):
+        events = [event async for event in session.query("Continue", iteration=2)]
+
+    assert any(event.event_type.value == "step_finish" for event in events)
+    record = json.loads(record_path.read_text())
+    assert record["home"] == home
+    assert record["api_key"] is None
+    assert record["ambient_api_key"] is None
+    assert 'forced_login_method="chatgpt"' in record["argv"]
+    assert "resume" in record["argv"]
+    assert "codex-thread" in record["argv"]
