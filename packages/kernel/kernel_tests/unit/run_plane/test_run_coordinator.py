@@ -68,11 +68,12 @@ class FakeSO(PoolFactsMixin):
         self.default_project_dir = project_dir
         self.started: list = []
         self.stopped: list[str] = []
+        self.coordinator = None  # Harness 接线：结局以激活回执入队为先决条件
 
     async def start_session_with_config(self, cfg):
         if "nobirth" in cfg.name:
             raise RuntimeError(f"birth boom: {cfg.name}")
-        s = StubSession(f"s{len(self.started) + 1}", cfg.name)
+        s = StubSession(f"s{len(self.started) + 1}", cfg.name, run_id=cfg.run_id)
         self.pool.sessions[s.id] = s
         self.started.append(cfg)
         await self.affiliation.attach(s.id, cfg.run_id, role=cfg.role)
@@ -95,8 +96,12 @@ class FakeSO(PoolFactsMixin):
         """reviewer 快照重建接口的测试替身（无 reviewer 概念，空实现）。"""
 
     async def _conclude(self, s: StubSession) -> None:
-        # 等激活回执先入队（真路径中回执在激活缝即发、结局随运行时推进）
-        await asyncio.sleep(0.05)
+        # 等激活回执先入队（真路径中回执在激活缝即发、结局随运行时推进）：
+        # 回执入队与运行时 session_ids 登记同步，以它为准而非固定 sleep；
+        # 运行时已注销（run 提前结束）则不再等
+        runtimes = getattr(self.coordinator, "_runtimes")
+        while (rt := runtimes.get(s.run_id)) is not None and s.id not in rt.session_ids:
+            await asyncio.sleep(0.001)
         kind = "failed" if "fail" in s.name else "completed"
         # 真实 session 终态停点：state 回 IDLE，loop_status 落 no
         s.state = "idle"
@@ -185,6 +190,7 @@ class Harness:
             affiliation=self.affiliation,
             decide_timeout_s=decide_timeout_s,
         )
+        self.so.coordinator = self.coord
         self.program = tmp_path / "prog.txt"
         self.program.write_text("format: fake", encoding="utf-8")
 
