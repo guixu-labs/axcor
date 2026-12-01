@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 from typing import TYPE_CHECKING, Any
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -85,7 +86,12 @@ async def test_update_rewrites_both_goals_live_reviewer_and_ledger(tmp_path: Pat
     assert _live_task_goal(orchestrator, session.id) == "新目标"
     assert _roster_task_goals(orchestrator, session.id) == ("新目标", "新目标")
     assert await _audit_events(orchestrator, session.id) == [
-        {"action": _UPDATE_ACTION, "previous_task_goal": "旧目标", "task_goal": "新目标"}
+        {
+            "action": _UPDATE_ACTION,
+            "previous_task_goal": "旧目标",
+            "previous_criteria_task_goal": "旧目标",
+            "task_goal": "新目标",
+        }
     ]
 
 
@@ -129,3 +135,69 @@ async def test_update_rejects_blank_or_unknown_and_skips_unchanged_goal(tmp_path
     assert _live_task_goal(orchestrator, session.id) == "旧目标"
     assert _roster_task_goals(orchestrator, session.id) == ("旧目标", "旧目标")
     assert await _audit_events(orchestrator, session.id) == []
+
+
+@pytest.mark.parametrize(
+    ("snapshot_goal", "criteria_goal", "expected_event"),
+    [
+        (
+            "B",
+            "A",
+            {"action": _UPDATE_ACTION, "task_goal": "B", "previous_criteria_task_goal": "A"},
+        ),
+        ("A", "B", {"action": _UPDATE_ACTION, "task_goal": "B", "previous_task_goal": "A"}),
+        (
+            "X",
+            None,
+            {
+                "action": _UPDATE_ACTION,
+                "task_goal": "B",
+                "previous_task_goal": "X",
+                "previous_criteria_task_goal": None,
+            },
+        ),
+    ],
+    ids=["criteria-diverged", "reviewer-diverged", "criteria-unconfigured"],
+)
+async def test_update_event_records_only_the_goal_that_changed(
+    tmp_path: Path,
+    snapshot_goal: str,
+    criteria_goal: str | None,
+    expected_event: dict[str, Any],
+) -> None:
+    """两处目标不一致时提交会把两处拉齐；审计事件只记变化的那一处，null 表示此前没有配置。"""
+    orchestrator = _orchestrator(tmp_path)
+    config = _worker_config(snapshot_goal)
+    config.criteria = {} if criteria_goal is None else {"task_goal": criteria_goal}
+    session = await orchestrator.pool.create(config)
+
+    assert await orchestrator.set_session_reviewer_task_goal(session.id, "B") == "B"
+
+    assert session.config.reviewer.task_goal == "B"
+    assert session.config.criteria == {"task_goal": "B"}
+    assert _roster_task_goals(orchestrator, session.id) == ("B", "B")
+    assert await _audit_events(orchestrator, session.id) == [expected_event]
+
+
+async def test_update_fails_when_restored_session_cannot_be_persisted(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """池外会话落库失败：抛错、不发审计事件、不保留临时恢复的会话，重试可成功。"""
+    orchestrator = _orchestrator(tmp_path)
+    session = await orchestrator.pool.create(_worker_config("旧目标"))
+    orchestrator.pool.discard(session.id)
+    store_session = orchestrator.event_router.store_session
+    monkeypatch.setattr(
+        orchestrator.event_router, "store_session", AsyncMock(side_effect=RuntimeError("db down"))
+    )
+
+    with pytest.raises(RuntimeError, match="persist"):
+        await orchestrator.set_session_reviewer_task_goal(session.id, "新目标")
+
+    assert orchestrator.pool.get(session.id) is None
+    assert _roster_task_goals(orchestrator, session.id) == ("旧目标", "旧目标")
+    assert await _audit_events(orchestrator, session.id) == []
+
+    monkeypatch.setattr(orchestrator.event_router, "store_session", store_session)
+    assert await orchestrator.set_session_reviewer_task_goal(session.id, "新目标") == "新目标"
+    assert _roster_task_goals(orchestrator, session.id) == ("新目标", "新目标")

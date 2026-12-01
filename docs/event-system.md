@@ -411,7 +411,7 @@ opencode 的 task 工具在一个已完成 tool_use 事件里（call + result �
 | subagent progress | `SUBAGENT_PROGRESS` | 889 |
 | subagent stop | `SUBAGENT_STOP` | 917 |
 | hook 决策审计 | `LOG_AUTO` | 1865（11 个调用点）|
-| reviewer 任务目标更新 | `LOG_AUTO`（`action=reviewer_task_goal_updated`，含前后值；时间线不展示）| 1045 |
+| reviewer 任务目标更新 | `LOG_AUTO`（`action=reviewer_task_goal_updated`，记新值与发生变化那一处的旧值；时间线不展示）| 1048 |
 
 `SubagentTracker.on_start` / `on_progress` / `on_stop` 是 driver hooks 的接收端——driver（opencode 或 claude_sdk/cli）通过 `DriverHooks` 回调这些方法，它们再 `bus.emit` 发对应类型的 SUBAGENT_* 事件。
 

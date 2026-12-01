@@ -1032,7 +1032,9 @@ class Orchestrator:
             if snapshot is None:
                 raise RuntimeError("session reviewer 配置缺失")
             previous = snapshot.task_goal
-            if previous != cleaned:
+            criteria_goal = (session.config.criteria or {}).get("task_goal")
+            # 两处只要有一处不同就同写：旧版检查点重放会留下两处不一致的会话
+            if previous != cleaned or criteria_goal != cleaned:
                 snapshot.task_goal = cleaned
                 session.config.criteria = {
                     **(session.config.criteria or {}),
@@ -1041,9 +1043,15 @@ class Orchestrator:
                 reviewer = self._session_reviewers.get(session_id)
                 if reviewer is not None:
                     reviewer.set_task_goal(cleaned)
-                await self.pool.persist(session)
+                if not await self.pool.persist(session) and restored:
+                    # 按需恢复的会话没有内存态可留：落库失败即整次更新失败
+                    raise RuntimeError(
+                        f"failed to persist reviewer task goal for session {session_id}"
+                    )
                 await self.bus.emit(
-                    _build_reviewer_task_goal_updated_event(session_id, previous, cleaned)
+                    _build_reviewer_task_goal_updated_event(
+                        session_id, previous, criteria_goal, cleaned
+                    )
                 )
         finally:
             if restored:

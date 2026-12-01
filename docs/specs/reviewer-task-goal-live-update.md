@@ -9,7 +9,7 @@
 
 reviewer 的 prompt 由固定模板加「会话任务目标」段组成，可变部分只有 `task_goal`。它目前在会话启动时一次性写入两处，之后没有任何更新入口：
 
-- `SessionConfig.reviewer.task_goal`：reviewer 的四类评审（Stop、AskUserQuestion、阶段审查、自然语言提问）渲染 prompt 时读取；
+- `SessionConfig.reviewer.task_goal`：reviewer 的三类评审（Stop、AskUserQuestion、自然语言提问）渲染 prompt 时读取；
 - `SessionConfig.criteria["task_goal"]`：feedback evaluator 每轮判定完成度时读取。
 
 会话跑起来后才发现目标写宽、写窄或写偏，只能改项目 yaml 后另建会话。
@@ -34,6 +34,7 @@ Web 控制台的 Agent 调用树里，Reviewer 节点由 reviewer hook 事件推
 3. 不改 reviewer 的 prompt 模板与其余 reviewer 参数（model、thinking、`max_tokens` 等）。
 4. 不打断、不重跑进行中的评审。
 5. 不在时间线展示更新记录，不提供更新历史视图。
+6. 不改阶段审查。`review_stage` 只按阶段自身的要求判断，prompt 不含会话任务目标，会话内更新对它不生效；要体现收窄后的标准，应改项目 yaml 里各阶段的 `description`。
 
 ## 设计要点
 
@@ -41,14 +42,14 @@ Web 控制台的 Agent 调用树里，Reviewer 节点由 reviewer hook 事件推
 
 1. `Orchestrator.set_session_reviewer_task_goal(session_id, task_goal)` 是会话内更新 `task_goal` 的唯一入口，一次写入 `reviewer.task_goal` 与 `criteria.task_goal` 两处。
 2. 入参去除首尾空白后为空则抛 `ValueError`，不回落 `DEFAULT_TASK_GOAL`：空目标会让 reviewer 失去判定依据。
-3. 新值与当前值相同时直接返回，不写入、不发事件。
-4. 写入顺序：定位会话 → `_ensure_session_snapshots` 补齐快照 → 写两处 → 同步在跑的 reviewer → `pool.persist` → 发审计事件。
+3. 两处落点都已等于新值时直接返回，不写入、不发事件。只要有一处不同就两处同写并发审计事件：旧版检查点重放可能留下两处目标不一致的会话，只比对 reviewer 快照会让 `criteria.task_goal` 一直停在旧值。
+4. 写入顺序：定位会话 → `_ensure_session_snapshots` 补齐快照 → 写两处 → 同步在跑的 reviewer → `pool.persist`（按需恢复的池外会话落库失败即抛错）→ 发审计事件。
 5. `SessionAPI.set_session_reviewer_task_goal(session_id, task_goal)` 转调并返回保存后的值；会话不存在抛 `ValueError`，与 `set_session_reviewer_mode` 同形。
 6. 检查点重放的 `reviewer_task_goal` 覆盖项（agent-traceback 的 `_apply_overrides`）遵循同一规则：写 `criteria.task_goal`，origin 自带 reviewer 快照时一并改写 `reviewer.task_goal`；快照为 None 时留给激活时的 `_ensure_session_snapshots` 按 `criteria` 补建。
 
 ### 生效时机
 
-1. reviewer 的四类评审入口都在调用时读 `ReviewerService` 的运行时配置，目标不固化在 prompt 里。
+1. 使用会话任务目标的三类评审（Stop、AskUserQuestion、自然语言提问）都在调用时读 `ReviewerService` 的运行时配置，目标不固化在 prompt 里。
 2. 会话运行期间，`Orchestrator._session_reviewers` 持有该会话的 `ReviewerService`。更新经公有方法 `ReviewerService.set_task_goal()` 改写其运行时配置（不跨类访问 `_config`），下一次评审调用即用新目标。
 3. 已开始的评审不受影响，仍按开始时的目标出结论。
 4. 会话没有在跑的 `ReviewerService` 时（从未激活、已结束、已离开内存池），只改会话配置并持久化；下次激活时 `_ensure_session_reviewer` 按会话配置重建，自然得到新目标。
@@ -71,7 +72,7 @@ Web 控制台的 Agent 调用树里，Reviewer 节点由 reviewer hook 事件推
 
 ### 审计
 
-1. 每次成功更新发一条 `LOG_AUTO` 事件，`action=reviewer_task_goal_updated`，`data` 含 `previous_task_goal` 与 `task_goal` 全文。评审结论取决于当时的目标，事件记录要能对上「哪次判定用的是哪版目标」。
+1. 每次成功更新发一条 `LOG_AUTO` 事件，`action=reviewer_task_goal_updated`。`data` 含新值 `task_goal`，以及发生变化的那一处的旧值：`previous_task_goal`（reviewer 快照）或 `previous_criteria_task_goal`（evaluator 用的 criteria）。键不出现表示那一处没变；`previous_criteria_task_goal` 为 `null` 表示此前没有配置。评审结论取决于当时的目标，事件记录要能对上「哪次判定用的是哪版目标」。
 2. 不用 `LOG_MANUAL`：前端的等待人工回复判定把 `log_manual` 当作人工回复，混入会误清等待状态。
 3. 时间线不展示该事件。现有过滤器已隐藏不带 `hook` 字段的 `log_auto`，前端无需为此改动。
 
@@ -103,8 +104,9 @@ Web 控制台的 Agent 调用树里，Reviewer 节点由 reviewer hook 事件推
 
 ### 失败语义
 
-1. `pool.persist` 沿用既有语义：落库失败只记日志、不抛出。此时内存中的会话配置与在跑的 reviewer 已是新值，接口返回成功，但 controller 重启后会回到旧值。
-2. 除此之外，接口返回 400 时不产生任何写入与审计事件。
+1. 池内会话的 `pool.persist` 沿用既有语义：落库失败只记日志、不抛出。此时内存中的会话配置与在跑的 reviewer 已是新值，接口返回成功，但 controller 重启后会回到旧值。
+2. 按需恢复的池外会话例外：落库是这次更新唯一的落点，失败时抛 `RuntimeError`（接口 500），不发审计事件，临时恢复的会话照常丢弃，重试即可。
+3. 除此之外，接口返回 400 时不产生任何写入与审计事件。
 
 ### 版本与发版
 
@@ -119,7 +121,7 @@ axcor：
 1. `ReviewerService.set_task_goal()`；`Orchestrator.set_session_reviewer_task_goal()` 与审计事件构造函数（`orchestrator_helpers.py`）；`SessionAPI.set_session_reviewer_task_goal()`。
 2. `SessionInfo.reviewer_task_goal` 的注释改为「会话当前生效的值」。
 3. agent-traceback：`_apply_overrides` 的 `reviewer_task_goal` 覆盖项两处同写；测试改用自带 reviewer 快照的 origin，断言 `criteria`、快照与重建的 reviewer 运行时配置。
-4. 内核测试：运行中会话更新后两处落点、在跑 reviewer、持久化与审计事件一致；空目标与不存在的会话被拒绝且无副作用；池外会话更新后不改变池驻留；workflow 成员会话不被拒。
+4. 内核测试：运行中会话更新后两处落点、在跑 reviewer、持久化与审计事件一致；空目标与不存在的会话被拒绝且无副作用；池外会话更新后不改变池驻留；workflow 成员会话不被拒；两处已不一致时提交等于 reviewer 快照的值也把 `criteria` 拉齐；审计事件只记发生变化的那一处；池外会话落库失败时抛错、不发事件且可重试。
 5. `docs/ARCHITECTURE.md` Session Orchestrator 第 6 条补充 `task_goal` 可会话内更新；`docs/event-system.md` 的 `LOG_AUTO` 发射点表补一行。
 6. 根 `pyproject.toml` 版本 bump 并发布。
 
@@ -136,15 +138,16 @@ opsbot：
 2. reviewer 关闭的会话，调用树行为与改动前一致。
 3. 点击 Reviewer 节点，弹窗显示当前 `task_goal` 的可编辑文本框与「更新」按钮；内容未改动或为空白时按钮禁用。
 4. 修改并点击「更新」后接口返回 200，随后 `GET /api/v1/sessions/{id}` 的 `reviewer_task_goal` 为新值。
-5. 运行中的会话，更新后的下一次评审（Stop、AskUserQuestion、阶段审查、自然语言提问）所用 prompt 的「会话任务目标」段为新值；更新前已开始的评审仍按旧目标出结论。
-6. 更新后 `criteria.task_goal` 与 `reviewer.task_goal` 相同，feedback evaluator 下一轮读到新值。
+5. 运行中的会话，更新后的下一次评审（Stop、AskUserQuestion、自然语言提问）所用 prompt 的「会话任务目标」段为新值；更新前已开始的评审仍按旧目标出结论。
+6. 更新后 `criteria.task_goal` 与 `reviewer.task_goal` 相同，feedback evaluator 下一轮读到新值；两处原本不一致的会话，提交等于任一处当前值的请求后也相同。
 7. 已结束的会话与已离开内存池的历史会话都能更新；重启 controller 后 `GET /api/v1/sessions/{id}` 仍返回新值；会话再次激活后 reviewer 按新目标评审。
 8. reviewer 已 `let_exit` 的会话仍可更新，恢复会话后按新目标重新评审。
 9. workflow 成员会话可直接更新，不被 409 拒绝；节点 retry 新派的成员使用 run 级配置。
 10. 交接产生的接续会话，其 `task_goal` 与原会话更新后的值一致。
 11. 检查点重放带 `reviewer_task_goal` 覆盖项、origin 自带 reviewer 快照时，fork 的 `reviewer.task_goal`、`criteria.task_goal` 与重建的 reviewer 运行时配置都是覆盖值。
 12. 空白目标与会话不存在均返回 400，且不改变会话配置、不发审计事件。
-13. 每次成功更新落一条 `action=reviewer_task_goal_updated` 的 `log_auto` 事件，含前后值；时间线不展示。
+13. 每次成功更新落一条 `action=reviewer_task_goal_updated` 的 `log_auto` 事件，只记发生变化的那一处（键不出现表示没变，`null` 表示此前没有配置）；时间线不展示。
 14. 更新不写项目 `workflow-controller.yaml` 与全局配置。
 15. `tests/contract/manifest.yaml` 与 `docs/api-contract.md` 包含新端点；相关内核测试、路由测试与前端测试通过。
-16. axcor 新版本发布后，opsbot 的 `pyproject.toml` 标签与 `axcor.lock` 指向该发布。
+16. 按需恢复的池外会话落库失败时接口返回 500，不发审计事件，不保留临时恢复的会话，重试后成功。
+17. axcor 新版本发布后，opsbot 的 `pyproject.toml` 标签与 `axcor.lock` 指向该发布。
