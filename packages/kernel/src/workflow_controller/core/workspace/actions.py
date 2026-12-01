@@ -53,10 +53,10 @@ __all__ = [
 class ScopeWorkspaceSpec:
     """建区请求的作用域规格：种类、属主、声明写路径与可选继承绑定。"""
 
-    scope_kind: ScopeKind
-    owner_ref: str | None = None
-    inherit_from: InheritBinding | None = None
-    claims: tuple[str, ...] = ()
+    scope_kind: ScopeKind  # 作用域种类：主写者或子代理（根经初始化建立）
+    owner_ref: str | None = None  # 属主引用：节点标识或会话标识
+    inherit_from: InheritBinding | None = None  # 可选的继承绑定：自上游检查点继承产物
+    claims: tuple[str, ...] = ()  # 声明的写路径 glob 清单，供出生期软预检
 
 
 @dataclass(frozen=True)
@@ -67,98 +67,97 @@ class PrepareScopeWorkspace:
     单会话主写者用固定 ``root/`` 落点承载终态检出。
     """
 
-    parent_scope_id: str
-    scope_key: str
-    spec: ScopeWorkspaceSpec
-    client_op_id: str
-    workspace_dir: Path | None = None
+    parent_scope_id: str  # 父作用域标识，在其闸门内自当前头建区
+    scope_key: str  # 新作用域标识，转义后决定工作区分支名与目录名
+    spec: ScopeWorkspaceSpec  # 作用域规格
+    client_op_id: str  # 操作号：幂等与崩溃恢复核对
+    workspace_dir: Path | None = None  # 显式工作区落点；缺省按作用域键转义落 workspaces/ 下
 
 
 @dataclass(frozen=True)
 class IntegrateScope:
     """集成动作请求：父闸门内串行集成，预检不过即拒绝。"""
 
-    scope_id: str
-    # 编排层出具的验收回执，核心不解读只随账留存
-    receipt: str | None
-    client_op_id: str
+    scope_id: str  # 待集成的作用域标识
+    receipt: str | None  # 编排层出具的验收回执，核心不解读只随账留存
+    client_op_id: str  # 操作号：幂等与崩溃恢复核对
 
 
 @dataclass(frozen=True)
 class RestoreScope:
     """恢复动作请求：把作用域文件态恢复到检查点，代次不符拒绝。"""
 
-    scope_id: str
-    checkpoint_id: str
-    client_op_id: str
-    expected_epoch: int
+    scope_id: str  # 待恢复的作用域标识
+    checkpoint_id: str  # 恢复到的检查点标识
+    client_op_id: str  # 操作号：幂等与崩溃恢复核对
+    expected_epoch: int  # 作用域预期代次，不符即拒绝
 
 
 @dataclass(frozen=True)
 class AbandonScope:
     """废弃动作请求：废弃作用域及后代工作区并各自换代。"""
 
-    scope_id: str
-    expected_scope_epoch: int
-    client_op_id: str
+    scope_id: str  # 待废弃的作用域标识
+    expected_scope_epoch: int  # 作用域预期代次，不符即拒绝
+    client_op_id: str  # 操作号：幂等与崩溃恢复核对
 
 
 @dataclass(frozen=True)
 class RestoreCommitted:
     """恢复落账确认：编排层失效计划已持久化，核心方可继续重建。"""
 
-    scope_id: str
-    client_op_id: str
+    scope_id: str  # 已恢复的作用域标识
+    client_op_id: str  # 对应恢复操作的操作号
 
 
 @dataclass(frozen=True)
 class ScopeWorkspacePrepared:
     """建区完成通知：新作用域身份、代次、两个基线提交与工作区路径。"""
 
-    scope_id: str
-    scope_epoch: int
-    base_commit: str
-    integration_base_commit: str
-    workspace_path: str
+    scope_id: str  # 新作用域标识
+    scope_epoch: int  # 作用域代次
+    base_commit: str  # 工作区基线提交（含物化产物），文件恢复起点
+    integration_base_commit: str  # 建区时的父集成头
+    workspace_path: str  # 工作区目录路径
 
 
 @dataclass(frozen=True)
 class ScopeIntegrated:
     """集成成功通知：父线新头与写者进入父树的路径清单。"""
 
-    scope_id: str
-    parent_scope_id: str
-    new_parent_head: str
-    integrated_paths: tuple[str, ...]
+    scope_id: str  # 已集成的作用域标识
+    parent_scope_id: str  # 集成进入的父作用域标识
+    new_parent_head: str  # 集成后父线新头
+    integrated_paths: tuple[str, ...]  # 写者进入父树的路径清单
 
 
 @dataclass(frozen=True)
 class ScopeIntegrationRejected:
     """集成拒绝通知：冲突 payload 含冲突路径与双方身份。"""
 
-    scope_id: str
-    parent_scope_id: str
-    conflict: IntegrationConflict
+    scope_id: str  # 被拒的作用域标识
+    parent_scope_id: str  # 目标父作用域标识
+    conflict: IntegrationConflict  # 冲突详情：冲突路径与双方身份
 
 
 @dataclass(frozen=True)
 class ScopeRestored:
     """恢复完成通知：作用域新代次与当前根代次。"""
 
-    scope_id: str
-    new_scope_epoch: int
-    root_epoch: int
-    checkpoint_id: str = ""
-    abandoned_descendants: tuple[tuple[str, int], ...] = ()
+    scope_id: str  # 已恢复的作用域标识
+    new_scope_epoch: int  # 恢复后的作用域代次
+    root_epoch: int  # 恢复后作用域所属的根代次
+    checkpoint_id: str = ""  # 恢复所用的检查点标识，可缺省
+    abandoned_descendants: tuple[tuple[str, int], ...] = ()  # 随恢复废弃的后代及其新代次
 
 
 @dataclass(frozen=True)
 class ScopeAbandoned:
     """废弃完成通知：目标与一并废弃的后代各自新代次。"""
 
-    scope_id: str
-    new_scope_epoch: int
-    abandoned_descendants: tuple[tuple[str, int], ...]
+    scope_id: str  # 已废弃的目标作用域标识
+    new_scope_epoch: int  # 目标作用域的新代次
+    abandoned_descendants: tuple[tuple[str, int], ...]  # 一并废弃的后代及其新代次
 
 
 @dataclass(frozen=True)
@@ -172,16 +171,16 @@ class IntegrationLineRetracted:
     内）；线不动时 new_root_head 即旧头、new_root_epoch 不变。
     """
 
-    new_root_head: str
-    new_root_epoch: int
-    target_commit: str
-    invalidated: tuple[tuple[str, int], ...] = ()
-    preserved: tuple[str, ...] = ()
+    new_root_head: str  # 回退后的集成线头
+    new_root_epoch: int  # 回退后的根代次
+    target_commit: str  # 回退点提交
+    invalidated: tuple[tuple[str, int], ...] = ()  # 失效作用域及其新代次
+    preserved: tuple[str, ...] = ()  # 按原集成序换序重放的保留者
 
 
 @dataclass(frozen=True)
 class CheckpointRecorded:
     """检查点落账通知：生命周期点自动打点的回执。"""
 
-    scope_id: str
-    checkpoint_id: str
+    scope_id: str  # 打点的作用域标识
+    checkpoint_id: str  # 新落的检查点标识
