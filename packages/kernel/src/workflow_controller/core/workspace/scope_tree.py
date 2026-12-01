@@ -309,8 +309,15 @@ class ScopeTree:
         expected_scope_epoch: int,
         abandon_op_id: str | None = None,
     ) -> list[AbandonedScope]:
-        """废弃作用域及其全部后代：各自换代一次，旧代次回执随之全部失效。"""
+        """废弃作用域及其全部后代：各自换代一次，旧代次回执随之全部失效。
+
+        根不在废弃目标内。发起废弃的操作号只随行记录：同号重放的识别
+        在协调器层——代次不符时由其比对行内操作号后按原结果回执，本层
+        对代次不符一律拒绝。
+        """
         target = await self.require_scope_epoch(scope_id, expected_scope_epoch)
+        if target.scope_kind is ScopeKind.ROOT:
+            raise ScopeTreeError(f"根作用域不可废弃：{scope_id}")
         abandoned = [
             AbandonedScope(scope_id=target.scope_id, new_scope_epoch=target.scope_epoch + 1)
         ]

@@ -151,6 +151,42 @@ async def test_create_scope_validates_tree_shape() -> None:
         )
 
 
+async def test_list_all_scopes_orders_root_first_dfs() -> None:
+    """全树列出：根在前、父先子后的深度优先序；空树返回空。"""
+    assert await ScopeTree().list_all_scopes() == []
+
+    tree = await _tree_with_active_writer()
+    await tree.create_child_scope(
+        scope_id="agent-1",
+        parent_scope_id="node-a",
+        scope_kind=ScopeKind.SUBAGENT,
+        integration_base_commit="commit-node-a",
+    )
+    await tree.create_child_scope(
+        scope_id="node-b",
+        parent_scope_id="run-root",
+        scope_kind=ScopeKind.MAIN_WRITER,
+        integration_base_commit="commit-line",
+    )
+    await tree.activate_scope(
+        "node-b", workspace_ref="/work/node-b", scope_base_commit="commit-node-b"
+    )
+    await tree.create_child_scope(
+        scope_id="agent-2",
+        parent_scope_id="node-b",
+        scope_kind=ScopeKind.SUBAGENT,
+        integration_base_commit="commit-node-b",
+    )
+
+    assert [item.scope_id for item in await tree.list_all_scopes()] == [
+        "run-root",
+        "node-a",
+        "agent-1",
+        "node-b",
+        "agent-2",
+    ]
+
+
 async def test_lifecycle_transitions_follow_table() -> None:
     tree = await _tree_with_active_writer()
 
@@ -261,6 +297,20 @@ async def test_abandon_released_scope_bumps_epoch_only() -> None:
     assert node.state is ScopeState.DISCARDED
 
 
+async def test_abandon_rejects_root_scope() -> None:
+    """根不可废弃：根的生命周期走集成线，树须原样可用。"""
+    tree = await _tree_with_active_writer()
+
+    with pytest.raises(ScopeTreeError):
+        await tree.abandon_scope("run-root", expected_scope_epoch=1)
+
+    root = await tree.get_scope("run-root")
+    assert root is not None
+    assert root.state is ScopeState.ACTIVE
+    assert root.scope_epoch == 1
+    assert await tree.advance_root_epoch(expected_root_epoch=1) == 2
+
+
 async def test_discarded_scope_rebuilds_on_current_root_epoch() -> None:
     tree = await _tree_with_active_writer()
     await tree.abandon_scope("node-a", expected_scope_epoch=1)
@@ -292,6 +342,47 @@ async def test_discarded_scope_rebuilds_on_current_root_epoch() -> None:
             scope_base_commit="commit-node-a-3",
             integration_base_commit="commit-line-3",
         )
+
+
+async def test_restore_keeps_target_active_and_discards_descendants() -> None:
+    """组检查点恢复的记录步：目标换代而状态不变，后代废弃换代。"""
+    tree = await _tree_with_active_writer()
+    await tree.create_child_scope(
+        scope_id="agent-1",
+        parent_scope_id="node-a",
+        scope_kind=ScopeKind.SUBAGENT,
+        integration_base_commit="commit-node-a",
+    )
+    await tree.activate_scope(
+        "agent-1", workspace_ref="/work/agent-1", scope_base_commit="commit-agent-1"
+    )
+    await tree.create_child_scope(
+        scope_id="agent-2",
+        parent_scope_id="agent-1",
+        scope_kind=ScopeKind.SUBAGENT,
+        integration_base_commit="commit-agent-1",
+    )
+
+    restored, abandoned = await tree.restore_scope("node-a", expected_scope_epoch=1)
+
+    assert (restored.scope_id, restored.new_scope_epoch) == ("node-a", 2)
+    assert [(item.scope_id, item.new_scope_epoch) for item in abandoned] == [
+        ("agent-1", 2),
+        ("agent-2", 2),
+    ]
+    target = await tree.get_scope("node-a")
+    assert target is not None
+    assert target.state is ScopeState.ACTIVE
+    assert target.scope_epoch == 2
+    for scope_id in ("agent-1", "agent-2"):
+        record = await tree.get_scope(scope_id)
+        assert record is not None
+        assert record.state is ScopeState.DISCARDED
+        assert record.scope_epoch == 2
+
+    with pytest.raises(ScopeTreeError) as stale_restore:
+        await tree.restore_scope("node-a", expected_scope_epoch=1)
+    assert stale_restore.value.current_scope_epoch == 2
 
 
 async def test_root_epoch_rejects_stale_requests_and_baselines() -> None:

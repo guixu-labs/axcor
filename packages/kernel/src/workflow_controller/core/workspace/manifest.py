@@ -248,6 +248,7 @@ class WorkspaceManifest:
             _git_exclude(pathspec)
             for pathspec in (
                 *self.writer_local,
+                *self.rebuildable_pathspecs,
                 *self.shared_readonly,
                 *self.shared_exclusive,
                 *self.external,

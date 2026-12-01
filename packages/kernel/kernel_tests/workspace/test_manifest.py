@@ -65,6 +65,20 @@ def test_rebuild_script_upgrades_path_to_rebuildable() -> None:
     assert ":(exclude,glob)op/build/**" in specs
 
 
+def test_rebuild_key_outside_writer_local_stays_out_of_line() -> None:
+    """桶外独立声明的可重建键同样不入集成线：线提交与集成 diff 一并排除。"""
+    manifest = WorkspaceManifest(
+        rebuild_scripts={"generated/**": RebuildScript(cmd="make gen", verify="make check")}
+    )
+
+    policy = manifest.classify_path("generated/out.rs")
+    assert policy.integration is IntegrationPolicy.WRITER_LOCAL
+    assert policy.rollback is RollbackPolicy.REBUILDABLE
+    assert ":(exclude,glob)generated/**" in manifest.git_scope_commit_exclude_specs()
+    assert ":(exclude,glob)generated/**" in manifest.git_line_commit_exclude_specs()
+    assert ":(exclude,glob)generated/**" in manifest.git_diff_restriction_specs()
+
+
 def test_incomplete_rebuild_script_falls_back_to_checkpointed() -> None:
     """脚本或验收缺失的重建声明降级为随检查点。"""
     manifest = WorkspaceManifest(

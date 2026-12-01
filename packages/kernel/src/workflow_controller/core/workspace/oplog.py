@@ -199,7 +199,11 @@ class SagaOplog:
         )
 
     async def commit(self, client_op_id: str, *, result: object = None) -> SagaOperation:
-        """落账完成后收尾：结果随行保存，同操作号重复请求原样返回。"""
+        """落账完成后收尾：结果随行保存。
+
+        重复收尾按阶段跳跃拒绝；崩溃后调用方的重放经 begin 幂等取回
+        原行，不经此入口。
+        """
         operation = self._require_operation(client_op_id)
         if operation.phase is not OperationPhase.GIT_WRITTEN:
             raise OplogError(f"未记新头不可收尾：{client_op_id}（{operation.phase.value}）")
