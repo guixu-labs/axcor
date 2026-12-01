@@ -387,32 +387,12 @@ class Session:
             await self.emit_outcome("paused")
 
     async def play(self) -> None:
-        self.pause_requested = False
-        self.pause_event.set()
-        self._stop_requested = False
-        self.last_stop_reason = None
-        self.state = SessionState.RUNNING
-        self.loop_status = "yes"
-        self.stop_reason = None
-        self.result = None
-        # 新执行段的超时预算从零计，避免沿用上一次运行的耗时。
-        self.active_seconds = 0.0
-        self._active_since = None
+        self._reset_execution_segment()
 
     async def resume(self) -> None:
         """接续已记录的运行时会话，缺少 ID 时启动新的运行时会话。"""
         self._resume_next = True
-        self.pause_requested = False
-        self.pause_event.set()
-        self._stop_requested = False
-        self.last_stop_reason = None
-        self.state = SessionState.RUNNING
-        self.loop_status = "yes"
-        self.stop_reason = None
-        self.result = None
-        # 续跑按新执行段计时，旧执行段耗时不挤占本段预算。
-        self.active_seconds = 0.0
-        self._active_since = None
+        self._reset_execution_segment()
 
     async def inject_prompt(self, prompt: str) -> None:
         await self._manual_prompt_queue.put(prompt)
@@ -484,6 +464,19 @@ class Session:
     def mark_stage_reviewed(self, index: int) -> None:
         """记录最近一次 per-stage review 审完的阶段索引。"""
         self._last_reviewed_stage_index = index
+
+    def _reset_execution_segment(self) -> None:
+        """按新执行段重置控制标志与状态：超时预算从零计，不沿用上一段耗时。"""
+        self.pause_requested = False
+        self.pause_event.set()
+        self._stop_requested = False
+        self.last_stop_reason = None
+        self.state = SessionState.RUNNING
+        self.loop_status = "yes"
+        self.stop_reason = None
+        self.result = None
+        self.active_seconds = 0.0
+        self._active_since = None
 
     def _create_driver_for_query(self, iteration: int) -> Driver:
         from workflow_controller.driver.factory import create_driver

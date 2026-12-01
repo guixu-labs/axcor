@@ -314,34 +314,9 @@ class ReviewerInterceptor:
         prior = self._host.get_stop_block_count(block_key)
         reviewer = self._host.reviewer_for(mig_session_id)
 
-        # 在途子代理非空时直接放行本次 Stop：主 agent 只是在等子代理结果，
-        # 原查询仍在运行，不经 reviewer 判定。检查必须先于疑问句分支，
-        # 否则带疑问句的等待会被误路由到提问路径造成刷屏。
-        background_tasks = event.data.get("background_tasks")
-        if isinstance(background_tasks, list):
-            in_flight = [
-                {"id": task.get("id"), "type": task.get("type"), "status": task.get("status")}
-                for task in background_tasks
-                if isinstance(task, dict)
-            ]
-            hook = "stop_hook_background_task_wait"
-        else:
-            in_flight = [
-                {**agent, "agent_id": agent_id}
-                for agent_id, agent in self._host.subagent_status(mig_session_id).items()
-            ]
-            hook = "stop_hook_native_subagent_wait"
-        if in_flight:
-            self._emitter.emit_async(
-                mig_session_id,
-                hook,
-                {
-                    "action": "stop",
-                    "rationale": "query remains active while background work runs",
-                    "background_tasks": in_flight,
-                },
-            )
-            return InterceptResult(action="stop")
+        wait_result = self._in_flight_wait_stop(event, mig_session_id)
+        if wait_result is not None:
+            return wait_result
 
         if (
             reviewer is not None
@@ -371,6 +346,39 @@ class ReviewerInterceptor:
         if result is None:
             return InterceptResult(action="stop")
         return InterceptResult(action="block", feedback=result.get("reason", ""))
+
+    def _in_flight_wait_stop(self, event: Event, mig_session_id: str) -> InterceptResult | None:
+        """在途后台任务/子代理非空时放行本次 Stop（None = 无在途任务，继续走 reviewer 判定）。
+
+        主 agent 只是在等子代理结果，原查询仍在运行，不经 reviewer 判定。
+        检查必须先于疑问句分支，否则带疑问句的等待会被误路由到提问路径造成刷屏。
+        """
+        background_tasks = event.data.get("background_tasks")
+        if isinstance(background_tasks, list):
+            in_flight = [
+                {"id": task.get("id"), "type": task.get("type"), "status": task.get("status")}
+                for task in background_tasks
+                if isinstance(task, dict)
+            ]
+            hook = "stop_hook_background_task_wait"
+        else:
+            in_flight = [
+                {**agent, "agent_id": agent_id}
+                for agent_id, agent in self._host.subagent_status(mig_session_id).items()
+            ]
+            hook = "stop_hook_native_subagent_wait"
+        if not in_flight:
+            return None
+        self._emitter.emit_async(
+            mig_session_id,
+            hook,
+            {
+                "action": "stop",
+                "rationale": "query remains active while background work runs",
+                "background_tasks": in_flight,
+            },
+        )
+        return InterceptResult(action="stop")
 
     def _emit_auq_llm_decision(self, session_id: str, questions: list[Any], decision: Any) -> None:
         """把 AUQ 的 LLM 判定经 pretool_hook_llm 事件外发（两个 AUQ 入口共用）。"""

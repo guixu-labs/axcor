@@ -23,7 +23,7 @@ import logging
 import os
 import re
 from collections import deque
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit, urlunsplit
@@ -358,19 +358,6 @@ class CodexCLIDriver(CLIDriverBase):
         self._codex_bin: str = codex_bin
         self._command_prefix: list[str] = command_prefix or []
 
-    def refresh_hooks(
-        self,
-        project_dir: Path,
-        *,
-        hook_server_active: bool,
-        hook_server_host: str,
-        hook_server_port: int,
-    ) -> None:
-        """Refresh managed hooks and require a live Hook Server."""
-        if not hook_server_active:
-            raise HookServerStartupError("Codex CLI session requires an active Hook Server")
-        CodexHookConfigWriter().prepare(project_dir)
-
     @property
     def codex_bin(self) -> str:
         """本 driver 启动的 codex 可执行文件。"""
@@ -401,6 +388,32 @@ class CodexCLIDriver(CLIDriverBase):
         """构造时给定的默认权限模式（沙箱模式）。"""
         return self._permission_mode
 
+    @staticmethod
+    async def _notify_subagent_starts(
+        data: dict[str, Any] | None,
+        agent_by_thread: dict[str, str],
+        session_id: str,
+        hooks: DriverHooks | None,
+    ) -> None:
+        """通知原生子代理启动事件。"""
+        if hooks is None or hooks.on_subagent_start is None:
+            return
+        for start in _codex_subagent_starts(data, agent_by_thread):
+            await hooks.on_subagent_start(session_id, start)
+
+    def refresh_hooks(
+        self,
+        project_dir: Path,
+        *,
+        hook_server_active: bool,
+        hook_server_host: str,
+        hook_server_port: int,
+    ) -> None:
+        """Refresh managed hooks and require a live Hook Server."""
+        if not hook_server_active:
+            raise HookServerStartupError("Codex CLI session requires an active Hook Server")
+        CodexHookConfigWriter().prepare(project_dir)
+
     def query_for_evaluation(
         self, prompt: str, *, model: str | None, env: dict[str, str]
     ) -> AsyncIterator[Event]:
@@ -425,19 +438,6 @@ class CodexCLIDriver(CLIDriverBase):
             permission_mode="read-only",
             env=env,
         )
-
-    @staticmethod
-    async def _notify_subagent_starts(
-        data: dict[str, Any] | None,
-        agent_by_thread: dict[str, str],
-        session_id: str,
-        hooks: DriverHooks | None,
-    ) -> None:
-        """通知原生子代理启动事件。"""
-        if hooks is None or hooks.on_subagent_start is None:
-            return
-        for start in _codex_subagent_starts(data, agent_by_thread):
-            await hooks.on_subagent_start(session_id, start)
 
     def _query_events(self, prompt: str, opts: QueryOptions) -> AsyncIterator[Event]:
         """返回 codex exec 查询事件流。"""
@@ -1035,7 +1035,7 @@ def _error_events(error: str, session_id: str, iteration: int) -> list[Event]:
 
 def _resolve_codex_reset_at(error: str, *, now: datetime | None = None) -> datetime:
     """Resolve a Codex rate-limit reset time, using a conservative fallback."""
-    current = now or datetime.now().astimezone()
+    current = now or datetime.now(UTC).astimezone()
     match = _RATE_LIMIT_RESET_RE.search(error)
     if match is None:
         return current + _RATE_LIMIT_FALLBACK

@@ -143,58 +143,72 @@ def _explicit_project_yaml(project_dir: str) -> dict[str, Any]:
     return explicit
 
 
+def _merge_loop_project_yaml(data: dict[str, Any], loop_partial: dict[str, Any]) -> None:
+    """合并 loop 项目字段进 yaml 数据（保留已有 loop 键）。"""
+    lp = data.get("loop")
+    if not isinstance(lp, dict):
+        lp = {}
+    if "evaluator" in loop_partial:
+        lp["evaluator"] = loop_partial["evaluator"]
+    if "max_iterations" in loop_partial:
+        lp["max_iterations"] = loop_partial["max_iterations"]
+    data["loop"] = lp
+
+
+def _yaml_thinking_mode(reviewer_partial: dict[str, Any]) -> str | None:
+    """解析 reviewer thinking_mode（兼容旧 thinking_enabled 布尔），非法/未给返回 None。"""
+    thinking_mode = reviewer_partial.get("thinking_mode")
+    if thinking_mode in (None, "") and isinstance(reviewer_partial.get("thinking_enabled"), bool):
+        thinking_mode = "enabled" if reviewer_partial["thinking_enabled"] else "disabled"
+    if thinking_mode in ("disabled", "enabled", "adaptive", "omitted"):
+        return thinking_mode
+    return None
+
+
+def _merge_reviewer_project_yaml(data: dict[str, Any], reviewer_partial: dict[str, Any]) -> None:
+    """合并 reviewer 项目字段进 yaml 数据，保留未触及的键。"""
+    rv = data.get("reviewer")
+    if not isinstance(rv, dict):
+        rv = {}
+    touched = False
+    if "task_goal" in reviewer_partial:
+        rv["task_goal"] = reviewer_partial["task_goal"]
+        touched = True
+    thinking_mode = _yaml_thinking_mode(reviewer_partial)
+    if thinking_mode is not None:
+        rv["thinking_mode"] = thinking_mode
+        touched = True
+    if "thinking_budget_tokens" in reviewer_partial:
+        try:
+            rv["thinking_budget_tokens"] = max(
+                1024, int(reviewer_partial["thinking_budget_tokens"])
+            )
+            touched = True
+        except (TypeError, ValueError):
+            pass
+    if "max_tokens" in reviewer_partial:
+        raw_max_tokens = reviewer_partial["max_tokens"]
+        if raw_max_tokens is not None:
+            try:
+                max_tokens = int(raw_max_tokens)
+            except (TypeError, ValueError):
+                raise ValueError("reviewer.max_tokens must be an integer") from None
+            rv["max_tokens"] = max(MIN_REVIEWER_MAX_TOKENS, max_tokens)
+            touched = True
+    if touched:
+        data["reviewer"] = rv
+
+
 def _merge_project_yaml_data(data: dict[str, Any], partial: dict[str, Any]) -> None:
     """把 partial 的项目字段合并进 yaml 读出的 data（保键合并，未触及的键不动）。"""
     # 顶层项目标量
     for k in ("model", "runtime", "cli_wrapper", "starting_prompt", "system_prompt"):
         if k in partial:
             data[k] = partial[k]
-    # loop 合并(保留已有 loop 键)
     if isinstance(partial.get("loop"), dict):
-        lp = data.get("loop")
-        if not isinstance(lp, dict):
-            lp = {}
-        if "evaluator" in partial["loop"]:
-            lp["evaluator"] = partial["loop"]["evaluator"]
-        if "max_iterations" in partial["loop"]:
-            lp["max_iterations"] = partial["loop"]["max_iterations"]
-        data["loop"] = lp
-    # reviewer 项目字段合并，保留未触及的键。
+        _merge_loop_project_yaml(data, partial["loop"])
     if isinstance(partial.get("reviewer"), dict):
-        rv = data.get("reviewer")
-        if not isinstance(rv, dict):
-            rv = {}
-        touched = False
-        if "task_goal" in partial["reviewer"]:
-            rv["task_goal"] = partial["reviewer"]["task_goal"]
-            touched = True
-        thinking_mode = partial["reviewer"].get("thinking_mode")
-        if thinking_mode in (None, "") and isinstance(
-            partial["reviewer"].get("thinking_enabled"), bool
-        ):
-            thinking_mode = "enabled" if partial["reviewer"]["thinking_enabled"] else "disabled"
-        if thinking_mode in ("disabled", "enabled", "adaptive", "omitted"):
-            rv["thinking_mode"] = thinking_mode
-            touched = True
-        if "thinking_budget_tokens" in partial["reviewer"]:
-            try:
-                rv["thinking_budget_tokens"] = max(
-                    1024, int(partial["reviewer"]["thinking_budget_tokens"])
-                )
-                touched = True
-            except (TypeError, ValueError):
-                pass
-        if "max_tokens" in partial["reviewer"]:
-            raw_max_tokens = partial["reviewer"]["max_tokens"]
-            if raw_max_tokens is not None:
-                try:
-                    max_tokens = int(raw_max_tokens)
-                except (TypeError, ValueError):
-                    raise ValueError("reviewer.max_tokens must be an integer") from None
-                rv["max_tokens"] = max(MIN_REVIEWER_MAX_TOKENS, max_tokens)
-                touched = True
-        if touched:
-            data["reviewer"] = rv
+        _merge_reviewer_project_yaml(data, partial["reviewer"])
 
 
 def _apply_web_fields(cfg: AppConfig, partial: dict[str, Any]) -> None:

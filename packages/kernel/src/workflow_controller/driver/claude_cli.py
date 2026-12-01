@@ -93,22 +93,6 @@ class ClaudeCLIDriver(CLIDriverBase):
         self._command_prefix: list[str] = command_prefix or []
         self._pre_trust = pre_trust
 
-    def refresh_hooks(
-        self,
-        project_dir: Path,
-        *,
-        hook_server_active: bool,
-        hook_server_host: str,
-        hook_server_port: int,
-    ) -> None:
-        """Refresh Claude CLI HTTP hooks and require a live Hook Server."""
-        if not hook_server_active:
-            raise HookServerStartupError("Claude CLI session requires an active Hook Server")
-        HookConfigGenerator(
-            port=hook_server_port,
-            host=hook_server_host,
-        ).write_settings(project_dir.resolve())
-
     @property
     def claude_bin(self) -> str:
         """本 driver 启动的 claude 可执行文件。"""
@@ -151,6 +135,22 @@ class ClaudeCLIDriver(CLIDriverBase):
         for start in lineage.observe_raw(line_bytes):
             if start["agent_id"]:
                 await hooks.on_subagent_start(session_id, start)
+
+    def refresh_hooks(
+        self,
+        project_dir: Path,
+        *,
+        hook_server_active: bool,
+        hook_server_host: str,
+        hook_server_port: int,
+    ) -> None:
+        """Refresh Claude CLI HTTP hooks and require a live Hook Server."""
+        if not hook_server_active:
+            raise HookServerStartupError("Claude CLI session requires an active Hook Server")
+        HookConfigGenerator(
+            port=hook_server_port,
+            host=hook_server_host,
+        ).write_settings(project_dir.resolve())
 
     async def _query_events(self, prompt: str, opts: QueryOptions) -> AsyncIterator[Event]:
         """执行一次 claude CLI 查询（stream-json 行解析见模块级函数）。"""

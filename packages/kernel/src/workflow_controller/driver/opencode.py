@@ -429,7 +429,7 @@ class OpenCodeDriver(CLIDriverBase):
         hooks: DriverHooks | None,
     ) -> AsyncIterator[Event]:
         """流式消费 opencode stdout、发收尾事件并清理 poller / 进程 / gate。"""
-        from workflow_controller.session.events import Event, EventType
+        from workflow_controller.session.events import EventType
 
         session_id = run.session_id
         iteration = run.iteration
@@ -450,31 +450,10 @@ class OpenCodeDriver(CLIDriverBase):
                 saw_step_finish = saw_step_finish or event.event_type == EventType.STEP_FINISH
                 saw_error = saw_error or event.event_type == EventType.ERROR
                 yield event
-            try:
-                await asyncio.wait_for(proc.wait(), timeout=5.0)
-            except TimeoutError:
-                kill_proc_group(proc)
-                await proc.wait()
-            # 与 codex_cli 同口径：崩溃/非零退出不得伪装成正常结束（用户停止除外）
-            if (
-                proc.returncode
-                and not saw_step_finish
-                and not saw_error
-                and not self._stop_event.is_set()
+            async for event in self._exit_events(
+                proc, run, saw_step_finish=saw_step_finish, saw_error=saw_error
             ):
-                logger.error("opencode exited with code %s session=%s", proc.returncode, session_id)
-                yield Event.create(
-                    session_id=session_id,
-                    iteration=iteration,
-                    event_type=EventType.ERROR,
-                    data={"error": f"opencode exited with code {proc.returncode}"},
-                )
-            yield Event.create(
-                session_id=session_id,
-                iteration=iteration,
-                event_type=EventType.ITERATION_END,
-                data={"reason": "proc_exit"},
-            )
+                yield event
         except asyncio.CancelledError:
             kill_proc_group(proc)
             raise
@@ -497,6 +476,39 @@ class OpenCodeDriver(CLIDriverBase):
                 with contextlib.suppress(BaseException):
                     await poller
             await self._teardown_run(proc, run)
+
+    async def _exit_events(
+        self,
+        proc: asyncio.subprocess.Process,
+        run: _PreparedRun,
+        *,
+        saw_step_finish: bool,
+        saw_error: bool,
+    ) -> AsyncIterator[Event]:
+        """进程退出收尾：等待退出、非零退出补错误事件（用户停止除外）、发 ITERATION_END。"""
+        from workflow_controller.session.events import Event, EventType
+
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=5.0)
+        except TimeoutError:
+            kill_proc_group(proc)
+            await proc.wait()
+        # 与 codex_cli 同口径：崩溃/非零退出不得伪装成正常结束（用户停止除外）
+        crashed = bool(proc.returncode) and not saw_step_finish and not saw_error
+        if crashed and not self._stop_event.is_set():
+            logger.error("opencode exited with code %s session=%s", proc.returncode, run.session_id)
+            yield Event.create(
+                session_id=run.session_id,
+                iteration=run.iteration,
+                event_type=EventType.ERROR,
+                data={"error": f"opencode exited with code {proc.returncode}"},
+            )
+        yield Event.create(
+            session_id=run.session_id,
+            iteration=run.iteration,
+            event_type=EventType.ITERATION_END,
+            data={"reason": "proc_exit"},
+        )
 
     async def _stream_line_events(
         self,

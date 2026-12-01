@@ -355,7 +355,8 @@ class TestFeedbackEvaluatorLLMCall:
         # Claude 驱动自带评估默认模型，基类不声明 Claude 专属回退。
         assert options.model == "claude-sonnet-4-6"
 
-    def test_evaluation_default_model_is_driver_owned(self) -> None:
+    @staticmethod
+    def test_evaluation_default_model_is_driver_owned() -> None:
         """反馈评估默认模型由各驱动自备，运行时中立基类不声明 Claude 专属默认。"""
         assert Driver.evaluation_default_model == ""
         assert ClaudeSDKDriver.evaluation_default_model == "claude-sonnet-4-6"

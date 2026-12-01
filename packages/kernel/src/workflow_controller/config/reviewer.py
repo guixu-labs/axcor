@@ -20,10 +20,10 @@ from typing import TYPE_CHECKING, Any
 
 import yaml
 
+from workflow_controller.config.settings import MIN_REVIEWER_MAX_TOKENS
+
 if TYPE_CHECKING:
     from workflow_controller.config.settings import ReviewerConfig, ThinkingMode
-
-from workflow_controller.config.settings import MIN_REVIEWER_MAX_TOKENS
 
 
 @dataclass(frozen=True)

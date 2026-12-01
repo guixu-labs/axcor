@@ -119,12 +119,12 @@ def _load_existing_settings(settings_file: Path) -> dict[str, Any]:
 
 def _managed_hook_paths(hooks: dict[str, Any]) -> frozenset[str]:
     """取 controller 生成的 HTTP hook 端点路径，作为认领旧条目的依据。"""
-    return frozenset(
-        urlsplit(hook["url"]).path
-        for groups in hooks.values()
-        for group in groups
-        for hook in group["hooks"]
-    )
+    paths: set[str] = set()
+    for groups in hooks.values():
+        for group in groups:
+            for hook in group["hooks"]:
+                paths.add(urlsplit(hook["url"]).path)
+    return frozenset(paths)
 
 
 def _is_managed(group: Any, host: str, managed_paths: frozenset[str]) -> bool:

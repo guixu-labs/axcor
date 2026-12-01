@@ -35,15 +35,18 @@ async def test_stop_http_uses_background_snapshot_before_reviewer(tmp_path) -> N
     )
     orch = Orchestrator(config, default_project_dir=tmp_path / "stop.db")
     await orch.start()
-    orch._cli_to_workflow_controller_session["claude-1"] = "worker-1"
+    getattr(orch, "_cli_to_workflow_controller_session")["claude-1"] = "worker-1"
     calls: list[str] = []
 
     async def decide_stop(context: str) -> HookDecision:
         calls.append(context)
         return HookDecision("block_with_feedback", "继续完成工作", "unfinished")
 
-    orch.reviewer_for = lambda _sid: SimpleNamespace(decide_stop=decide_stop)
-    server = HookServer(port=0, on_stop_request=orch._handle_stop_request)
+    def reviewer_for(_sid: str) -> SimpleNamespace:
+        return SimpleNamespace(decide_stop=decide_stop)
+
+    orch.reviewer_for = reviewer_for
+    server = HookServer(port=0, on_stop_request=getattr(orch, "_handle_stop_request"))
     try:
         async with TestClient(TestServer(server.app)) as client:
             for task_type in ("shell", "subagent"):

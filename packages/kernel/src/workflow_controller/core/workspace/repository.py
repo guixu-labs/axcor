@@ -24,6 +24,16 @@ seed 物化 writer_local 路径后提交建区基线。
 
 from __future__ import annotations
 
+__all__ = [
+    "INNER_GIT_RESERVED_PATH",
+    "ROOT_INTEGRATION_REF",
+    "ROOT_SEED_REF",
+    "RootRefs",
+    "ScopeWorkspace",
+    "WorkspaceRepository",
+    "WorkspaceRepositoryError",
+]
+
 import asyncio
 import os
 import shutil
@@ -34,16 +44,6 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
-
-__all__ = [
-    "INNER_GIT_RESERVED_PATH",
-    "ROOT_INTEGRATION_REF",
-    "ROOT_SEED_REF",
-    "RootRefs",
-    "ScopeWorkspace",
-    "WorkspaceRepository",
-    "WorkspaceRepositoryError",
-]
 
 # 用户 .git 在基线树中的保留路径：避开 git 保留名，恢复端可按需还原
 INNER_GIT_RESERVED_PATH = ".workflow-controller-inner-git"
@@ -115,7 +115,8 @@ class ScopeWorkspace:
 def _chunked(items: Sequence[str], size: int) -> Iterator[Sequence[str]]:
     """按块切分序列，避免超长命令行。"""
     for start in range(0, len(items), size):
-        yield items[start : start + size]
+        end = start + size
+        yield items[start:end]
 
 
 class WorkspaceRepository:
@@ -270,7 +271,7 @@ class WorkspaceRepository:
             ["update-index", "-z", "--force-remove", "--stdin"],
             work_tree=self.root_dir,
             cwd=self.root_dir,
-            input=payload,
+            stdin_text=payload,
         )
         return await self._commit_on_integration_line("workspace integration line init")
 
@@ -309,7 +310,7 @@ class WorkspaceRepository:
         work_tree: Path | None = None,
         index_file: Path | None = None,
         cwd: Path | None = None,
-        input: str | None = None,
+        stdin_text: str | None = None,
     ) -> str:
         """私有仓级 git 调用（GIT_DIR 固定指向 repo.git）。"""
         return await self._run_git(
@@ -318,7 +319,7 @@ class WorkspaceRepository:
             work_tree=work_tree,
             index_file=index_file,
             cwd=cwd,
-            input=input,
+            stdin_text=stdin_text,
         )
 
     async def _run_workspace_git(self, workspace_path: Path, args: Sequence[str]) -> str:
@@ -333,7 +334,7 @@ class WorkspaceRepository:
         work_tree: Path | None = None,
         index_file: Path | None = None,
         cwd: Path | None = None,
-        input: str | None = None,
+        stdin_text: str | None = None,
     ) -> str:
         """执行 git 子进程：分离环境显式注入，成功返回 stdout。"""
         env = dict(os.environ)
@@ -353,14 +354,14 @@ class WorkspaceRepository:
                 *args,
                 cwd=str(cwd) if cwd is not None else None,
                 env=env,
-                stdin=asyncio.subprocess.PIPE if input is not None else None,
+                stdin=asyncio.subprocess.PIPE if stdin_text is not None else None,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
         except FileNotFoundError as exc:
             raise WorkspaceRepositoryError("git 不可用") from exc
         stdout_bytes, stderr_bytes = await proc.communicate(
-            input.encode("utf-8", "surrogateescape") if input is not None else None
+            stdin_text.encode("utf-8", "surrogateescape") if stdin_text is not None else None
         )
         # stdout 可能被回灌给 git（ls-files 输出进 update-index/checkout）：surrogateescape
         # 保证非 UTF-8 路径字节可往返；stderr 仅供诊断，替换非法字节即可

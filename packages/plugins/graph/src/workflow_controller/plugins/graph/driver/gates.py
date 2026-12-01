@@ -74,8 +74,11 @@ def judge_verdict_last_line(text: str) -> bool | None:
     last = lines[-1]
     if _VERDICT_NEG_RE.search(last):
         zero = _ZERO_FAILURE_RE.search(last)
-        if zero and not _VERDICT_NEG_RE.search(last[: zero.start()] + last[zero.end() :]):
-            return None
+        if zero:
+            zero_start = zero.start()
+            zero_end = zero.end()
+            if not _VERDICT_NEG_RE.search(last[:zero_start] + last[zero_end:]):
+                return None
         return False
     if _VERDICT_POS_RE.search(last):
         return True

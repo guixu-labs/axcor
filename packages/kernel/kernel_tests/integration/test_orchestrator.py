@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -29,6 +30,41 @@ from workflow_controller.config.settings import (
 from workflow_controller.core.evaluator import PassThroughEvaluator
 from workflow_controller.core.orchestrator import Orchestrator
 from workflow_controller.session.session import Session
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+
+def _retarget_claude_cli_hooks(orchestrator: Orchestrator, tmp_path: Path) -> Orchestrator:
+    """把 orchestrator 配置切到 claude_cli + 本地 Hook Server，并按该配置重建实例。"""
+    orchestrator.config.runtime = "claude_cli"
+    orchestrator.config.hook_server = HookServerConfig(
+        enabled=True,
+        host="127.0.0.1",
+    )
+    return Orchestrator(
+        orchestrator.config,
+        default_project_dir=tmp_path,
+        hook_server_port_override=18999,
+    )
+
+
+def _build_hook_port_orchestrator(runtime: str, tmp_path: Path) -> Orchestrator:
+    """按 runtime 构建挂到固定 Hook Server 端口（18999）的 Orchestrator。"""
+    config = AppConfig(
+        project_dir=str(tmp_path),
+        runtime=runtime,
+        hook_server=HookServerConfig(
+            enabled=True,
+            host="127.0.0.1",
+        ),
+        reviewer=ReviewerConfig(enabled=False),
+    )
+    return Orchestrator(
+        config,
+        default_project_dir=tmp_path,
+        hook_server_port_override=18999,
+    )
 
 
 @pytest.fixture
@@ -111,16 +147,7 @@ class TestOrchestrator:
         monkeypatch.setattr(HookServer, "stop_server", stop_hook_server)
         monkeypatch.setattr(HookConfigGenerator, "write_settings", fail_hook_refresh)
         monkeypatch.setattr(orchestrator, "_maybe_start_reviewer", AsyncMock())
-        orchestrator.config.runtime = "claude_cli"
-        orchestrator.config.hook_server = HookServerConfig(
-            enabled=True,
-            host="127.0.0.1",
-        )
-        orchestrator = Orchestrator(
-            orchestrator.config,
-            default_project_dir=tmp_path,
-            hook_server_port_override=18999,
-        )
+        orchestrator = _retarget_claude_cli_hooks(orchestrator, tmp_path)
 
         with pytest.raises(
             HookServerStartupError,
@@ -157,16 +184,7 @@ class TestOrchestrator:
             ),
             encoding="utf-8",
         )
-        orchestrator.config.runtime = "claude_cli"
-        orchestrator.config.hook_server = HookServerConfig(
-            enabled=True,
-            host="127.0.0.1",
-        )
-        orchestrator = Orchestrator(
-            orchestrator.config,
-            default_project_dir=tmp_path,
-            hook_server_port_override=18999,
-        )
+        orchestrator = _retarget_claude_cli_hooks(orchestrator, tmp_path)
         monkeypatch.setattr(HookServer, "start", AsyncMock())
         monkeypatch.setattr(orchestrator, "_maybe_start_reviewer", AsyncMock())
 
@@ -260,20 +278,7 @@ class TestOrchestrator:
     ):
         from workflow_controller.hooks.server import HookServer
 
-        config = AppConfig(
-            project_dir=str(tmp_path),
-            runtime="claude_cli",
-            hook_server=HookServerConfig(
-                enabled=True,
-                host="127.0.0.1",
-            ),
-            reviewer=ReviewerConfig(enabled=False),
-        )
-        orchestrator = Orchestrator(
-            config,
-            default_project_dir=tmp_path,
-            hook_server_port_override=18999,
-        )
+        orchestrator = _build_hook_port_orchestrator("claude_cli", tmp_path)
         monkeypatch.setattr(HookServer, "start", AsyncMock())
         monkeypatch.setattr(orchestrator, "_maybe_start_reviewer", AsyncMock())
 
@@ -284,7 +289,7 @@ class TestOrchestrator:
         hook = data["hooks"]["Stop"][0]["hooks"][0]
         assert orchestrator.effective_hook_server_port == 18999
         assert orchestrator.hook_server_base_url == "http://127.0.0.1:18999"
-        assert orchestrator._hook_server.port == 18999
+        assert getattr(orchestrator, "_hook_server").port == 18999
         assert hook["url"] == "http://127.0.0.1:18999/hooks/stop"
         await orchestrator.shutdown()
 
@@ -294,20 +299,7 @@ class TestOrchestrator:
     ):
         from workflow_controller.hooks.server import HookServer
 
-        config = AppConfig(
-            project_dir=str(tmp_path),
-            runtime="codex_cli",
-            hook_server=HookServerConfig(
-                enabled=True,
-                host="127.0.0.1",
-            ),
-            reviewer=ReviewerConfig(enabled=False),
-        )
-        orchestrator = Orchestrator(
-            config,
-            default_project_dir=tmp_path,
-            hook_server_port_override=18999,
-        )
+        orchestrator = _build_hook_port_orchestrator("codex_cli", tmp_path)
         session = Session(
             config=SessionConfig(
                 name="codex-worker",
@@ -318,8 +310,8 @@ class TestOrchestrator:
             )
         )
         getattr(orchestrator.pool, "_sessions")[session.id] = session
-        orchestrator._hook_server = HookServer(port=18999, host="127.0.0.1")
-        orchestrator._refresh_runtime_hooks(session.config.runtime, tmp_path)
+        setattr(orchestrator, "_hook_server", HookServer(port=18999, host="127.0.0.1"))
+        getattr(orchestrator, "_refresh_runtime_hooks")(session.config.runtime, tmp_path)
         driver_hooks = orchestrator.make_driver_hooks(session.id)
 
         assert driver_hooks.hook_server_base_url == "http://127.0.0.1:18999"
@@ -368,8 +360,6 @@ class TestOrchestrator:
 
 class TestOrchestratorReviewer:
     async def test_reviewer_started_when_enabled(self, tmp_path):
-        from workflow_controller.config.settings import ReviewerConfig
-
         config = AppConfig(
             project_dir=str(tmp_path),
             harmony_output_path=str(tmp_path),
@@ -382,8 +372,6 @@ class TestOrchestratorReviewer:
         await orch.shutdown()
 
     async def test_reviewer_skipped_when_disabled(self, tmp_path):
-        from workflow_controller.config.settings import ReviewerConfig
-
         config = AppConfig(
             project_dir=str(tmp_path),
             harmony_output_path=str(tmp_path),
@@ -396,8 +384,6 @@ class TestOrchestratorReviewer:
         await orch.shutdown()
 
     async def test_reviewer_skipped_via_env_var(self, tmp_path, monkeypatch):
-        from workflow_controller.config.settings import ReviewerConfig
-
         monkeypatch.setenv("WORKFLOW_CONTROLLER_REVIEWER_DISABLED", "1")
         config = AppConfig(
             project_dir=str(tmp_path),
@@ -433,8 +419,6 @@ class TestOrchestratorCliSessionMapping:
             )
             await orch.bus.emit(event)
             for _ in range(20):
-                import asyncio
-
                 await asyncio.sleep(0.01)
                 if orch.resolve_cli_session_id("cli-uuid-xyz") == "ouro-abc123":
                     break
@@ -467,8 +451,6 @@ class TestOrchestratorCliSessionMapping:
                 },
             )
             await orch.bus.emit(event)
-            import asyncio
-
             for _ in range(10):
                 await asyncio.sleep(0.01)
 

@@ -208,7 +208,8 @@ async def test_resume_without_native_session_id_reprompts_initial_even_with_feed
 ) -> None:
     """无 native_session_id 恢复轮：即使存在待注入的 gate/manual 反馈，
     也只重发初始 prompt——新运行时会话没有任务上下文，单独下发反馈
-    会让新会话拿不到任务指令。"""
+    会让新会话拿不到任务指令。
+    """
     engine = _engine()
     prompts: list[str] = []
     session = FakeSession(prompts, [[]])
@@ -216,7 +217,7 @@ async def test_resume_without_native_session_id_reprompts_initial_even_with_feed
     session.current_iteration = 3  # 保证 iteration > 1，命中恢复分支
     monkeypatch.setattr(session, "_resume_next", True)
     if pending_kind == "gate":
-        session._pending_gate_feedback = pending_value
+        monkeypatch.setattr(session, "_pending_gate_feedback", pending_value)
     else:
 
         async def poll_manual_prompt() -> str:

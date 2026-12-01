@@ -739,17 +739,6 @@ class SnapshotEngine:
             logger.warning("snapshot restore failed: %s", exc)
             return RestoreResult(ok=False)
 
-    def _clear_restore_dest(self, dest_dir: Path) -> bool:
-        """解包前清空 dest_dir（复用目录不残留旧文件）；dest 是项目/快照仓本体或其祖先时拒绝。"""
-        for guarded in (self.project_dir, self.snapshot_dir):
-            if dest_dir == guarded or guarded.is_relative_to(dest_dir):
-                logger.warning("snapshot restore: refusing to clear dest %s", dest_dir)
-                return False
-        if dest_dir.exists():
-            shutil.rmtree(dest_dir)
-        dest_dir.mkdir(parents=True, exist_ok=True)
-        return True
-
     def list_files(self, git_ref: str, subpath: str = "") -> list[dict[str, Any]]:
         """列出某检查点 git_ref 下 ``working/<subpath>`` 的直接子项。
 
@@ -850,6 +839,17 @@ class SnapshotEngine:
             self._initialized = False
         except OSError:
             logger.exception("snapshot: purge_all failed")
+
+    def _clear_restore_dest(self, dest_dir: Path) -> bool:
+        """解包前清空 dest_dir（复用目录不残留旧文件）；dest 是项目/快照仓本体或其祖先时拒绝。"""
+        for guarded in (self.project_dir, self.snapshot_dir):
+            if dest_dir == guarded or guarded.is_relative_to(dest_dir):
+                logger.warning("snapshot restore: refusing to clear dest %s", dest_dir)
+                return False
+        if dest_dir.exists():
+            shutil.rmtree(dest_dir)
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        return True
 
     # ── 检查点文件态预览（不 restore，直接 git ls-tree / git show） ─────
 

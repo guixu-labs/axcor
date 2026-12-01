@@ -22,9 +22,6 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-if TYPE_CHECKING:
-    from pathlib import Path
-
 from workflow_controller.api.core_api import boot
 from workflow_controller.config.settings import (
     AppConfig,
@@ -34,6 +31,9 @@ from workflow_controller.config.settings import (
 from workflow_controller.core.orchestrator import Orchestrator
 from workflow_controller.core.run_coordinator import RunCoordinator
 from workflow_controller.core.session_run_affiliation import SessionRunAffiliationService
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 @pytest.mark.asyncio

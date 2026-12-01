@@ -52,9 +52,11 @@ def _run_git(args: Sequence[str], cwd: Path) -> str:
     return proc.stdout
 
 
-def _run_git_bytes(args: Sequence[str], cwd: Path, *, input: bytes | None = None) -> bytes:
+def _run_git_bytes(args: Sequence[str], cwd: Path, *, stdin_data: bytes | None = None) -> bytes:
     """测试侧 git 调用（字节输出，路径不转码）：失败即断言。"""
-    proc = subprocess.run(["git", *args], cwd=cwd, capture_output=True, check=False, input=input)
+    proc = subprocess.run(
+        ["git", *args], cwd=cwd, capture_output=True, check=False, input=stdin_data
+    )
     assert proc.returncode == 0, proc.stderr
     return proc.stdout
 
@@ -119,8 +121,9 @@ async def test_import_baseline_captures_full_root_state(tmp_path: Path) -> None:
     _extract_commit_tree(repository.repo_dir, refs.seed_checkpoint, extracted)
     extracted_files = _collect_files(extracted)
     mirror_prefix = f"{INNER_GIT_RESERVED_PATH}/"
+    prefix_len = len(mirror_prefix)
     mirror_files = {
-        path[len(mirror_prefix) :]: content
+        path[prefix_len:]: content
         for path, content in extracted_files.items()
         if path.startswith(mirror_prefix)
     }
@@ -251,7 +254,7 @@ async def test_git_output_round_trips_non_utf8_paths(tmp_path: Path) -> None:
     # macOS 文件系统拒绝非法 UTF-8 文件名，经 cacheinfo 以字节 argv 注入索引
     raw_path = b"caf\xe9.bin"
     blob_sha = _run_git_bytes(
-        ["hash-object", "-w", "--stdin"], repository.repo_dir, input=b"payload"
+        ["hash-object", "-w", "--stdin"], repository.repo_dir, stdin_data=b"payload"
     ).strip()
     subprocess.run(
         [
@@ -281,6 +284,6 @@ async def test_git_output_round_trips_non_utf8_paths(tmp_path: Path) -> None:
         ["update-index", "-z", "--force-remove", "--stdin"],
         work_tree=root,
         cwd=root,
-        input="\0".join(paths) + "\0",
+        stdin_text="\0".join(paths) + "\0",
     )
     assert b"caf\xe9.bin" not in _run_git_bytes(["ls-files", "-z"], repository.repo_dir)

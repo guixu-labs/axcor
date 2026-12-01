@@ -189,7 +189,7 @@ async def test_bound_rate_limit_schedules_per_provider_reset(
     assert rotator.get_provider(0).status is KeyStatus.EXHAUSTED
     assert rotator.get_provider(0).reset_at == reset_at
     assert scheduled == [(0, pytest.approx(3600 + 60))]
-    assert set(rotator._reset_tasks) == {0}
+    assert set(getattr(rotator, "_reset_tasks")) == {0}
 
 
 @pytest.mark.asyncio
@@ -236,7 +236,7 @@ async def test_provider_reset_restores_exhausted_state(tmp_path: Path) -> None:
     provider.reset_at = datetime.now(tz=UTC)
     provider.scope = "rate_limit"
 
-    await rotator._sleep_and_reset(0, 0)
+    await getattr(rotator, "_sleep_and_reset")(0, 0)
 
     assert provider.status is KeyStatus.ACTIVE
     assert provider.exhausted_at is None

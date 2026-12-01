@@ -858,16 +858,6 @@ class RunCoordinator:
         """run 数据根目录（run 根，程序与产物的家）。"""
         return self.runs_data_root() / run_id
 
-    def _deletable_run_root(self, run_id: str) -> Path | None:
-        """物理删除目标：run_id 须为铸造格式且解析后仍是 runs 根的严格子路径，否则 None。"""
-        if not _RUN_ID_RE.fullmatch(run_id):
-            return None
-        root = self.run_data_root(run_id).resolve()
-        runs_root = self.runs_data_root()
-        if root == runs_root or not root.is_relative_to(runs_root):
-            return None
-        return root
-
     async def start_run(self, config: RunConfig, program_path: Path | str) -> RunRecord:
         """写序：派发校验 → mint(pending) → 冻结程序 → 建驱动 → running → spawn。
 
@@ -1345,6 +1335,16 @@ class RunCoordinator:
         return await self._terminal.sequence(
             run_id, finish_status=finish_status, drain_timeout=drain_timeout
         )
+
+    def _deletable_run_root(self, run_id: str) -> Path | None:
+        """物理删除目标：run_id 须为铸造格式且解析后仍是 runs 根的严格子路径，否则 None。"""
+        if not _RUN_ID_RE.fullmatch(run_id):
+            return None
+        root = self.run_data_root(run_id).resolve()
+        runs_root = self.runs_data_root()
+        if root == runs_root or not root.is_relative_to(runs_root):
+            return None
+        return root
 
     def _freeze_program(self, run_id: str, program: Path) -> Path:
         """程序冻结进 run 根 program/：run 的执行不随外部文件漂移。

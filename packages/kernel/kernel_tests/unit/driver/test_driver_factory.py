@@ -130,7 +130,7 @@ def test_provider_probe_disables_claude_cli_pre_trust():
     """for_provider_probe 仅在 claude_cli 生效：关闭 workspace 信任预写。"""
     d = factory.create_driver("claude_cli", for_provider_probe=True)
     assert isinstance(d, ClaudeCLIDriver)
-    assert d._pre_trust is False
+    assert getattr(d, "_pre_trust") is False
 
 
 def test_provider_probe_ignored_for_other_runtimes():
