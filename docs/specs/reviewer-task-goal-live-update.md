@@ -3,7 +3,7 @@
 ## 状态
 
 - 设计阶段：已评审
-- 作用范围：内核（axcor）`SessionAPI` / `Orchestrator` 与内核 HTTP 路由（`api/http`）、Web 控制台（opsbot）的 Session Detail
+- 作用范围：内核（axcor）`SessionAPI` / `Orchestrator` 与内核 HTTP 路由（`api/http`）、Web 控制台（opsbot）过渡期的会话路由与 Session Detail
 
 ## 背景
 
@@ -18,7 +18,7 @@ reviewer 的 prompt 由固定模板加「会话任务目标」段组成，可变
 
 Web 控制台的 Agent 调用树里，Reviewer 节点由 reviewer hook 事件推导，第一次评审发生前节点不存在；节点详情里的「Reviewer 目标」是只读的，含义是「启动时冻结」。
 
-内核面 HTTP 路由按 ADR-0002 住 axcor 的 `api/http`，本能力的路由和约定登记也在 axcor；opsbot 只承担前端入口。
+内核面 HTTP 路由按 ADR-0002 住 axcor 的 `api/http`，本能力的路由和约定登记的最终归属也在 axcor。opsbot 切换到复用内核路由之前，它自己的路由层临时保留一份同形的路由，让前端入口先可用。
 
 ## 目标
 
@@ -85,6 +85,7 @@ Web 控制台的 Agent 调用树里，Reviewer 节点由 reviewer hook 事件推
 3. `task_goal` 缺失、不是字符串、去除首尾空白后为空，或会话不存在：返回 400，`detail` 为错误信息。按需恢复的池外会话落库失败（内核抛 `RuntimeError`）：返回 500。
 4. 路由住 `api/http/routes/sessions_routes.py`，不挂 `_session_op`，与 `reviewer-mode` 同形；登记进 `packages/kernel/kernel_tests/contract/manifest.yaml` 的 stable 段，登记状态码 400 与 500，约定用例在 `kernel_tests/contract/test_stable_api_contract.py`，路由行为用例在 `kernel_tests/http/test_session_routes.py`。
 5. `SessionInfo.reviewer_task_goal` 字段名不变，语义从「启动时冻结的值」改为「会话当前生效的值」。
+6. 过渡期：opsbot 切换到复用内核路由之前，其 `web/routes/sessions_routes.py` 与约定清单临时保留一条同形的路由；切换时随整层删除，由本路由接管。
 
 ### Agent 调用树（opsbot）
 
@@ -113,7 +114,7 @@ Web 控制台的 Agent 调用树里，Reviewer 节点由 reviewer hook 事件推
 ### 版本与发版
 
 1. 内核 API 随 `v0.2.3` 发布。HTTP 路由在其后的 PR 补入 `api/http`，同一 PR 内 bump 根 `pyproject.toml` 版本到 `0.2.4`（以合入时的下一个未占用版本为准），用 `uv version` 同步 `uv.lock`，合入 main 后由 release 流水线发布。
-2. `v0.2.4` 发布后，opsbot 升级 `pyproject.toml` 的 axcor Git 标签与 `axcor.lock` 的 `axcor_sha`，执行 `uv lock` 并确认解析出的提交与 `axcor_sha` 一致；前端改动随同一 PR 合入，opsbot 仓的旧路由层不再新增端点。
+2. opsbot 的前端 PR 不等待本 PR：它依赖 `v0.2.3` 的内核 API，在旧路由层临时保留一条同形路由，升级到 `v0.2.3` 即可合入。opsbot 切换到复用内核路由时随整层删除该临时路由，届时必须升级到 `v0.2.4` 或更高，端点才由内核继续提供。
 3. 本地联调时 opsbot 以本地路径依赖指向 axcor 工作区，合入前切回标签。
 
 ## 施工计划
@@ -131,9 +132,10 @@ axcor：
 
 opsbot：
 
-7. `useTopology.ts` 常驻 Reviewer 节点；`SessionDetailView.vue` 的 Reviewer 目标编辑器与更新逻辑；`types/api.ts` 注释；更新 `useTopology.test.ts` 与 `SessionDetailView.test.ts`。
-8. `docs/Web-UI.md`「Agent 调用树」条目中关于 Reviewer 目标的描述改写。
-9. 升级 axcor 标签到 `v0.2.4` 与 `axcor.lock`，执行 `uv lock`。
+7. 过渡期在 `web/routes/sessions_routes.py` 临时保留同形路由，登记进 opsbot 的约定清单并补路由与约定用例。
+8. `useTopology.ts` 常驻 Reviewer 节点；`SessionDetailView.vue` 的 Reviewer 目标编辑器与更新逻辑；`types/api.ts` 注释；更新 `useTopology.test.ts` 与 `SessionDetailView.test.ts`。
+9. `docs/Web-UI.md`「Agent 调用树」条目中关于 Reviewer 目标的描述改写。
+10. 前端 PR 升级 axcor 标签到 `v0.2.3`；opsbot 切换到内核路由时再升到 `v0.2.4`。
 
 ## 验收标准
 
@@ -153,4 +155,4 @@ opsbot：
 14. 更新不写项目 `workflow-controller.yaml` 与全局配置。
 15. `packages/kernel/kernel_tests/contract/manifest.yaml` 与 `docs/api-contract.md` 包含新端点（400、500）；相关内核测试、路由测试与前端测试通过。
 16. 按需恢复的池外会话落库失败时接口返回 500，不发审计事件，不保留临时恢复的会话，重试后成功。
-17. axcor `v0.2.4` 发布后，opsbot 的 `pyproject.toml` 标签与 `axcor.lock` 指向该发布。
+17. opsbot 切换到复用内核路由后，其 `pyproject.toml` 标签与 `axcor.lock` 指向 `v0.2.4` 或更高，端点由内核提供。
