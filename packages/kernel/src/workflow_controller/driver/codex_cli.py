@@ -44,12 +44,14 @@ from workflow_controller.driver.codex_catalog import (
 )
 from workflow_controller.driver.codex_store import SubagentProgressMonitor
 from workflow_controller.driver.hooks import CodexHookConfigWriter
+from workflow_controller.driver.provider_env_builder import ProviderEnvBuilder
 from workflow_controller.hooks.server import HookServerStartupError
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Iterator
 
     from workflow_controller.driver.hooks import DriverHooks
+    from workflow_controller.driver.provider_env_builder import ProviderSettings
     from workflow_controller.driver.runtime_gate import PerQueryGate
     from workflow_controller.session.events import Event
 
@@ -338,8 +340,40 @@ def _prepare_codex_run(
     return args, proc_env, hook_env
 
 
+class _CodexProviderEnvBuilder(ProviderEnvBuilder):
+    """Build Codex provider settings from the explicit entry."""
+
+    def apply_provider_settings(
+        self, env: dict[str, str], settings: ProviderSettings
+    ) -> dict[str, str]:
+        """Replace inherited URL, credentials and model with explicit values."""
+        if not settings.key:
+            return env
+
+        env["ANTHROPIC_API_KEY"] = settings.key
+        if settings.base_url:
+            env["ANTHROPIC_BASE_URL"] = settings.base_url
+            env["ANTHROPIC_AUTH_TOKEN"] = settings.key
+        else:
+            env.pop("ANTHROPIC_BASE_URL", None)
+            env.pop("ANTHROPIC_AUTH_TOKEN", None)
+        if settings.model:
+            env["ANTHROPIC_MODEL"] = settings.model
+        else:
+            env.pop("ANTHROPIC_MODEL", None)
+        if settings.model_catalog_path:
+            env["model_catalog_path"] = settings.model_catalog_path
+        return env
+
+    def _select_model(self, model: str, env: dict[str, str], host_env: dict[str, str]) -> str:
+        """Use the bound provider model when no query model is specified."""
+        return model or env.get("ANTHROPIC_MODEL", "")
+
+
 class CodexCLIDriver(CLIDriverBase):
     """Runs Codex via the `codex exec` CLI (subprocess)."""
+
+    provider_env_builder = _CodexProviderEnvBuilder()
 
     def __init__(
         self,

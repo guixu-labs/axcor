@@ -54,21 +54,16 @@ from workflow_controller.core.auth_rotator.persistence import (
     ProviderValidation,
     ValidationStatus,
 )
+from workflow_controller.driver.provider_env_builder import (
+    ProviderSettings,
+    filter_driver_env,
+)
 
 logger = logging.getLogger(__name__)
 
 _RESET_BUFFER_SECONDS: float = 60.0
 _INVALID_VALIDATION_RETRY_SECONDS: float = 60.0
 _PROBE_KIND_TTL_SECONDS: float = 300.0
-# 已知模型的 opencode context/output 上限（models.dev 官方值）。注入 opencode
-# provider 定义时写入 model.limit —— opencode 的自动 compaction（compaction.auto）
-# 以 model.limit.context 判断上下文是否溢出，limit.context 缺省/为 0 时其触发
-# 判断被短路、永不 compact（会话 token 只增不减）。未列出的模型不注入 limit，
-# 避免编造未知窗口，保持既往行为。
-_KNOWN_MODEL_LIMITS: dict[str, dict[str, int]] = {
-    "deepseek-v4-pro": {"context": 1048576, "output": 16384},
-}
-
 if TYPE_CHECKING:
     from collections.abc import Callable
 
@@ -131,47 +126,6 @@ class AuthRotator:
         )
 
     # --- Public API --------------------------------------------------------
-
-    @staticmethod
-    def _inject_opencode_provider(
-        out: dict[str, str],
-        provider: AuthProvider,
-        base_url: str,
-        npm: str,
-        model: str,
-    ) -> str:
-        """把池条目序列化为 opencode provider 定义，并入 OPENCODE_CONFIG_CONTENT。
-
-        model 为已解析的 effective model（provider.model 或 settings.default_model
-        回退），不是 provider.model 本身。已有 OPENCODE_CONFIG_CONTENT（driver 的
-        build_config_content 也会再合并一次）按 JSON object 合并注入；provider 名
-        取 model 的 provider 前缀（volc-gateway/glm-5.2 → volc-gateway），裸 model
-        名用 workflow-controller-pool。npm（协议包）由调用方给事实值（探测写回或显式配置），
-        本方法不猜。返回注入后的 opencode 路由名（prov/model）：裸 model 合成
-        workflow-controller-pool 时与传入 model 不同，调用方需把 -m/ANTHROPIC_MODEL 切到该
-        路由，否则 opencode 会回落到默认 provider。
-        """
-        prov_name = model.split("/", 1)[0] if "/" in model else "workflow-controller-pool"
-        model_name = model.split("/", 1)[1] if "/" in model else model
-        model_def: dict[str, Any] = {"name": model_name}
-        limit = _KNOWN_MODEL_LIMITS.get(model_name)
-        if limit is not None:
-            model_def["limit"] = limit
-        prov_def: dict[str, Any] = {
-            "npm": npm,
-            "options": {"baseURL": base_url, "apiKey": provider.key},
-            "models": {model_name: model_def},
-        }
-        try:
-            existing = json.loads(out.get("OPENCODE_CONFIG_CONTENT", "") or "{}")
-            if not isinstance(existing, dict):
-                existing = {}
-        except ValueError:
-            existing = {}
-        existing.setdefault("provider", {})
-        existing["provider"][prov_name] = prov_def
-        out["OPENCODE_CONFIG_CONTENT"] = json.dumps(existing, ensure_ascii=False)
-        return f"{prov_name}/{model_name}"
 
     @staticmethod
     def _validation_cache_fresh(validation: ProviderValidation) -> bool:
@@ -504,20 +458,13 @@ class AuthRotator:
         OPENCODE_CONFIG_CONTENT 与 Codex 的 model_catalog_path 是内部 provider
         字段而非进程环境变量，也经此透传；对应 driver 负责消费并在 spawn 前剥离。
         """
-        provider_base = {key: value for key, value in base.items() if key != "model_catalog_path"}
-        full = self.build_env(provider_base, provider_index)
-        sdk_env = {}
-        for k in (
-            "ANTHROPIC_AUTH_TOKEN",
-            "ANTHROPIC_API_KEY",
-            "ANTHROPIC_BASE_URL",
-            "ANTHROPIC_MODEL",
-            "OPENCODE_CONFIG_CONTENT",
-            "model_catalog_path",
-        ):
-            if full.get(k):
-                sdk_env[k] = str(full[k])
-        return sdk_env
+        base_env = {key: value for key, value in base.items() if key != "model_catalog_path"}
+        merged_env = self.build_env(base_env, provider_index)
+        return filter_driver_env(merged_env)
+
+    def provider_settings(self, provider_index: int | None = None) -> ProviderSettings:
+        """Supply the bound provider and defaults without selecting a driver."""
+        return self._snapshot_provider_settings(self.get_provider(provider_index))
 
     async def probe_provider_kind(
         self,
@@ -1155,72 +1102,31 @@ class AuthRotator:
         preference = preferences.get(requested, preferences["disabled"])
         return next(mode for mode in preference if mode in modes)
 
-    def _build_api_env(self, out: dict[str, str], provider: AuthProvider) -> dict[str, str]:
-        from workflow_controller.driver.factory import resolve_runtime
-
+    def _snapshot_provider_settings(self, provider: AuthProvider) -> ProviderSettings:
+        """Snapshot provider fields with the current global defaults."""
         settings = self._load_global_settings()
-        key = provider.key
-        if not key:
-            return out
-        out["ANTHROPIC_API_KEY"] = key
-        runtime = resolve_runtime(provider.runtime, default=self._runtime)
-        base_url = provider.base_url
-        if runtime != "codex_cli":
-            base_url = base_url or settings.default_url
-        if base_url:
-            out["ANTHROPIC_BASE_URL"] = base_url
-            out["ANTHROPIC_AUTH_TOKEN"] = key
-        elif runtime == "codex_cli":
-            out.pop("ANTHROPIC_BASE_URL", None)
-            out.pop("ANTHROPIC_AUTH_TOKEN", None)
-        model = (
-            provider.model if runtime == "codex_cli" else provider.model or settings.default_model
+        return ProviderSettings(
+            key=provider.key,
+            model=provider.model,
+            base_url=provider.base_url,
+            default_model=settings.default_model,
+            default_url=settings.default_url,
+            model_catalog_path=provider.model_catalog_path,
+            provider_kind=provider.provider_kind,
+            provider_kind_url=provider.provider_kind_url,
         )
-        if model:
-            out["ANTHROPIC_MODEL"] = model
-        elif runtime == "codex_cli":
-            out.pop("ANTHROPIC_MODEL", None)
-        if runtime == "codex_cli" and provider.model_catalog_path:
-            out["model_catalog_path"] = provider.model_catalog_path
-        # opencode 运行时：把本条 provider 同时注入 OPENCODE_CONFIG_CONTENT——
-        # opencode 子进程不读密钥池的 ANTHROPIC_* env，其 provider 定义来自项目
-        # .opencode/*.json；经此注入后池条目与项目配置合并生效（不同名并存，
-        # 同名项目优先），任意 project dir 下池条目模型均可被 -m 选用。
-        # 协议（npm 包）只信两个事实来源：探测写回的 provider_kind，或
-        # settings.conf 显式配置——不做 URL 猜测（猜错协议注入即坏）。
-        # 定义用已解析的 effective model（provider.model 或 settings.default_model
-        # 回退）；裸 model 合成 workflow-controller-pool 路由后 ANTHROPIC_MODEL 同步改写，
-        # -m 才能命中注入的 provider。
-        # 缺省 runtime 与本类其余路径同语义（_provider_usable/_probe_worker/
-        # check_auth 均按 self._runtime 回退）：全局 runtime=opencode 时，省略
-        # runtime 的条目同样注入。effective runtime 经 resolve_runtime 与
-        # create_driver/session 判定同规则（WORKFLOW_CONTROLLER_DRIVER 覆盖同样生效）：
-        # 否则全局 claude_sdk + WORKFLOW_CONTROLLER_DRIVER=opencode 时 driver 已切 opencode
-        # 而 env 仍按 claude_sdk 生成，裸 model 丢注入定义、回落默认 provider。
-        if runtime == "opencode" and base_url and model:
-            # kind 只对 provider_kind_url（实测/显式配置时的 effective URL）
-            # 有效：URL 已变而 sync 未及清理时（如运行中手改 settings.conf 的
-            # default_url），不把旧协议注入新端点。
-            kind = provider.provider_kind
-            if kind and provider.provider_kind_url not in (None, base_url):
-                kind = None
-            if kind:
-                route = self._inject_opencode_provider(
-                    out,
-                    provider,
-                    base_url,
-                    kind,
-                    model,
-                )
-                if route != model:
-                    out["ANTHROPIC_MODEL"] = route
-            else:
-                logger.debug(
-                    "opencode provider %s: no probed provider_kind, skipping "
-                    "OPENCODE_CONFIG_CONTENT injection (run test-key to probe)",
-                    model,
-                )
-        return out
+
+    def _build_api_env(self, out: dict[str, str], provider: AuthProvider) -> dict[str, str]:
+        from workflow_controller.driver.factory import (
+            get_provider_env_builder,
+            resolve_runtime,
+        )
+
+        settings = self._snapshot_provider_settings(provider)
+        if not settings.key:
+            return out
+        runtime = resolve_runtime(provider.runtime, default=self._runtime)
+        return get_provider_env_builder(runtime).apply_provider_settings(out, settings)
 
     def _persist_provider_catalog_path(
         self,
@@ -1304,13 +1210,17 @@ class AuthRotator:
 
         driver = create_driver(provider.runtime or self._runtime, for_provider_probe=True)
         state["driver"] = driver
-        env = self._build_api_env({}, provider)
+        model, driver_env = driver.prepare_model_and_env(
+            provider.model or "",
+            settings=self._snapshot_provider_settings(provider),
+            host_env={},
+            for_provider_probe=True,
+        )
         async for event in driver.query_for_worker_probe(
             "Reply with exactly OK. Do not use tools.",
-            # 环境中的模型已应用 provider 的默认值及路由规则。
-            model=env.get("ANTHROPIC_MODEL") or provider.model or "",
+            model=model,
             cwd=probe_cwd,
-            env=env,
+            env=driver_env,
         ):
             if event.event_type in (EventType.ERROR, EventType.RATE_LIMIT):
                 raw_error = event.data.get("error", event.data)

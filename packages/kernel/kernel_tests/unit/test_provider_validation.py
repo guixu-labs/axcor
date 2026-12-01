@@ -32,6 +32,7 @@ from workflow_controller.core.auth_rotator import (
 )
 from workflow_controller.driver.anthropic_http import AnthropicHttpClient, HttpResult
 from workflow_controller.driver.codex_cli import CodexCLIDriver
+from workflow_controller.driver.factory import get_provider_env_builder
 from workflow_controller.driver.protocol import Driver
 from workflow_controller.session.events import Event, EventType
 
@@ -44,9 +45,16 @@ class _ProbeDriver(Driver):
 
     is_running = False
 
-    def __init__(self, captured: dict, event_type: EventType = EventType.STEP_FINISH) -> None:
+    def __init__(
+        self,
+        captured: dict,
+        event_type: EventType = EventType.STEP_FINISH,
+        *,
+        runtime: str = "",
+    ) -> None:
         self.captured = captured
         self.event_type = event_type
+        self.provider_env_builder = get_provider_env_builder(runtime)
 
     async def query(self, prompt: str, **kwargs):
         self.captured["query"] = kwargs
@@ -147,7 +155,7 @@ def _counting_probe_env(monkeypatch: pytest.MonkeyPatch, http_ok: bool = True) -
 
     def fake_create(runtime, **kwargs):
         calls["worker"] += 1
-        return _ProbeDriver({})
+        return _ProbeDriver({}, runtime=runtime)
 
     async def fake_http(self, prompt, **kwargs):
         calls["reviewer"] += 1
@@ -181,7 +189,7 @@ def _opencode_override_probe_env(monkeypatch: pytest.MonkeyPatch) -> tuple[dict,
 
     def fake_create(runtime, **kwargs):
         captured["runtime"] = runtime
-        return _ProbeDriver(captured)
+        return _ProbeDriver(captured, runtime=runtime)
 
     async def fake_probe(self, key, base_url, model=""):
         calls["probe"] += 1
@@ -199,7 +207,7 @@ def _kind_probing_env(monkeypatch: pytest.MonkeyPatch, probe_kind) -> dict:
 
     def fake_create(runtime, **kwargs):
         calls["worker"] += 1
-        return _ProbeDriver({})
+        return _ProbeDriver({}, runtime=runtime)
 
     async def fake_probe(self, key, base_url, model=""):
         calls["probe"] += 1
@@ -229,7 +237,7 @@ async def test_candidate_probe_uses_selected_real_driver_path(
 
     def fake_create(selected: str, **kwargs):
         captured["runtime"] = selected
-        return _ProbeDriver(captured)
+        return _ProbeDriver(captured, runtime=selected)
 
     async def fake_http(self, prompt, **kwargs):
         captured["reviewer_model"] = kwargs.get("model")
@@ -266,7 +274,7 @@ async def test_claude_worker_probe_uses_probe_driver(
 
     def fake_create(runtime, *, for_provider_probe=False):
         captured["creation"] = (runtime, for_provider_probe)
-        return _ProbeDriver(captured)
+        return _ProbeDriver(captured, runtime=runtime)
 
     monkeypatch.setattr("workflow_controller.driver.factory.create_driver", fake_create)
     result = await _rotator(tmp_path).validate_candidate(
@@ -760,7 +768,7 @@ async def test_reviewer_probe_tests_all_thinking_modes(
     requests: list[dict[str, object]] = []
 
     def fake_create(runtime, **kwargs):
-        return _ProbeDriver({})
+        return _ProbeDriver({}, runtime=runtime)
 
     async def fake_http(self, prompt, **kwargs):
         mode = str(kwargs.get("thinking_type"))
@@ -1258,7 +1266,7 @@ async def test_set_keys_saves_failed_existing_provider_and_adds_new_provider(
         nonlocal worker_calls
         worker_calls += 1
         event_type = EventType.ERROR if worker_calls == 1 else EventType.STEP_FINISH
-        return _ProbeDriver({}, event_type)
+        return _ProbeDriver({}, event_type, runtime=runtime)
 
     async def fake_http(self, prompt: str, **kwargs):
         nonlocal reviewer_calls
@@ -1346,7 +1354,7 @@ async def test_persisted_invalid_validation_retries_after_backoff(
 
     def fake_create(runtime: str, **kwargs):
         calls["worker"] += 1
-        return _ProbeDriver({})
+        return _ProbeDriver({}, runtime=runtime)
 
     async def failed_http(self, prompt, **kwargs):
         calls["reviewer"] += 1
@@ -1398,7 +1406,7 @@ async def test_probe_uses_default_url_when_entry_base_url_empty(
     captured: dict = {}
 
     def fake_create(runtime, **kwargs):
-        return _ProbeDriver({})
+        return _ProbeDriver({}, runtime=runtime)
 
     async def fake_http(self, prompt, **kwargs):
         return HttpResult(text="OK", is_error=False, error="")
@@ -1426,7 +1434,7 @@ def _counting_rotator(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[
 
     def fake_create(runtime, **kwargs):
         calls["worker"] += 1
-        return _ProbeDriver({})
+        return _ProbeDriver({}, runtime=runtime)
 
     monkeypatch.setattr("workflow_controller.driver.factory.create_driver", fake_create)
     return calls, _rotator(tmp_path)
@@ -1463,7 +1471,7 @@ async def test_probe_cache_hits_after_kind_resolution(
 
     def fake_create(runtime, **kwargs):
         calls["worker"] += 1
-        return _ProbeDriver({})
+        return _ProbeDriver({}, runtime=runtime)
 
     async def fake_probe(self, key, base_url, model=""):
         return "@ai-sdk/openai-compatible"
@@ -1598,7 +1606,7 @@ async def test_set_keys_validated_persists_probed_provider_kind(
     captured: dict = {}
 
     def fake_create(runtime, **kwargs):
-        return _ProbeDriver(captured)
+        return _ProbeDriver(captured, runtime=runtime)
 
     async def fake_http(self, prompt, **kwargs):
         return HttpResult(text="OK", is_error=False, error="")
@@ -2144,7 +2152,7 @@ async def test_validate_provider_probes_and_persists_kind(
     """validate_provider 探测到的 kind 写回持久化 provider（否则 session 注入跳过）。"""
 
     def fake_create(runtime, **kwargs):
-        return _ProbeDriver({})
+        return _ProbeDriver({}, runtime=runtime)
 
     async def fake_http(self, prompt, **kwargs):
         return HttpResult(text="OK", is_error=False, error="")
@@ -2185,7 +2193,7 @@ async def test_default_url_change_revalidates_and_reprobes_kind(
 
     def fake_create(runtime, **kwargs):
         calls["worker"] += 1
-        return _ProbeDriver({})
+        return _ProbeDriver({}, runtime=runtime)
 
     async def fake_probe(self, key, base_url, model=""):
         calls["probe"] += 1
@@ -2317,7 +2325,7 @@ async def test_test_key_probed_kind_reused_by_save_without_reprobe(
 
     def fake_create(runtime, **kwargs):
         calls["worker"] += 1
-        return _ProbeDriver({})
+        return _ProbeDriver({}, runtime=runtime)
 
     monkeypatch.setattr("workflow_controller.driver.factory.create_driver", fake_create)
     rotator = _rotator(tmp_path)
@@ -2359,7 +2367,7 @@ async def test_probed_kind_cache_expires_and_reprobes(
     calls = _fake_probe_http([200, 429, 200], monkeypatch)
 
     def fake_create(runtime, **kwargs):
-        return _ProbeDriver({})
+        return _ProbeDriver({}, runtime=runtime)
 
     monkeypatch.setattr("workflow_controller.driver.factory.create_driver", fake_create)
     rotator = _rotator(tmp_path)

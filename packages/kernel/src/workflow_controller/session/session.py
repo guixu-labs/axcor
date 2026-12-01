@@ -38,30 +38,6 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def resolve_query_model(config: SessionConfig, sdk_env: dict[str, str]) -> str:
-    """query 实际使用的 model：opencode 裸名改写为 env 已解析路由，非 codex 再兜底
-    全局默认。探测 fork 等旁路路径必须经同一解析，否则 opencode 会话会以默认
-    provider 而非原会话注入的 provider 起查询。
-    """
-    from workflow_controller.driver.factory import resolve_runtime
-
-    model = config.model or ""
-    # 按 effective runtime 判定（与 create_driver 同规则）：runtime=None 约定
-    # 用全局 runtime，判原始 None 会让全局 opencode 下的裸 model 漏掉改写。
-    if resolve_runtime(getattr(config, "runtime", None)) == "opencode" and "/" not in model:
-        # opencode 只认 provider/model 路由：裸/缺省 model 不会进 -m，会
-        # 回落到 opencode 默认 provider。改用 env 中已解析的路由（provider.model
-        # 或 default_model，池条目注入合成为 workflow-controller-pool/<model>），实际 query
-        # 才会命中注入的 provider。
-        model = sdk_env.get("ANTHROPIC_MODEL") or model
-    runtime = resolve_runtime(getattr(config, "runtime", None))
-    if runtime == "codex_cli":
-        model = model or sdk_env.get("ANTHROPIC_MODEL", "")
-    else:
-        model = model or os.environ.get("ANTHROPIC_MODEL", "")
-    return model
-
-
 class SessionState(Enum):
     CREATING = "creating"
     IDLE = "idle"
@@ -287,8 +263,10 @@ class Session:
         self.current_prompt = prompt
 
         await self._apply_resolved_provider()
-        model, sdk_env = self._resolve_model_and_env()
         driver = self._create_driver_for_query(iteration)
+        model, driver_env = self.prepare_model_and_env(driver)
+        self._resume_next = False
+        self._driver = driver
 
         try:
             driver_error = ""
@@ -300,7 +278,7 @@ class Session:
                 cwd=self.config.cwd if self.config.cwd else None,
                 max_turns=self.config.max_turns if self.config.max_turns else None,
                 allowed_tools=list(self.config.allowed_tools) if self.config.allowed_tools else [],
-                env=sdk_env,
+                env=driver_env,
                 hooks=self._driver_hooks,
                 system_prompt=self.config.system_prompt,
                 agent_name=getattr(self.config, "agent_name", "") or "",
@@ -492,16 +470,12 @@ class Session:
         # handoff 有累积前提）；iteration 1 冷启动；_resume_next（用户点 Resume）强制续。
         should_resume = self._resume_next or (iteration > 1 and self.native_session_id is not None)
         resume_id = self.native_session_id if should_resume else None
-        driver = create_driver(
+        return create_driver(
             getattr(self.config, "runtime", None),
             cli_wrapper=getattr(self.config, "cli_wrapper", ""),
             permission_mode=getattr(self.config, "permission_mode", "bypassPermissions"),
             resume=resume_id,
         )
-        if self._resume_next:
-            self._resume_next = False
-        self._driver = driver
-        return driver
 
     async def _process_query_event(self, event: Event, driver_error: str) -> str:
         self.last_activity = datetime.now(tz=UTC)
@@ -547,24 +521,18 @@ class Session:
             if self._provider_change_callback is not None:
                 await self._provider_change_callback(provider_index, self.config.model or "")
 
-    def _resolve_model_and_env(self) -> tuple[str, dict[str, str]]:
-        """(model, sdk_env)：rotator env 先解析 model，再叠加会话级 env_overrides。"""
-        sdk_env = (
-            self._auth_rotator.env_for_driver(
-                dict(os.environ),
-                getattr(self.config, "provider_index", None),
-            )
-            if self._auth_rotator is not None
-            else {}
+    def prepare_model_and_env(self, driver: Driver) -> tuple[str, dict[str, str]]:
+        """Prepare the model and environment for a session query or context probe."""
+        rotator = self._auth_rotator
+        settings = (
+            rotator.provider_settings(self.config.provider_index) if rotator is not None else None
         )
-        model = resolve_query_model(self.config, sdk_env)
-        # Per-session env_overrides（traceback 重放注入 XDG_DATA_HOME 等）覆盖 auth_rotator
-        # 的 env：env_overrides 是会话级显式配置，应当赢。traceback 的 env_overrides 只含
-        # XDG_DATA_HOME 等 isolation key，不与 auth_rotator 的 API key 冲突。
-        env_overrides = getattr(self.config, "env_overrides", None) or {}
-        if env_overrides:
-            sdk_env = {**sdk_env, **env_overrides}
-        return model, sdk_env
+        return driver.prepare_model_and_env(
+            self.config.model or "",
+            settings=settings,
+            host_env=dict(os.environ),
+            env_overrides=self.config.env_overrides,
+        )
 
     async def _emit_query_error(self, e: Exception, iteration: int) -> AsyncIterator[Event]:
         """driver 异常收尾：置 IDLE、发 failed 结局、补 ERROR + ITERATION_END。"""

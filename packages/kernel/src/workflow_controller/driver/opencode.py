@@ -69,12 +69,14 @@ from workflow_controller.driver.opencode_session import (
     read_subagent_parts,
     read_subagent_type,
 )
+from workflow_controller.driver.provider_env_builder import ProviderEnvBuilder
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
 
     from workflow_controller.driver.hooks import DriverHooks
     from workflow_controller.driver.opencode_gate import PerQueryGate
+    from workflow_controller.driver.provider_env_builder import ProviderSettings
     from workflow_controller.session.events import Event
 
 logger = logging.getLogger(__name__)
@@ -202,8 +204,74 @@ def _collect_run_overlays(hooks: DriverHooks | None, cwd: str | None) -> _RunOve
     )
 
 
+# 已知模型的 opencode context/output 上限（models.dev 官方值）。注入 opencode
+# provider 定义时写入 model.limit —— opencode 的自动 compaction（compaction.auto）
+# 以 model.limit.context 判断上下文是否溢出，limit.context 缺省/为 0 时其触发
+# 判断被短路、永不 compact（会话 token 只增不减）。未列出的模型不注入 limit，
+# 避免编造未知窗口，保持既往行为。
+_KNOWN_MODEL_LIMITS: dict[str, dict[str, int]] = {
+    "deepseek-v4-pro": {"context": 1048576, "output": 16384},
+}
+
+
+def _inject_opencode_provider(
+    out: dict[str, str], settings: ProviderSettings, base_url: str, npm: str, model: str
+) -> str:
+    """Inject the provider definition and return the matching route."""
+    prov_name = model.split("/", 1)[0] if "/" in model else "workflow-controller-pool"
+    model_name = model.split("/", 1)[1] if "/" in model else model
+    model_def: dict[str, Any] = {"name": model_name}
+    limit = _KNOWN_MODEL_LIMITS.get(model_name)
+    if limit is not None:
+        model_def["limit"] = limit
+    prov_def: dict[str, Any] = {
+        "npm": npm,
+        "options": {"baseURL": base_url, "apiKey": settings.key},
+        "models": {model_name: model_def},
+    }
+    try:
+        existing = json.loads(out.get("OPENCODE_CONFIG_CONTENT", "") or "{}")
+        if not isinstance(existing, dict):
+            existing = {}
+    except ValueError:
+        existing = {}
+    existing.setdefault("provider", {})
+    existing["provider"][prov_name] = prov_def
+    out["OPENCODE_CONFIG_CONTENT"] = json.dumps(existing, ensure_ascii=False)
+    return f"{prov_name}/{model_name}"
+
+
+class _OpenCodeProviderEnvBuilder(ProviderEnvBuilder):
+    """Build OpenCode's injected provider configuration and model route."""
+
+    def apply_provider_settings(
+        self, env: dict[str, str], settings: ProviderSettings
+    ) -> dict[str, str]:
+        """Add the provider definition when its protocol matches the selected endpoint."""
+        env = super().apply_provider_settings(env, settings)
+        base_url = settings.base_url or settings.default_url
+        model = settings.model or settings.default_model
+        if not settings.key or not base_url or not model:
+            return env
+
+        kind = settings.provider_kind
+        if kind and settings.provider_kind_url in (None, base_url):
+            env["ANTHROPIC_MODEL"] = _inject_opencode_provider(env, settings, base_url, kind, model)
+        else:
+            logger.debug("opencode provider %s: no usable provider_kind", model)
+        return env
+
+    def _select_model(self, model: str, env: dict[str, str], host_env: dict[str, str]) -> str:
+        """Use the injected route for an unqualified model."""
+        if "/" not in model:
+            model = env.get("ANTHROPIC_MODEL") or model
+        return super()._select_model(model, env, host_env)
+
+
 class OpenCodeDriver(CLIDriverBase):
     """Runs the opencode agent via the `opencode run` CLI (subprocess)."""
+
+    provider_env_builder = _OpenCodeProviderEnvBuilder()
 
     def __init__(
         self,

@@ -189,6 +189,7 @@ async def test_driver_query_error_emits_failed_outcome(monkeypatch):
         return _RaisingQuery()
 
     driver = MagicMock()
+    driver.prepare_model_and_env.return_value = ("", {})
     driver.query = fake_driver_stream
     monkeypatch.setattr(
         "workflow_controller.driver.factory.create_driver",

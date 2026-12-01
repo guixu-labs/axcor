@@ -441,6 +441,8 @@ Events streamed to UI:
 ```
 Driver (ABC)
   ├── __init__(*, permission_mode="bypassPermissions")   # common fallback state
+  ├── prepare_model_and_env(requested_model, *, settings, host_env, env_overrides, for_provider_probe)
+  │         → (model, env)
   ├── query(prompt, *, iteration, session_id, model, cwd, max_turns,
   │         allowed_tools, disallowed_tools, permission_mode="", env, hooks)
   │         → AsyncIterator[Event]
@@ -454,13 +456,19 @@ Driver (ABC)
 
 反馈评估通过 `Driver.query_for_evaluation()` 传入提示词、模型和 provider 环境。Driver 负责模型回退、轮数及工具权限。基类默认实现沿用单轮和工具禁用列表且模型回退保持运行时中立（各驱动自带 `evaluation_default_model`：Claude 驱动沿用 `claude-sonnet-4-6`，opencode 走其配置默认）；Codex 使用 provider 模型和只读沙箱。
 
-Provider 校验通过 `Driver.query_for_worker_probe()` 启动 worker 探测。`AuthRotator` 负责提供提示词、选择模型和环境、处理超时、清理进程并记录验证结果。Driver 负责探测参数、权限和事件流边界。默认使用单轮和工具限制，在首个成功的助手消息或步骤结果处结束。探测通过工厂的 `for_provider_probe=True` 创建驱动，Claude CLI 因此跳过项目目录信任预写。Codex 使用只读沙箱，成功事件到达后继续读取事件流，让子进程完成写入。
+Provider 校验通过 `Driver.query_for_worker_probe()` 启动 worker 探测。`AuthRotator` 负责选择 provider、处理超时、清理进程并记录验证结果。Driver 负责探测参数、权限和事件流边界。默认使用单轮和工具限制，在首个成功的助手消息或步骤结果处结束。探测通过工厂的 `for_provider_probe=True` 创建驱动，Claude CLI 因此跳过项目目录信任预写。Codex 使用只读沙箱，成功事件到达后继续读取事件流，让子进程完成写入。
+
+**Provider 环境准备。** Session、Breather 的会话探测和 worker provider 校验经 `Driver.prepare_model_and_env()` 使用当前 driver 的 `ProviderEnvBuilder`。它是由 driver 类型共享的无状态策略，将已选 provider 的设置和请求模型转换为查询的 `(model, env)`。`AuthRotator` 负责选源、换源、能力探测和验证缓存，并提供 `ProviderSettings`，其中保存单次查询所需的 provider 字段和全局默认值。
+
+`driver/provider_env_builder.py` 定义共享的 `ProviderEnvBuilder` 和 `ProviderSettings`。没有 driver 实例的调用可以用 `get_provider_env_builder()` 按已解析的 runtime 获取共享策略。`AuthRotator._snapshot_provider_settings()` 将已选 provider 和当前全局默认值整理为 `ProviderSettings`。
+
+`ProviderEnvBuilder.apply_provider_settings()` 把 provider 值写入本次查询的环境副本。`prepare_model_and_env()` 负责环境白名单、模型选择和覆盖顺序。会话查询先确定模型，再合并会话级环境覆盖。worker 探测从空环境开始，优先采用 provider 设置生成的模型。OpenCode 的路由与配置注入、Codex 的显式 provider 字段与 catalog 规则分别由对应 driver 实现。OpenCode 的端点协议发现和 Codex 的 catalog 校验仍先于 worker 探测。反馈评估和 Reviewer HTTP 仍使用原有环境入口。
 
 四个实现：
 
 | Driver | 方式 | 适用 |
 |--------|------|------|
-| `ClaudeSDKDriver` | 经 `claude_agent_sdk` Python 库进程内调用 | 默认 runtime（`claude_sdk`）；经 `env_for_driver` 白名单也能走第三方 |
+| `ClaudeSDKDriver` | 经 `claude_agent_sdk` Python 库进程内调用 | 默认 runtime（`claude_sdk`）；经 driver 环境白名单支持第三方端点 |
 | `ClaudeCLIDriver` | 子进程 `claude` 二进制 + JSON-stream I/O | GLM / 第三方端点（合并式 env） |
 | `OpenCodeDriver` | 子进程 `opencode` 二进制（`--format json`）+ JSON 事件流 | GLM / 第三方端点（provider-agnostic，GLM 经自定义 provider 成一等公民；自带 agent / MCP 抽象） |
 | `CodexCLIDriver` | 子进程 `codex exec --json` + JSONL 事件流 | OpenAI Codex CLI；prompt 走 argv，`resume <ID>` / `fork` 由 driver 压入 `Driver.query()` 参数 |
@@ -510,7 +518,7 @@ CLI 子进程启动失败时按实际执行的第一个命令报错；配置了 
 
 > **实时上下文与累计用量**：Claude CLI 每收到主会话 assistant 消息中的有效 `message.usage`，立即发布独立 `context_usage` 事件，携带单请求快照与 model；子代理消息（带 `parent_tool_use_id`）不覆盖主会话快照，无效读数不覆盖上一个有效快照。事件经正常事件存储与 SSE 到达页面，不携带费用与轮次，不参与累计用量统计。最终 `step_finish.usage` 保留 result 的一次 query 内多次 API 调用累计量，`step_finish.context_usage` 保留最后一个有效主会话快照——累计量不能当作当前上下文，实时快照也不能计入累计计费。旧事件缺少快照时展示侧才回退到累计量。UsageAPI 现有的短期快照缓存仅服务聚合查询，不参与此事件口径转换。
 
-> **交接检查与未知用量**：breather 在 subagent 全部返回、worker Stop hook（reviewer 之前）与 iteration 边界读取最新读数——`context_usage` 事件优先，`step_finish` 与历史 `result` 兼容读 `usage`；输入占用为 input、cache creation、cache read 三项之和，窗口依次取配置 `context_window`、事件 `modelUsage` 最大有效 `contextWindow`、200000。缺失或非法读数不是零（明确上报的全零输入仍是有效读数）：无有效读数时检查结果为未知（`percentage=null`），自动检查跳过本次判断、手动交接返回 `reason=context_usage_unknown`，不得声称低于阈值；强制交接不依赖用量。有快照即免 fork；无快照才回退探测——按原会话 runtime / cli_wrapper / cwd 起 `--resume` fork 查询，model 复用 `Session.query` 的 `resolve_query_model` 同一口径（opencode 裸名改写为 env 已解析路由、非 codex 兜底 `ANTHROPIC_MODEL`），fork 才会命中原会话 provider，限时 15 秒并保证 driver 清理，探测失败或无有效结果同样返回未知。Stop hook 只读已记录快照，不启动探测子进程。
+> **交接检查与未知用量**：breather 在 subagent 全部返回、worker Stop hook（reviewer 之前）与 iteration 边界读取最新读数——`context_usage` 事件优先，`step_finish` 与历史 `result` 兼容读 `usage`；输入占用为 input、cache creation、cache read 三项之和，窗口依次取配置 `context_window`、事件 `modelUsage` 最大有效 `contextWindow`、200000。缺失或非法读数不是零（明确上报的全零输入仍是有效读数）：无有效读数时检查结果为未知（`percentage=null`），自动检查跳过本次判断、手动交接返回 `reason=context_usage_unknown`，不得声称低于阈值；强制交接不依赖用量。有快照即免 fork；无快照才回退探测——按原会话 runtime / cli_wrapper / cwd 起 `--resume` fork 查询，通过 `Session.prepare_model_and_env()` 沿用会话的模型和环境准备规则，以便 fork 使用同一个 provider，限时 15 秒并保证 driver 清理，探测失败或无有效结果同样返回未知。Stop hook 只读已记录快照，不启动探测子进程。
 
 > **opencode 的「问/拦截」窗口**：opencode 无 AskUserQuestion、且事件是 worker 跑完后才到（post-completion，无法中途 deny 工具）。Workflow Controller 经 driver 每次 query 拉起的**进程内 per-query MCP gate**（`driver/opencode_gate.py`，暴露 `workflow_controller_ask` 工具）当触发点——worker 调它即拦截，决策作 tool 返回值回流同 run；经 `DriverHooks.on_gate_question` 汇入与 SDK/CLI 同一套 `_resolve_gate_question`（auto→reviewer / manual→人工队列）。其余控制面（看 / 完成 / 暂停-继续）三 runtime 一致。
 

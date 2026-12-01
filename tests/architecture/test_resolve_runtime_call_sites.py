@@ -53,7 +53,6 @@ _EXISTING = {
     ("core/orchestrator.py", "Orchestrator.make_driver_hooks"): 1,
     ("core/orchestrator.py", "Orchestrator._ensure_session_snapshots"): 1,
     ("core/orchestrator.py", "Orchestrator._validate_session_provider_bindings"): 1,
-    ("session/session.py", "resolve_query_model"): 2,
     ("session/session.py", "Session._apply_resolved_provider"): 1,
 }
 

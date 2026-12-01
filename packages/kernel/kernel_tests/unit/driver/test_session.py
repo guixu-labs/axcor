@@ -19,7 +19,20 @@ import asyncio
 import pytest
 
 from workflow_controller.config.settings import SessionConfig
+from workflow_controller.driver import factory
+from workflow_controller.driver.codex_cli import CodexCLIDriver
+from workflow_controller.driver.protocol import Driver
+from workflow_controller.driver.provider_env_builder import ProviderSettings
 from workflow_controller.session.session import Session, SessionState
+
+
+class _QueryDriver(Driver):
+    """Run the real model preparation while stubbing driver queries."""
+
+    is_running = False
+
+    async def stop(self):
+        """Stop the fake driver."""
 
 
 class TestSession:
@@ -77,7 +90,7 @@ class TestSession:
         async def emit_outcome(_session, kind):
             outcomes.append(kind)
 
-        class FakeDriver:
+        class FakeDriver(_QueryDriver):
             async def query(self, *args, **kwargs):
                 assert "gate_url" not in kwargs
                 assert kwargs["hooks"] is driver_hooks
@@ -134,7 +147,11 @@ class TestSession:
 
         captured: dict = {}
 
-        class _FakeDriver:
+        selected_driver = factory.create_driver(session.config.runtime)
+
+        class _FakeDriver(_QueryDriver):
+            provider_env_builder = selected_driver.provider_env_builder
+
             async def query(self, *a, **kw):
                 captured["model"] = kw.get("model")
                 yield Event.create(
@@ -179,7 +196,7 @@ class TestSession:
 
         captured: dict = {}
 
-        class _FakeDriver:
+        class _FakeDriver(_QueryDriver):
             async def query(self, *a, **kw):
                 yield Event.create(
                     session_id=session.id, iteration=1, event_type=EventType.STEP_FINISH, data={}
@@ -217,7 +234,7 @@ class TestSession:
         )
         captured: dict = {}
 
-        class _FakeDriver:
+        class _FakeDriver(_QueryDriver):
             async def query(self, *a, **kw):
                 yield Event.create(
                     session_id=session.id, iteration=1, event_type=EventType.STEP_FINISH, data={}
@@ -249,7 +266,7 @@ class TestSession:
             async def __anext__(self):
                 raise RuntimeError("CLI exited with code 1")
 
-        class _RaisingDriver:
+        class _RaisingDriver(_QueryDriver):
             @staticmethod
             def query(*a, **kw):
                 return _RaisingQuery()
@@ -315,7 +332,7 @@ class TestSession:
         )
         captured: dict = {}
 
-        class _FakeDriver:
+        class _FakeDriver(_QueryDriver):
             async def query(self, *a, **kw):
                 yield Event.create(
                     session_id=session.id, iteration=1, event_type=EventType.STEP_FINISH, data={}
@@ -359,13 +376,13 @@ class TestSession:
                 return SimpleNamespace(model="new-model")
 
             @staticmethod
-            def env_for_driver(base, provider_index=None):
-                return {}
+            def provider_settings(provider_index=None):
+                return ProviderSettings(model="new-model")
 
         session.set_auth_rotator(_Rotator())  # type: ignore[arg-type]
         captured = {}
 
-        class _Driver:
+        class _Driver(_QueryDriver):
             async def query(self, *args, **kwargs):
                 captured["model"] = kwargs.get("model")
                 yield Event.create(
@@ -410,13 +427,15 @@ class TestSession:
                 return SimpleNamespace(model=None)
 
             @staticmethod
-            def env_for_driver(base, provider_index=None):
-                return {"ANTHROPIC_API_KEY": "secret"}
+            def provider_settings(provider_index=None):
+                return ProviderSettings(key="test-key")
 
         session.set_auth_rotator(_Rotator())  # type: ignore[arg-type]
         captured = {}
 
-        class _Driver:
+        class _Driver(_QueryDriver):
+            provider_env_builder = CodexCLIDriver.provider_env_builder
+
             async def query(self, *args, **kwargs):
                 captured["model"] = kwargs.get("model")
                 yield Event.create(
@@ -435,10 +454,17 @@ class TestSession:
         assert session.config.model == expected
         assert session.config.model_pinned is pinned
 
-    async def test_query_rewrites_bare_model_under_global_opencode_runtime(self, monkeypatch):
-        """runtime=None 约定用全局 runtime：全局 opencode 下裸 model 同样要改写成
-        env 已解析的路由，否则 opencode 不传 -m、注入的 workflow-controller-pool 永远选不中。
-        """
+    async def test_query_uses_selected_opencode_driver_for_provider_route(
+        self, monkeypatch, tmp_path
+    ):
+        """全局 OpenCode 使用自身路由规则，即使绑定项记录了另一 runtime。"""
+        from workflow_controller.core.auth_rotator import (
+            AuthProvider,
+            AuthProviderType,
+            AuthRotator,
+            KeyStatus,
+        )
+
         monkeypatch.setattr("workflow_controller.driver.factory._config_runtime", "opencode")
         monkeypatch.delenv("WORKFLOW_CONTROLLER_DRIVER", raising=False)
 
@@ -448,12 +474,20 @@ class TestSession:
             config=SessionConfig(name="test", runtime=None, model="glm-5.2"),
         )
 
-        class _StubRotator:
-            @staticmethod
-            def env_for_driver(base, provider_index=None):
-                return {"ANTHROPIC_MODEL": "workflow-controller-pool/glm-5.2"}
-
-        session.set_auth_rotator(_StubRotator())  # type: ignore[arg-type]
+        rotator = AuthRotator(tmp_path / "auth_state.json", tmp_path / ".env", runtime="claude_sdk")
+        rotator._providers = [
+            AuthProvider(
+                provider_type=AuthProviderType.API_KEY,
+                status=KeyStatus.ACTIVE,
+                key="test-key",
+                model="glm-5.2",
+                base_url="https://example.test",
+                runtime="claude_sdk",
+                provider_kind="@ai-sdk/anthropic",
+            )
+        ]
+        rotator._active_index = 0
+        session.set_auth_rotator(rotator)
 
         assert (
             await self._model_capturing_query(monkeypatch, session)
@@ -488,12 +522,14 @@ class TestSession:
                 return SimpleNamespace(model="gpt-test")
 
             @staticmethod
-            def env_for_driver(base, provider_index=None):
-                return {"ANTHROPIC_API_KEY": "secret", "ANTHROPIC_MODEL": "gpt-test"}
+            def provider_settings(provider_index=None):
+                return ProviderSettings(key="test-key", model="gpt-test")
 
         session.set_auth_rotator(_Rotator())  # type: ignore[arg-type]
 
-        class _FakeDriver:
+        class _FakeDriver(_QueryDriver):
+            provider_env_builder = CodexCLIDriver.provider_env_builder
+
             async def query(self, *a, **kw):
                 captured["query_kwargs"] = kw
                 yield Event.create(
@@ -525,7 +561,7 @@ class TestSession:
         )
         captured: dict = {}
 
-        class _FakeDriver:
+        class _FakeDriver(_QueryDriver):
             def __init__(self, **kwargs):
                 captured["constructor"] = kwargs
 
@@ -567,12 +603,13 @@ class TestSession:
 
         class _StubRotator:
             @staticmethod
-            def env_for_driver(base, provider_index=None):
-                # 与修复后的 _build_api_env 同产出：注入定义 + 改写后的路由
-                return {
-                    "OPENCODE_CONFIG_CONTENT": "{}",
-                    "ANTHROPIC_MODEL": "workflow-controller-pool/glm-5.2",
-                }
+            def provider_settings(provider_index=None):
+                return ProviderSettings(
+                    key="test-key",
+                    model="glm-5.2",
+                    base_url="https://example.test",
+                    provider_kind="@ai-sdk/anthropic",
+                )
 
         session.set_auth_rotator(_StubRotator())  # type: ignore[arg-type]
 
@@ -602,7 +639,7 @@ class TestSession:
         session.native_session_id = "sdk-abc"  # iteration 1 跑完写入
         captured: dict = {}
 
-        class _FakeDriver:
+        class _FakeDriver(_QueryDriver):
             async def query(self, *a, **kw):
                 yield Event.create(
                     session_id=session.id, iteration=2, event_type=EventType.STEP_FINISH, data={}
@@ -624,7 +661,7 @@ class TestSession:
         session = Session(name="test", role="worker")
         captured: dict = {}
 
-        class _FakeDriver:
+        class _FakeDriver(_QueryDriver):
             async def query(self, *a, **kw):
                 yield Event.create(
                     session_id=session.id, iteration=1, event_type=EventType.STEP_FINISH, data={}
