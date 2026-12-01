@@ -82,7 +82,7 @@ async def test_get_events_since_zero_returns_all(tmp_store: EventStore) -> None:
 
 @pytest.mark.asyncio
 async def test_partial_roster_upsert_keeps_unlisted_columns(tmp_store: EventStore) -> None:
-    """名册 UPSERT 只更新传入列：部分字段写入不得把 last_stop_reason 等清回默认值。"""
+    """session 行 UPSERT 只更新传入列：部分字段写入不得把 last_stop_reason 等清回默认值。"""
     await tmp_store.upsert_roster(
         {
             "id": "s1",

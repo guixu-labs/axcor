@@ -504,7 +504,7 @@ class TestImplicitMint:
         assert await store.list_session_ids(run_id) == ["sess-1"]
 
     async def test_mint_implicit_roster_upsert_keeps_unlisted_columns(self, tmp_path):
-        """名册行已在账：铸号时的名册写只更新传入列，不把 last_stop_reason 清回 NULL。"""
+        """session 行已存在：铸号时的 session 行写只更新传入列，不把 last_stop_reason 清回 NULL。"""
         import sqlite3
 
         from workflow_controller.store.event_store import EventStore
@@ -1145,10 +1145,10 @@ def _runs_row_count(tmp_path) -> int:
 
 
 class TestRosterPersistence:
-    """名册字段跨重启回填。"""
+    """session 行字段跨重启回填。"""
 
     async def test_stop_reason_survives_restart(self, orch, tmp_path, monkeypatch):
-        """last_stop_reason 随名册持久化：auth_switch 停止的 session 重启后不再回落 user_stop。"""
+        """last_stop_reason 随 session 行持久化：auth_switch 停止的 session 重启后不再回落 user_stop。"""
         _fake_activate(orch, monkeypatch)
         session = await orch.start_session_with_config(SessionConfig(name="n", cwd=str(tmp_path)))
         session.last_stop_reason = "auth_switch"

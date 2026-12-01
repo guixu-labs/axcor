@@ -229,7 +229,7 @@ class EventStoreRouter:
         session_id: str = "",
         limit: int | None = None,
     ) -> tuple[str, list[Event]]:
-        """``id > cursor`` 增量读：limit 省略取单拍上界、非正 = 不限；返回批内高水位作下一游标。"""
+        """``id > cursor`` 增量读：limit 省略取单拍上界、非正 = 不限；返回批内最大 ``id`` 作下一游标。"""
         batch = _EVENTS_PUSH_LIMIT if limit is None else limit
         new_max, events = self._store().get_events_since_sync(_decode_cursor(cursor), limit=batch)
         if session_id:

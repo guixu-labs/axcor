@@ -1056,7 +1056,7 @@ class RunCoordinator:
         可安全重试：run 不存在或已删过不报错，重试只补做物理删除；
         work_dir 在 run 根之外，不删。驱逐成员前先给每个成员广播
         session_delete（只通知不落库），触发插件的按 session 清理。
-        run_id 不是铸造格式或解析后逃出 runs 根时整体拒绝（账面与磁盘都不碰）。
+        run_id 不是 12 位十六进制格式或解析后逃出 runs 根时整体拒绝（记录与磁盘都不碰）。
         """
         run_root = self._deletable_run_root(run_id)
         if run_root is None:
@@ -1337,7 +1337,7 @@ class RunCoordinator:
         )
 
     def _deletable_run_root(self, run_id: str) -> Path | None:
-        """物理删除目标：run_id 须为铸造格式且解析后仍是 runs 根的严格子路径，否则 None。"""
+        """物理删除目标：run_id 须为 12 位十六进制格式且解析后仍是 runs 根的严格子路径，否则 None。"""
         if not _RUN_ID_RE.fullmatch(run_id):
             return None
         root = self.run_data_root(run_id).resolve()

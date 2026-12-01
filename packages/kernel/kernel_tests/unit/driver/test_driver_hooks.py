@@ -407,7 +407,7 @@ async def test_subagent_stop_no_wake_when_in_flight_remain(tmp_path, monkeypatch
 
 
 def test_schedule_retry_sets_loop_hold_for_loop_wait(tmp_path, monkeypatch):
-    """schedule_retry 同时置 state 与 loop_hold——loop 等待分支与 SubagentTracker 唤醒口径一致。"""
+    """schedule_retry 同时置 state 与 loop_hold——loop 等待分支与 SubagentTracker 唤醒条件一致。"""
     from types import SimpleNamespace
 
     from workflow_controller.core.orchestrator import Orchestrator

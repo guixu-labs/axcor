@@ -348,7 +348,7 @@ class ReviewerInterceptor:
         return InterceptResult(action="block", feedback=result.get("reason", ""))
 
     def _in_flight_wait_stop(self, event: Event, mig_session_id: str) -> InterceptResult | None:
-        """在途后台任务/子代理非空时放行本次 Stop（None = 无在途任务，继续走 reviewer 判定）。
+        """处理中的后台任务/子代理非空时放行本次 Stop（None = 无处理中任务，继续走 reviewer 判定）。
 
         主 agent 只是在等子代理结果，原查询仍在运行，不经 reviewer 判定。
         检查必须先于疑问句分支，否则带疑问句的等待会被误路由到提问路径造成刷屏。

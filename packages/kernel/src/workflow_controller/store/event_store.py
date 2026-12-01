@@ -111,7 +111,7 @@ def ensure_sessions_table(conn: sqlite3.Connection) -> None:
 
 
 def upsert_session_roster(conn: sqlite3.Connection, fields: dict[str, Any]) -> None:
-    """按传入列 UPSERT 名册行（调用方事务内）：先 UPDATE、无行才 INSERT。
+    """按传入列 UPSERT session 行（调用方事务内）：先 UPDATE、无行才 INSERT。
 
     不用 INSERT OR REPLACE / ON CONFLICT DO UPDATE：REPLACE 是整行重置，
     而 SQLite 在 DO UPDATE 生效前就按 INSERT 值检查 NOT NULL——部分字段的

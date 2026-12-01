@@ -719,7 +719,7 @@ class GraphDriver:
         error: str,
         actions: list[RunAction],
     ) -> None:
-        """出生失败回执：按所处相位分别记执行错误或验收失败（暂停等待相按各自侧兜底）。"""
+        """出生失败回执：按所处相位分别记执行错误或验收失败（暂停等待相归入各自侧）。"""
         if act.restoring_missing:
             self._drop_activity(act)
             self._reset_node_for_rerun(act.node_id, keep_attempts=True)
@@ -1302,7 +1302,7 @@ class GraphDriver:
         elif member is not None and member.state == "idle" and member.stop_reason == "user_pause":
             act = self._reuse_activity(nid, recon_sid)
             if act is not None:
-                # 与成员级 resume 同口径：复用的活动停在暂停等待相，须先切到出生等待相，
+                # 与成员级 resume 约定一致：复用的活动停在暂停等待相，须先切到出生等待相，
                 # 出生/失败回执才有相位可落
                 self._spawn_wait_phase(act)
                 actions.append(self._resume_member_action(act, recon_sid))

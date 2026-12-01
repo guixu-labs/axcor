@@ -1350,7 +1350,7 @@ class TestAgentNode:
         actions = decide(driver2, [outcome("s9", "completed")])
         assert first(actions, FinishRun).outcome.value == "completed"
 
-        # 同一分支的出生失败回执按执行侧收口，不静默丢弃
+        # 同一分支的出生失败回执按执行侧收尾，不静默丢弃
         driver3 = build_driver(tmp_path, [agent_node("w", acceptance={"enabled": False})])
         driver3.state.set_node_status("w", "running", session_id="s9")
         driver3.on_control(_resumed_control())

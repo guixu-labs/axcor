@@ -562,7 +562,7 @@ class OpenCodeDriver(CLIDriverBase):
         except TimeoutError:
             kill_proc_group(proc)
             await proc.wait()
-        # 与 codex_cli 同口径：崩溃/非零退出不得伪装成正常结束（用户停止除外）
+        # 与 codex_cli 约定一致：崩溃/非零退出不得伪装成正常结束（用户停止除外）
         crashed = bool(proc.returncode) and not saw_step_finish and not saw_error
         if crashed and not self._stop_event.is_set():
             logger.error("opencode exited with code %s session=%s", proc.returncode, run.session_id)

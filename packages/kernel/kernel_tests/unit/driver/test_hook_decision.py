@@ -359,7 +359,7 @@ class TestStageReviewPrompt:
 
     @staticmethod
     def test_render_reads_plural_artifacts_contract() -> None:
-        """stage 契约是复数 artifacts：按 normalize_artifacts 口径展示，不恒显示 `?`。"""
+        """stage 约定是复数 artifacts：按 normalize_artifacts 的规则展示，不恒显示 `?`。"""
         stage = {
             "name": "spec",
             "artifacts": [

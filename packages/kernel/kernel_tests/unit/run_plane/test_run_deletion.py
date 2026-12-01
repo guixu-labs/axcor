@@ -311,7 +311,7 @@ class TestWorkflowDelete:
         assert (work / "artifact.txt").read_text(encoding="utf-8") == "产物"  # work_dir 零触碰
 
     async def test_malformed_run_id_refuses_delete(self, tmp_path):
-        """非铸造格式或逃出 runs 根的 run_id 整体拒绝：账面与磁盘都不碰。"""
+        """非 12 位十六进制格式或逃出 runs 根的 run_id 整体拒绝：记录与磁盘都不碰。"""
         h = Harness(tmp_path)
         victim = tmp_path / "victim"
         victim.mkdir()

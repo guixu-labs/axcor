@@ -169,7 +169,7 @@ CREATING → IDLE → RUNNING            COMPLETED/STOPPED/FAILED
 - **恢复与超时**：崩溃遗留的 running 会话恢复成 idle/user_pause，保留 SDK 会话身份供 Run 驱动复用；Graph 成员显式 `timeout <= 0` 表示不挂超时定时器，未配置则沿用 7200 秒默认值。复用成员时由 GraphDriver 在 RestartSession 动作中提交当前模型配置，RunHost 在续跑前应用。若恢复时发现成员已自然结束，GraphDriver 请求 Run 平面回放该成员的持久结局，再据此推进执行或验收，不重建验收 session。通用 resume 状态机测试不得触发 OpenCode 宿主 DB 兜底，应预置 SDK/native session ID 或显式隔离恢复入口；OpenCode 恢复启发式由专用测试守护。
 - **上下文管理**：插件以通用能力声明是否管理上下文窗口；Orchestrator 将布尔策略交给 driver，OpenCode driver 据此配置自动 compaction，核心不依赖插件名称。事件读连接按次关闭，SSE 的共享快照限定在单个 Web 应用实例内，事件回放与最近活动通过 SQL LIMIT 限量读取。
 
-> **WAITING_RETRY**：reviewer 返回 `wait_and_retry` 时由 `schedule_retry` 同时置 `state=WAITING_RETRY` 与 `loop_hold=waiting_retry`（两者同置同清）：loop 的等待分支按 `loop_hold` 进入 600 秒可中断退避，`SubagentTracker` 按 `state` 在在途归零时精确唤醒；窗口结束自动唤醒回 `RUNNING`。
+> **WAITING_RETRY**：reviewer 返回 `wait_and_retry` 时由 `schedule_retry` 同时置 `state=WAITING_RETRY` 与 `loop_hold=waiting_retry`（两者同置同清）：loop 的等待分支按 `loop_hold` 进入 600 秒可中断退避，`SubagentTracker` 按 `state` 在处理中任务归零时精确唤醒；窗口结束自动唤醒回 `RUNNING`。
 > **终态映射**：`LoopStatus`（`COMPLETED` / `MAX_ITERATIONS` / `BLOCKED` / `ERROR` / `MANUAL_STOP`）映射到 `SessionState` 时，**`MAX_ITERATIONS` 也坍缩为 `COMPLETED`** —— 真实终止原因看 `final_loop_status` 字段（SessionInfo 已暴露）。
 
 ### Claude CLI 会话文件定位
@@ -289,8 +289,8 @@ class RunRecord:
   重锚）；work_dir 显式解析传入（必填——直连 workflow 启动在 API 层强制，graph
   shim 显式解析）且不设在数据根内——数据根只装 Workflow Controller 记录
   （program/export），agent 文件产物（work_dir 内）的删除不归宿主管，
-  delete_run 删除面 = 账面 + 数据根；物理删除前校验 run_id 为 12 位十六进制且解析后
-  仍是 runs 根的严格子路径，越界即拒绝，账面无此 run 时也只做经校验的物理补删（重试收敛）。
+  delete_run 删除面 = 数据库记录 + 数据根；物理删除前校验 run_id 为 12 位十六进制且解析后
+  仍是 runs 根的严格子路径，越界即拒绝，记录中无此 run 时也只做经校验的物理补删（重试收敛）。
 - **格式派发表**：`FormatInterpreter` 协议住 plugin SDK（`start(run, program_path, params)`
   / `stop(run_id)`），Plugin 子类可选覆写 `get_format_interpreters()` 登记
   `{format: 解释器}`；core 经 SDK 协议查注册表，不 import 具体插件（依赖门禁）。
@@ -388,7 +388,7 @@ class RunRecord:
   - `run_events (id, run_id, context, timestamp, event_type, data, created_at)` — run 键事件（bash 输出/驱动事件/状态迁移），按 run_id 归属
   - `evaluations (id, session_id, iteration, is_complete, progress, summary, feedback, artifacts, created_at)` — reviewer 每轮评估
   - `loop_results (id, session_id, iterations, status, error, final_evaluation_id, started_at, completed_at, created_at)` — 每次 loop 终态 + 最终评估引用
-  - `sessions (id, name, role, state, loop_status, stop_reason, loop_hold, config_json, native_session_id, created_at, last_activity, current_iteration, birth_handoff_doc, result, last_error, plugin_metadata, final_loop_status, successor_name, successor_id, last_stop_reason, retry_count)` — session 元数据快照（`_persist_session` 每次状态变更按传入列 UPSERT 一行——先 UPDATE、无行才 INSERT，未传入列保留原值；`last_stop_reason` 随名册写入，重启回填不再回落 `user_stop`）
+  - `sessions (id, name, role, state, loop_status, stop_reason, loop_hold, config_json, native_session_id, created_at, last_activity, current_iteration, birth_handoff_doc, result, last_error, plugin_metadata, final_loop_status, successor_name, successor_id, last_stop_reason, retry_count)` — session 元数据快照（`_persist_session` 每次状态变更按传入列 UPSERT 一行——先 UPDATE、无行才 INSERT，未传入列保留原值；`last_stop_reason` 随 session 行一并写入，重启回填不再回落 `user_stop`）
 - **增量查询**：cursor 是 events 表持久主键高水位的字符串形式。SSE 建连先
   `snapshot_event_cursor()` 取当前最大 id 形成快照，经 `get_recent_at_cursor` 回放快照前的
   最近事件；回放结束后用 `get_events_since_cursor` 执行 `id > cursor` 增量查询（SQL LIMIT 分批，
@@ -651,7 +651,7 @@ def _register_observers(self, ctx):
     ctx.bus.observe("session_complete", self._on_session_complete)  # fire-and-forget
 ```
 
-> **Claude CLI 检查点重放**：`agent_traceback` 先根据源会话配置、原生 session ID 和 JSONL 文件判定源 runtime；通过 `PluginServices` 的 runtime 解析端口校验只使用相同 runtime 续跑。Claude CLI 源会话从原项目的 JSONL 找到检查点前匹配的 Agent 调用，截断后改写 session ID 与路径，写入 fork 独立的 `CLAUDE_CONFIG_DIR`；最终状态检查点保留完整对话。OpenCode 仍走隔离 `opencode.db`。重放弹窗查询源 runtime 作默认值，后端再次校验，防止用另一 runtime 读取错误格式的对话。Claude CLI 非正常退出应带退出码与 stderr 原因上报；用户主动停止时不报 CLI 失败。opencode 同口径：进程非零退出且未见 `step_finish`、未已报错、非用户停止时，先发 `error` 事件再发 `iteration_end`，崩溃不会伪装成正常结束。
+> **Claude CLI 检查点重放**：`agent_traceback` 先根据源会话配置、原生 session ID 和 JSONL 文件判定源 runtime；通过 `PluginServices` 的 runtime 解析端口校验只使用相同 runtime 续跑。Claude CLI 源会话从原项目的 JSONL 找到检查点前匹配的 Agent 调用，截断后改写 session ID 与路径，写入 fork 独立的 `CLAUDE_CONFIG_DIR`；最终状态检查点保留完整对话。OpenCode 仍走隔离 `opencode.db`。重放弹窗查询源 runtime 作默认值，后端再次校验，防止用另一 runtime 读取错误格式的对话。Claude CLI 非正常退出应带退出码与 stderr 原因上报；用户主动停止时不报 CLI 失败。opencode 按相同约定：进程非零退出且未见 `step_finish`、未已报错、非用户停止时，先发 `error` 事件再发 `iteration_end`，崩溃不会伪装成正常结束。
 
 > **session 删除清理链路**：`SessionAPI.delete` 在 `pool.remove` 前捕获 `birth_traceback` 透传进 `session_delete` 事件 data，插件 `_on_session_delete` 据此即时清理——
 > - **重放 fork session**（`birth_traceback.fork_root`）：先无条件 pop in-memory `_fork_roots`，再按事件 data → in-memory 值 → `_read_birth_traceback` 全库扫描选择目录；rmtree 隔离 tempdir（~2GB）前做路径安全校验（须在系统 tempdir 且 `workflow-controller-tb-*` 前缀），实际删除 offload 到工作线程，避免阻塞事件循环。重放在 Session 注册前失败时立即清除尚未移交生命周期管理的 fork_root。
@@ -775,7 +775,7 @@ AuthRotator
 ├── providers[0..N]: API keys（from settings.conf），解析 "key | model" 行（key_store.py）
 │   每个 provider 绑定单一 worker runtime；worker_validation 与
 │   reviewer_validation 分别记录真实 driver / Anthropic HTTP 检测结果、
-│   配置指纹、检查时间和脱敏错误。探测错误先替换密钥、规整空白；内存及即时验证结果保留全文供诊断。所有 auth_state.json 写入路径统一将 Worker/Reviewer 错误限制在 10K 字符，避免上游大响应使状态文件无界膨胀；重新加载的超限错误在下一次保存时按上限截断。两种能力互不连坐。auth_state.json 不落明文 key：每个 provider 只落 `key_fingerprint`（key 的 SHA-256 截断摘要），用于重启后与 `settings.conf` 条目匹配旧 provider（保留 exhausted / validation 缓存），匹配命中后 key 由 `settings.conf` 回填；旧文件里的明文 `key` 只用于推算指纹，不再读入内存。
+│   配置指纹、检查时间和脱敏错误。探测错误先替换密钥、规整空白；内存及即时验证结果保留全文供诊断。所有 auth_state.json 写入路径统一将 Worker/Reviewer 错误限制在 10K 字符，避免上游大响应使状态文件无界膨胀；重新加载的超限错误在下一次保存时按上限截断。两种能力互不影响。auth_state.json 不落明文 key：每个 provider 只落 `key_fingerprint`（key 的 SHA-256 截断摘要），用于重启后与 `settings.conf` 条目匹配旧 provider（保留 exhausted / validation 缓存），匹配命中后 key 由 `settings.conf` 回填；旧文件里的明文 `key` 只用于推算指纹，不再读入内存。
 │
 ├── 查询：get_mode / get_active_provider / get_provider_count /
 │         get_available_count / get_exhausted_count / get_providers /
@@ -859,7 +859,7 @@ api_keys:
     base_url: "https://api.deepseek.com/anthropic"
 ```
 
-> `settings.conf` 与 `auth_state.json` 都只对本机用户可读：写入为同目录临时文件 + `os.replace` 的原子写，目录 `0700`、文件 `0600`；`.env` 的既有 `0600` 口径不变。
+> `settings.conf` 与 `auth_state.json` 都只对本机用户可读：写入为同目录临时文件 + `os.replace` 的原子写，目录 `0700`、文件 `0600`；`.env` 的既有 `0600` 约定不变。
 
 ## 关闭与清理
 

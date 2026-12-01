@@ -66,7 +66,7 @@ class TestTier1LastLineKeyword:
 
     @staticmethod
     def test_zero_failure_phrases_fall_through_to_next_tier():
-        # 「0 failed」是对失败的否定：一级不判失败；stats 行非整行 verdict → 三级兜底 agent
+        # 「0 failed」是对失败的否定：一级不判失败；stats 行非整行 verdict → 三级后备 agent
         assert judge_verdict_last_line("All 13 tests passed, 0 failed") is None
         assert judge_verdict_last_line("No failures detected") is None
         assert judge_verify_output("All 13 tests passed, 0 failed") is None
