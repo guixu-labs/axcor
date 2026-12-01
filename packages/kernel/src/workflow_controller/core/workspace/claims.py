@@ -53,20 +53,31 @@ def _literal_stem(pathspec: str) -> str:
     return "/".join(stem)
 
 
+def _stem_probe_blind(pathspec: str, stem: str) -> bool:
+    """前缀探测无法刻画该规格：前缀为空，或通配出现在末位组件之前。"""
+    if not stem:
+        return True
+    parts = pathspec.strip("/").split("/")
+    return any(any(char in part for char in _GLOB_CHARS) for part in parts[:-1])
+
+
 def claims_overlap(left: str, right: str) -> bool:
     """判定两条声明规格可能覆盖同一路径。
 
     以对方的字面前缀为本方规格的探测路径做双向匹配：前缀是声明覆盖
-    面的骨架，命中即视为相交。该判定对「目录桶与桶内字面」「同桶前后
-    缀」精确，对个别双方皆通配的形态保守（宁可误拒，集成判定作后备）。
+    面的骨架，命中即视为相交。对「目录桶与桶内字面」「同桶前后缀」
+    两类精确；前缀探测照不到的形态保守视为相交，宁可误拒，集成期
+    冲突判定兜底。
     """
     if left == right:
         return True
+    left_stem = _literal_stem(left)
     right_stem = _literal_stem(right)
     if right_stem and pathspec_matches(left, right_stem):
         return True
-    left_stem = _literal_stem(left)
-    return bool(left_stem and pathspec_matches(right, left_stem))
+    if left_stem and pathspec_matches(right, left_stem):
+        return True
+    return _stem_probe_blind(left, left_stem) or _stem_probe_blind(right, right_stem)
 
 
 class ClaimRejectedError(RuntimeError):
