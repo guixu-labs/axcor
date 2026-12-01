@@ -180,7 +180,7 @@ if sub_agent_id in str((part.get("state") or {}).get("output", "")):
 | `on_session_complete` | loop 完成回调 | 是 | 否（best-effort） | 落 `status=error`，不阻塞 loop |
 | `on_session_delete` | event_router 删除回调 | **否** | — | try/except 回退，绝不抛 |
 | `run_traceback` | web API `POST /traceback` | 是 | 起 fork session 后即返回 | 失败返回 `{ok:false, error}` |
-| `import_session` | web API `POST /import-db`（仅回环客户端、须 `confirm:true`、`reconstruct.enabled` 开着；`reconstruction.log` 创建即 0600） | 是 | 同步走完后返回 | 失败返回 `{ok:false, error}` |
+| `import_session` | web API `POST /import-db`（仅回环客户端、须 `confirm:true`、`reconstruct.enabled` 开着；`reconstruction.log` 创建即 0600，被删重建亦 0600） | 是 | 同步走完后返回 | 失败返回 `{ok:false, error}` |
 
 注意 `on_subagent_start` 是 `await`，**不是 fire-and-forget**——driver 端 poller/解析逻辑在等这个 await 返回前不会继续推进，worker 子进程的 stdout 管道会被背压暂停。于是 `engine.snapshot(...)` 有窗口把文件态冻结在「subagent X 真正动手写之前」。
 

@@ -894,7 +894,7 @@ orch.shutdown()
 > - **Dashboard 过滤改用 `logicalProjectDir`**（`DashboardView`）：`sessions.filter(s => logicalProjectDir(s) === projectDir)`，点进 origin 项目能看到其全部 fork。
 > - **fork / 重建 session 删除对称清理 `recent_dirs.json`**（`agent_traceback._on_session_delete`）：fork tempdir cwd 若被误登记进 json（旧版残留 / 用户手选），删 session 时一并 `remove_recent_dir`（与重建对称），否则侧边栏留指向已 rmtree 的 tempdir 的幽灵条目。
 > - **从 cannbot db 重建的 session 目录持久登记**：`POST /api/sessions/import-db` 重建成功后把 `target_cwd` 写入 `recent_dirs.json`。重建 session 的账面与检查点均落守护进程库（重启可还原），`target_cwd` 只承载会话态/文件态产物；session 删除后其 cwd 失去收集来源 → 侧边栏丢失该项目，显式登记兜底运行期可见。
-> - **import-db 的前置条件**：导入会重放 db 内录制的 mutating bash，端点只接受回环客户端（非回环 IP 403）、要求 body 显式 `confirm: true`，且插件配置 `reconstruct.enabled: false` 时直接拒绝；`reconstruction.log` 创建即 `0600`。
+> - **import-db 的前置条件**：导入会重放 db 内录制的 mutating bash，端点只接受回环客户端（非回环 IP 403）、要求 body 显式 `confirm: true`，且插件配置 `reconstruct.enabled: false` 时直接拒绝；`reconstruction.log` 创建即 `0600`，重放中途被删（如录制里的 `rm -rf .`）后由写入端重建，同样 `0600`。
 
 ### Insight 启动命令（控制台侧）
 

@@ -650,7 +650,10 @@ class _ImportLogger:
 
     def write(self, line: str) -> None:
         if self._log_path is not None:
-            with self._log_path.open("a", encoding="utf-8") as fp:
+            # 重放中的 rm -rf 可能连日志目录一起删掉：重建时同样创建即 0600，不落回 umask
+            self._log_path.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(self._log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            with os.fdopen(fd, "a", encoding="utf-8") as fp:
                 fp.write(f"{_now()} {line}\n")
 
     def finish(self, line: str) -> None:

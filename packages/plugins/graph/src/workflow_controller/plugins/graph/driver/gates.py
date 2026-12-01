@@ -34,9 +34,10 @@ _NEGATED_PASS_LINE_RE = re.compile(
 # 中文子串——「不通过」含「通过」，负面词优先。
 _VERDICT_NEG_RE = re.compile(r"\bfail(?:ed|s|ure|ures)?\b|失败|不通过|未通过|拒绝", re.IGNORECASE)
 _VERDICT_POS_RE = re.compile(r"\bpass(?:ed|es)?\b|通过|已验证", re.IGNORECASE)
-# 「0 failed」这类对失败的否定不是负面结论：命中时一级不判定，放行到二级整行 verdict
+# 「0 failed / failures: 0」这类零失败表述不是负面结论：命中时一级不判定，放行到二级整行 verdict
 _ZERO_FAILURE_RE = re.compile(
-    r"\b0\s*failed\b|\bfailed\s*[:=]?\s*0\b|\bno\s+failures?\b|\bzero\s+failures?\b|0\s*个?\s*失败",
+    r"\b0\s*fail(?:ed|s|ures?)?\b|\bfail(?:ed|s|ures?)\s*[:=]?\s*0\b"
+    r"|\bno\s+failures?\b|\bzero\s+failures?\b|0\s*个?\s*失败",
     re.IGNORECASE,
 )
 

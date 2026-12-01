@@ -116,6 +116,9 @@ def upsert_session_roster(conn: sqlite3.Connection, fields: dict[str, Any]) -> N
     不用 INSERT OR REPLACE / ON CONFLICT DO UPDATE：REPLACE 是整行重置，
     而 SQLite 在 DO UPDATE 生效前就按 INSERT 值检查 NOT NULL——部分字段的
     写入要么清掉未传入列，要么直接违反约束。
+
+    fields 的键直接拼进 SQL（值走参数绑定）：只接受代码内固定列名，永不
+    来自外部输入；接入外部字段前须先加列名白名单。
     """
     cols = [c for c in fields if c != "id"]
     if not cols:
