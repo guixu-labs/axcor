@@ -55,6 +55,7 @@ from workflow_controller.core.orchestrator_helpers import (
     _build_pre_tool_use_denial,
     _build_pre_tool_use_event,
     _build_reviewer_runtime_config,
+    _build_reviewer_task_goal_updated_event,
     _build_run_attached_event,
     _build_session_auto_event,
     _build_session_complete_event,
@@ -1016,6 +1017,49 @@ class Orchestrator:
             raise RuntimeError("session reviewer 配置缺失")
         session.config.reviewer.mode = mode
         await self.pool.persist(session)
+
+    async def set_session_reviewer_task_goal(self, session_id: str, task_goal: str) -> str:
+        """更新会话当前生效的 reviewer 任务目标（两处落点同步），返回保存后的值。"""
+        cleaned = (task_goal or "").strip()
+        if not cleaned:
+            raise ValueError("task_goal must not be empty")
+        session = self.pool.get(session_id)
+        restored = session is None
+        if restored:
+            session = self.pool.restore_from_store(session_id)
+        if session is None:
+            raise ValueError(f"session not found: {session_id}")
+        try:
+            await self._ensure_session_snapshots(session)
+            snapshot = session.config.reviewer
+            if snapshot is None:
+                raise RuntimeError("session reviewer 配置缺失")
+            previous = snapshot.task_goal
+            criteria_goal = (session.config.criteria or {}).get("task_goal")
+            # 两处只要有一处不同就同写：旧版检查点重放会留下两处不一致的会话
+            if previous != cleaned or criteria_goal != cleaned:
+                snapshot.task_goal = cleaned
+                session.config.criteria = {
+                    **(session.config.criteria or {}),
+                    "task_goal": cleaned,
+                }
+                reviewer = self._session_reviewers.get(session_id)
+                if reviewer is not None:
+                    reviewer.set_task_goal(cleaned)
+                if not await self.pool.persist(session) and restored:
+                    # 按需恢复的会话没有内存态可留：落库失败即整次更新失败
+                    raise RuntimeError(
+                        f"failed to persist reviewer task goal for session {session_id}"
+                    )
+                await self.bus.emit(
+                    _build_reviewer_task_goal_updated_event(
+                        session_id, previous, criteria_goal, cleaned
+                    )
+                )
+        finally:
+            if restored:
+                self.pool.discard(session_id)
+        return cleaned
 
     def set_reviewer_mode(self, mode: str) -> None:
         """Toggle between 'auto' (reviewer auto-answers + hooks inject reminder)

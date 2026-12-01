@@ -17,12 +17,10 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
-import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from workflow_controller.session.events import EventType
-from workflow_controller.session.session import resolve_query_model
 from workflow_controller.session.usage import context_input_tokens
 
 logger = logging.getLogger(__name__)
@@ -125,7 +123,7 @@ class ContextTracker:
     async def _probe_latest_result(
         self,
         driver: Any,
-        sdk_env: dict[str, str],
+        driver_env: dict[str, str],
         config: Any,
         model: str,
         carry: list[ContextResult | None],
@@ -141,7 +139,7 @@ class ContextTracker:
         async for event in driver.query(
             prompt="hi",
             max_turns=1,
-            env=sdk_env,
+            env=driver_env,
             cwd=config.cwd,
             model=model,
         ):
@@ -165,22 +163,6 @@ class ContextTracker:
             )
 
         config = self.session.config
-        rotator = getattr(self.session, "_auth_rotator", None)
-        sdk_env = (
-            rotator.env_for_driver(
-                dict(os.environ),
-                config.provider_index,
-            )
-            if rotator is not None
-            else {}
-        )
-        # model 解析先于 env_overrides 合并（与 Session.query 顺序一致）：
-        # model 只看 rotator 注入的路由，env_overrides 不参与解析。
-        model = resolve_query_model(config, sdk_env)
-        sdk_env = {**sdk_env, **(config.env_overrides or {})}
-
-        driver = None
-        carry: list[ContextResult | None] = [None]
         try:
             driver = self.driver_factory(
                 config.runtime,
@@ -189,12 +171,20 @@ class ContextTracker:
                 resume=self.session.native_session_id,
                 fork_session=True,
             )
+        except Exception:
+            logger.warning(
+                "Context probe driver creation failed for %s", self.session.id, exc_info=True
+            )
+            return unknown
+
+        carry: list[ContextResult | None] = [None]
+        try:
+            model, driver_env = self.session.prepare_model_and_env(driver)
             async with asyncio.timeout(15):
-                await self._probe_latest_result(driver, sdk_env, config, model, carry)
+                await self._probe_latest_result(driver, driver_env, config, model, carry)
         except Exception:
             logger.warning("Context probe failed for session %s", self.session.id, exc_info=True)
         finally:
-            if driver is not None:
-                await driver.stop()
+            await driver.stop()
         last = carry[0]
         return last if last is not None else unknown

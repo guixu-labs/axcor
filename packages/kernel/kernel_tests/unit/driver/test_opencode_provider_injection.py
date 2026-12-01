@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 import json
+import logging
 
 from workflow_controller.core.auth_rotator.persistence import (
     AuthProvider,
@@ -113,6 +114,14 @@ class TestInjectionSemantics:
         """未探测/未配置 → 不注入（不猜协议）。"""
         out = _build_env(_make_provider(provider_kind=None))
         assert "OPENCODE_CONFIG_CONTENT" not in out
+
+    @staticmethod
+    def test_no_kind_logs_probe_hint(caplog):
+        """无 kind 不注入，并提示跑 test-key 探测协议（排查注入缺失的下一步）。"""
+        with caplog.at_level(logging.DEBUG, logger="workflow_controller.driver.opencode"):
+            out = _build_env(_make_provider(provider_kind=None))
+        assert "OPENCODE_CONFIG_CONTENT" not in out
+        assert any("run test-key to probe" in record.message for record in caplog.records)
 
     @staticmethod
     def test_runtime_claude_never_injects():

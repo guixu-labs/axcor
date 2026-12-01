@@ -222,6 +222,26 @@ def _build_reviewer_runtime_config(
     )
 
 
+def _build_reviewer_task_goal_updated_event(
+    session_id: str,
+    previous_reviewer_goal: str,
+    previous_criteria_goal: str | None,
+    task_goal: str,
+) -> Event:
+    """reviewer 任务目标更新的审计事件：只记发生变化的那一处，键不出现表示没变，null 表示此前没有配置。"""
+    data: dict[str, Any] = {"action": "reviewer_task_goal_updated", "task_goal": task_goal}
+    if previous_reviewer_goal != task_goal:
+        data["previous_task_goal"] = previous_reviewer_goal
+    if previous_criteria_goal != task_goal:
+        data["previous_criteria_task_goal"] = previous_criteria_goal
+    return Event.create(
+        session_id=session_id,
+        iteration=0,
+        event_type=EventType.LOG_AUTO,
+        data=data,
+    )
+
+
 def _build_stop_requested_event(
     mig_session_id: str,
     final_text: str,

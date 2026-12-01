@@ -19,11 +19,14 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING
 
+from workflow_controller.driver.provider_env_builder import DEFAULT_PROVIDER_ENV_BUILDER
+
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
     from pathlib import Path
 
     from workflow_controller.driver.hooks import DriverHooks
+    from workflow_controller.driver.provider_env_builder import ProviderSettings
     from workflow_controller.session.events import Event
 
 
@@ -50,9 +53,28 @@ class Driver(ABC):
     #: 反馈评估的默认模型；基类保持运行时中立（空串交各驱动自决），
     #: Claude 驱动覆写为各自默认模型，opencode 走其配置默认。
     evaluation_default_model: str = ""
+    provider_env_builder = DEFAULT_PROVIDER_ENV_BUILDER
 
     def __init__(self, *, permission_mode: str = "bypassPermissions") -> None:
         self._permission_mode = permission_mode
+
+    def prepare_model_and_env(
+        self,
+        requested_model: str,
+        *,
+        settings: ProviderSettings | None,
+        host_env: dict[str, str],
+        env_overrides: dict[str, str] | None = None,
+        for_provider_probe: bool = False,
+    ) -> tuple[str, dict[str, str]]:
+        """Prepare this driver's model and provider environment for one query."""
+        return self.provider_env_builder.prepare_model_and_env(
+            requested_model,
+            settings=settings,
+            host_env=host_env,
+            env_overrides=env_overrides,
+            for_provider_probe=for_provider_probe,
+        )
 
     @property
     @abstractmethod

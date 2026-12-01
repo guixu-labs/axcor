@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from workflow_controller.driver.protocol import Driver
+    from workflow_controller.driver.provider_env_builder import ProviderEnvBuilder
 
 _config_runtime: str = "claude_sdk"
 
@@ -41,6 +42,21 @@ def resolve_runtime(runtime: str | None = None, *, default: str | None = None) -
     """
     resolved = os.environ.get("WORKFLOW_CONTROLLER_DRIVER", runtime or default or _config_runtime)
     return resolved or "claude_sdk"
+
+
+def get_provider_env_builder(runtime: str) -> ProviderEnvBuilder:
+    """Get the driver's policy for an already resolved runtime without creating a driver."""
+    if runtime == "codex_cli":
+        from workflow_controller.driver.codex_cli import CodexCLIDriver
+
+        return CodexCLIDriver.provider_env_builder
+    if runtime == "opencode":
+        from workflow_controller.driver.opencode import OpenCodeDriver
+
+        return OpenCodeDriver.provider_env_builder
+    from workflow_controller.driver.protocol import Driver
+
+    return Driver.provider_env_builder
 
 
 def create_driver(

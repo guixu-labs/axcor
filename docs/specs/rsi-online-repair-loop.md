@@ -4,7 +4,7 @@ title: "RSI 在线时长修复闭环规格"
 status: Frozen
 owner: "chenyangwang"
 created: 2026-11-23
-updated: 2026-11-24
+updated: 2026-11-30
 related_adrs:
   - docs/adr/0001-worktree-scope-tree-unified-rollback.md
 related_specs:
@@ -222,6 +222,8 @@ RSI 侧补三处（路径为 RSI 仓内相对路径）：
 
 回滚完成 = 旧写入已停止、文件恢复成功、应重做任务已重置、旧 session 与验收绑定已解除、新代次状态已保存；任一步失败保持停止并记录原因。回滚不判定修复效果，效果由随后真实执行和验收确认。
 
+**执行顺序与核对**：第 2、3 步都在 Run 暂停期内完成。回滚在暂停期推进——适配器请求回滚后轮询 operation 至 `succeeded` 或 `failed`，**不先 resume**（先 resume 再等回滚会让 Run 带着旧现场运行，失败时留下只回滚了一半的 Run）。`succeeded` 后核对回执：`reset` 与请求集核对（OpsBot 按 traceback 规格扩大范围时，按回执的实际范围决定继续还是放弃）、`discarded` 是 generator 的旧子节点、`restored` 逐目标写明还原方式、`new_gen` 前进；任一条不符放弃续跑，改为从头运行。`failed` 时 Run 仍是暂停态，不 resume，按错误决定重试、换目标或从头运行。第 2 步与第 3 步没有整体原子性，两步之间的失败语义见 traceback 规格 §14。
+
 ### 6.7 断点继续与下一轮
 
 回滚完成后 `run.resume`：目标及重置节点在新代次运行，通过本代验收后下游按依赖继续；再次超时回到 6.3。RSI 侧需新增「验证通过后本地应用」的选择（普通 loop 默认走 PR 并从头启动），并把继续点计算和回退契约接到 OpsBot Graph。整图完成后按配置用修复后的源码、新 Run 从头开始下一轮。
@@ -298,7 +300,7 @@ RSI 侧补三处（路径为 RSI 仓内相对路径）：
 | `evidence` | 原有 | 停止位置 → export → RSI 证据包材料 |
 | `code_map` 与产品上下文 | 定位入口已有，Glacier 实现新增 | 节点与图定义 → 对应 YAML/Skill/脚本位置 |
 | `replay` | 原有回放契约 | 旧版或候选、固定测试与起始文件 → 隔离测试 Run → 原始运行证据交 RSI 判定 |
-| 修复后的继续 | 复用现有回退契约，补实际执行连接 | 修复源码、原 Run、节点及可选内部位置 → 加载当前定义、Graph 回滚、resume → 同一代的下一代执行 |
+| 修复后的继续 | 复用现有回退约定，补实际执行连接 | 修复源码、原 Run、节点及可选内部位置 → 加载当前定义、Graph 回滚、轮询至完成、核对回执、resume → 同一代的下一代执行 |
 
 暂停是新增适配成员，原有适配契约需同步声明与校验；新旧入口界限在实现和测试中保留。
 

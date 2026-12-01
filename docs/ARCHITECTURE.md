@@ -110,15 +110,13 @@ Workflow Controller 的运行时对象存在必要的双向协作（例如 `sess
 | 源包 | 禁止依赖 | 说明 |
 |---|---|---|
 | `api/http/routes`、`headless` | 除 `api` 外的 `workflow_controller.*` 后端内部包 | 内核 HTTP 路由只能额外依赖 `api/http/routes` 同目录模块，不得回导应用工厂与挂载层；`api/http/app.py` 与 `headless.py` 是本仓仅有的两个组合根 |
-| `web/context_bay`（CANN 领域暂存） | 除 `api`、`context_bay_exporter`、`transcript`、包内互引外的 `workflow_controller.*` 后端内部包 | 领域暂存模块；`config.settings` 常量边为符号级登记债务，S2b 清理，门禁盯防回归 |
 | `transcript`（中性转录层） | 一切 `workflow_controller.*` 包（含 `__main__`），只依赖标准库 | 转录源定位与 claude-jsonl / opencode.db 编解码；只做格式翻译，不进控制面 |
-| 内核各包（`api`、`core`、`transcript`、`plugins`、`__main__`、`headless` 等） | `context_bay_exporter`（领域上传包） | CANN 上传面只由 Console/领域组件消费，内核导入链不触及 |
 | `api`、`core` | 具体 `workflow_controller.plugins.*` | 公共计算放入中立约定模块，插件状态通过公开 API/端口读取 |
 | `plugin` SDK | `core`、`api`、`web`、具体 `plugins.*` | SDK 只定义契约，不反向绑定宿主实现 |
 | `plugins.<name>` | 其他 `plugins.<name>` 以及 `core`、`driver`、`store`、`api`、`web` | 内置插件只依赖 SDK、服务端口与公共基础包；宿主私有实现必须通过端口访问 |
 | `driver`、`event`、`hooks`、`store`、`watchdog` | `api`、`web`、具体 `plugins.*` | 底层运行时不得反向进入控制面或领域插件 |
 
-Import Linter 对当前无违规的边界实施零容忍检查：`plugin` SDK 不反向依赖宿主或具体插件，内置插件不依赖兄弟插件，低层运行时不反向进入控制面或领域插件，中性转录层零 workflow_controller 依赖，内核各包不导入领域上传包。路由不回导组合根由架构测试的入口层规则实施，Console 静态模块不依赖内核由控制台仓的 Import Linter 检查实施。它检查源码中的直接导入并覆盖各包的子模块；经中立协议、事件或注入端口形成的间接依赖不作为违规。
+Import Linter 对当前无违规的边界实施零容忍检查：`plugin` SDK 不反向依赖宿主或具体插件，内置插件不依赖兄弟插件，低层运行时不反向进入控制面或领域插件，中性转录层零 workflow_controller 依赖。路由不回导组合根由架构测试的入口层规则实施，Console 静态模块不依赖内核由控制台仓的 Import Linter 检查实施。它检查源码中的直接导入并覆盖各包的子模块；经中立协议、事件或注入端口形成的间接依赖不作为违规。
 
 架构测试覆盖完整矩阵，并显式注册顶层包角色；新增 `src/workflow_controller/<package>` 必须先登记，否则门禁失败。子包继承所属顶层包的角色，不需要单独登记。类型检查专用的纯 `if TYPE_CHECKING:` 或 `if typing.TYPE_CHECKING:` 分支不属于运行时依赖，两个门禁均忽略；但与条件组合的表达式仍按运行时依赖检查。模块边界匹配同时覆盖包本身及其子模块，不能通过把导入移动到 `__init__.py` 绕过。
 
@@ -376,7 +374,7 @@ class RunRecord:
 3. 激活唯一入口——一切运行时 session 经 `_activate_session`（锁内：幂等/冲突复查/记账钩子/激活回执）；
 4. 终态事件完备——五类终态路径各有 SessionOutcome；引擎旁路与编排/插件层的直写终态一律在直写现场补发 session_outcome，旁路清零；
 5. 三字段推断退役——`state+stop_reason+pause_requested` 组合推断由 SessionOutcome 替代；
-6. reviewer 快照语义——None=disabled（核心不给默认值）；ghost 恢复重建快照；
+6. reviewer 快照语义——None=disabled（核心不给默认值）；ghost 恢复重建快照；`task_goal` 可经 `set_session_reviewer_task_goal` 会话内更新（与 `criteria.task_goal` 同写、在跑 reviewer 即时生效、不按会话状态设限，见 [设计](specs/reviewer-task-goal-live-update.md)）；
 7. 钩子最小面——对 RunCoordinator 只暴露三个钩子位 + 原语，不暴露 pool/loop 内部；
 8. native 路由权威源——hook 事件路由按 `run_sessions.native_session_id` 列优先；
 9. 等人口径不变——manual 队列/gate_question/NL 启发式三路径行为不动；
@@ -448,6 +446,8 @@ Events streamed to UI:
 ```
 Driver (ABC)
   ├── __init__(*, permission_mode="bypassPermissions")   # common fallback state
+  ├── prepare_model_and_env(requested_model, *, settings, host_env, env_overrides, for_provider_probe)
+  │         → (model, env)
   ├── query(prompt, *, iteration, session_id, model, cwd, max_turns,
   │         allowed_tools, disallowed_tools, permission_mode="", env, hooks)
   │         → AsyncIterator[Event]
@@ -461,13 +461,21 @@ Driver (ABC)
 
 反馈评估通过 `Driver.query_for_evaluation()` 传入提示词、模型和 provider 环境。Driver 负责模型回退、轮数及工具权限。基类默认实现沿用单轮和工具禁用列表且模型回退保持运行时中立（各驱动自带 `evaluation_default_model`：Claude 驱动沿用 `claude-sonnet-4-6`，opencode 走其配置默认）；Codex 使用 provider 模型和只读沙箱。
 
-Provider 校验通过 `Driver.query_for_worker_probe()` 启动 worker 探测。`AuthRotator` 负责提供提示词、选择模型和环境、处理超时、清理进程并记录验证结果。Driver 负责探测参数、权限和事件流边界。默认使用单轮和工具限制，在首个成功的助手消息或步骤结果处结束。探测通过工厂的 `for_provider_probe=True` 创建驱动，Claude CLI 因此跳过项目目录信任预写。Codex 使用只读沙箱，成功事件到达后继续读取事件流，让子进程完成写入。
+Provider 校验通过 `Driver.query_for_worker_probe()` 启动 worker 探测。`AuthRotator` 负责选择 provider、处理超时、清理进程并记录验证结果。Driver 负责探测参数、权限和事件流边界。默认使用单轮和工具限制，在首个成功的助手消息或步骤结果处结束。探测通过工厂的 `for_provider_probe=True` 创建驱动，Claude CLI 因此跳过项目目录信任预写。Codex 使用只读沙箱，成功事件到达后继续读取事件流，让子进程完成写入。
+
+**Provider 环境准备。** Session、Breather 的会话探测和 worker provider 校验经 `Driver.prepare_model_and_env()` 使用当前 driver 的 `ProviderEnvBuilder`。它是由 driver 类型共享的无状态策略，将已选 provider 的设置和请求模型转换为查询的 `(model, env)`。`AuthRotator` 负责选源、换源、能力探测和验证缓存，并提供 `ProviderSettings`，其中保存单次查询所需的 provider 字段和全局默认值。
+
+`driver/provider_env_builder.py` 定义共享的 `ProviderEnvBuilder` 和 `ProviderSettings`。没有 driver 实例的调用可以用 `get_provider_env_builder()` 按已解析的 runtime 获取共享策略。`AuthRotator._snapshot_provider_settings()` 将已选 provider 和当前全局默认值整理为 `ProviderSettings`。
+
+`ProviderEnvBuilder.apply_provider_settings()` 把 provider 值写入本次查询的环境副本。`prepare_model_and_env()` 负责环境白名单、模型选择和覆盖顺序。会话查询先确定模型，再合并会话级环境覆盖。worker 探测从空环境开始，优先采用 provider 设置生成的模型。OpenCode 的路由与配置注入、Codex 的显式 provider 字段与 catalog 规则分别由对应 driver 实现。OpenCode 的端点协议发现和 Codex 的 catalog 校验仍先于 worker 探测。反馈评估和 Reviewer HTTP 仍使用原有环境入口。
+
+`CLIDriverBase._query_events()` 的调用结果可直接用 `async for` 消费。基类用 `def` 声明返回 `AsyncIterator[Event]`。四个驱动均将 `_query_events()` 实现为带 `yield` 的 `async def`，并用 `typing.override` 标记该覆写。
 
 四个实现：
 
 | Driver | 方式 | 适用 |
 |--------|------|------|
-| `ClaudeSDKDriver` | 经 `claude_agent_sdk` Python 库进程内调用 | 默认 runtime（`claude_sdk`）；经 `env_for_driver` 白名单也能走第三方 |
+| `ClaudeSDKDriver` | 经 `claude_agent_sdk` Python 库进程内调用 | 默认 runtime（`claude_sdk`）；经 driver 环境白名单支持第三方端点 |
 | `ClaudeCLIDriver` | 子进程 `claude` 二进制 + JSON-stream I/O | GLM / 第三方端点（合并式 env） |
 | `OpenCodeDriver` | 子进程 `opencode` 二进制（`--format json`）+ JSON 事件流 | GLM / 第三方端点（provider-agnostic，GLM 经自定义 provider 成一等公民；自带 agent / MCP 抽象） |
 | `CodexCLIDriver` | 子进程 `codex exec --json` + JSONL 事件流 | OpenAI Codex CLI；prompt 走 argv，`resume <ID>` / `fork` 由 driver 压入 `Driver.query()` 参数 |
@@ -477,6 +485,8 @@ Provider 校验通过 `Driver.query_for_worker_probe()` 启动 worker 探测。`
 > **CLI workspace 信任预置**：Claude Code headless（`claude -p`）在从未被交互式信任过的 workspace 里会忽略 `.claude/settings.json` 的 `permissions.allow` 条目与项目级 MCP 服务（"this workspace has not been trusted"），导致 allowedTools、hooks（reviewer 的 stop hook 通道）与 MCP 全部失效。worker 目录由用户显式选定，Claude CLI 驱动在 spawn 前把解析后的 cwd 以 `projects[<cwd>].hasTrustDialogAccepted: true` 预写入 `~/.claude.json`（等价于代用户接受一次信任弹窗），settings.json / hooks / MCP 立即生效；仅显式传入 cwd 时预写，cwd 为 None 或空串（auth 探活、feedback 评估等未选定 workspace 的调用）时跳过——若回退守护进程自身 cwd，Claude Code 的信任判定沿父目录继承，等效把该目录整棵子树静默写入用户全局信任配置。provider worker 探测通过 `create_driver(runtime, for_provider_probe=True)` 创建专用驱动实例。工厂仅为 Claude CLI 探测实例关闭信任预写，无论探测使用显式 cwd 还是内部 scratch 临时目录，均跳过该写入。预写策略在驱动构造时确定，Claude CLI 直接继承 `CLIDriverBase.query()`，探测和普通查询共用驱动接口。写入幂等且 best-effort：已有信任标记直接跳过；文件缺失则创建最小结构；JSON 损坏或读写失败只告警、不阻断会话启动；原子替换（同目录临时文件 + `os.replace`，保留原文件 mode）避免半写；并发会话写同一文件的最坏情况是某个标记丢失，由该会话下一轮 query 自愈重写。HOME 取子进程生效环境（env 可覆盖），`CLAUDE_CONFIG_DIR` 存在时配置文件改落该目录；相对的 `CLAUDE_CONFIG_DIR` 按解析后的 workspace cwd 拼接（子进程以该 cwd 运行、按同基准解析相对路径），预写才落在子进程实际读取的位置。该修复仅覆盖 claude_cli runtime，其他 runtime 无此文件语义。
 
 运行时通过 `driver/factory.py` 的 `create_driver(runtime=...)` 选择（支持 `claude_sdk` / `claude_cli` / `opencode` / `codex_cli`）。`WORKFLOW_CONTROLLER_DRIVER` env 可在启动时覆盖。`driver/` 之外的代码不直接 import `claude_agent_sdk` / spawn `claude` / spawn `opencode` / spawn `codex`。
+
+> **`resolve_runtime` / `runtime_resolver` 的引用点由架构门禁固定**（`tests/architecture/test_resolve_runtime_call_sites.py`）：生产代码对它们的引用限定在批准清单（工厂、配置查询与回放入口），现有执行层引用按基线只减不增；执行行为请通过 Driver 接口。
 
 > **`query` 的 `hooks: DriverHooks`（`driver/hooks.py`）是 in-process 通道**：SDK/opencode 驱动经它把 tool-use / stop 拦截路由给 reviewer；CLI 驱动（`claude_cli` / `codex_cli`）忽略它（claude_cli 走 HTTP hook server，codex_cli 当前无同步 hook/approval 回调入口，权限由 `--sandbox` 表达：`bypassPermissions` → `danger-full-access`，`acceptEdits` → `workspace-write`，`default` / `read-only` / `plan` → `read-only`；`codex exec` 强制 `approval_policy: never`，审批门禁动作 fail-closed，不依赖 `--approve-for-me`）。两条通道最终都汇入 `orchestrator._decide_pre_tool_use` / `_decide_stop`。`DriverHooks.get_overlays()`（**单一**回调，返回 `{"subagent_hints": {type: [hint,...]}, "instructions": [...]}`）是 prompt overlay 的拉取通道——仅 opencode driver 消费（bake 进 system prompt / `instructions` config），SDK/CLI 拿到空 dict。旧 `get_subagent_hints` / `get_session_instructions` 退化为 deprecated 转发属性（`__post_init__` 双向 shim：构造时只给了 `get_overlays` 则自动转发两个旧的；只给了旧的则合成 `get_overlays`），保旧调用方/测试不改。reviewer 侧的 4 个控制事件拦截器提取到 `core/reviewer.py:ReviewerInterceptor`（priority=0），orchestrator 经 `ReviewerHost` 协议供其读取 live reviewer / mode / loop 状态（`restart_reviewer` / `set_reviewer_mode` 无需重新注册）。
 
@@ -517,7 +527,7 @@ CLI 子进程启动失败时按实际执行的第一个命令报错；配置了 
 
 > **实时上下文与累计用量**：Claude CLI 每收到主会话 assistant 消息中的有效 `message.usage`，立即发布独立 `context_usage` 事件，携带单请求快照与 model；子代理消息（带 `parent_tool_use_id`）不覆盖主会话快照，无效读数不覆盖上一个有效快照。事件经正常事件存储与 SSE 到达页面，不携带费用与轮次，不参与累计用量统计。最终 `step_finish.usage` 保留 result 的一次 query 内多次 API 调用累计量，`step_finish.context_usage` 保留最后一个有效主会话快照——累计量不能当作当前上下文，实时快照也不能计入累计计费。旧事件缺少快照时展示侧才回退到累计量。UsageAPI 现有的短期快照缓存仅服务聚合查询，不参与此事件口径转换。
 
-> **交接检查与未知用量**：breather 在 subagent 全部返回、worker Stop hook（reviewer 之前）与 iteration 边界读取最新读数——`context_usage` 事件优先，`step_finish` 与历史 `result` 兼容读 `usage`；输入占用为 input、cache creation、cache read 三项之和，窗口依次取配置 `context_window`、事件 `modelUsage` 最大有效 `contextWindow`、200000。缺失或非法读数不是零（明确上报的全零输入仍是有效读数）：无有效读数时检查结果为未知（`percentage=null`），自动检查跳过本次判断、手动交接返回 `reason=context_usage_unknown`，不得声称低于阈值；强制交接不依赖用量。有快照即免 fork；无快照才回退探测——按原会话 runtime / cli_wrapper / cwd 起 `--resume` fork 查询，model 复用 `Session.query` 的 `resolve_query_model` 同一口径（opencode 裸名改写为 env 已解析路由、非 codex 兜底 `ANTHROPIC_MODEL`），fork 才会命中原会话 provider，限时 15 秒并保证 driver 清理，探测失败或无有效结果同样返回未知。Stop hook 只读已记录快照，不启动探测子进程。
+> **交接检查与未知用量**：breather 在 subagent 全部返回、worker Stop hook（reviewer 之前）与 iteration 边界读取最新读数——`context_usage` 事件优先，`step_finish` 与历史 `result` 兼容读 `usage`；输入占用为 input、cache creation、cache read 三项之和，窗口依次取配置 `context_window`、事件 `modelUsage` 最大有效 `contextWindow`、200000。缺失或非法读数不是零（明确上报的全零输入仍是有效读数）：无有效读数时检查结果为未知（`percentage=null`），自动检查跳过本次判断、手动交接返回 `reason=context_usage_unknown`，不得声称低于阈值；强制交接不依赖用量。有快照即免 fork；无快照才回退探测——按原会话 runtime / cli_wrapper / cwd 起 `--resume` fork 查询，通过 `Session.prepare_model_and_env()` 沿用会话的模型和环境准备规则，以便 fork 使用同一个 provider，限时 15 秒并保证 driver 清理，探测失败或无有效结果同样返回未知。Stop hook 只读已记录快照，不启动探测子进程。
 
 > **opencode 的「问/拦截」窗口**：opencode 无 AskUserQuestion、且事件是 worker 跑完后才到（post-completion，无法中途 deny 工具）。Workflow Controller 经 driver 每次 query 拉起的**进程内 per-query MCP gate**（`driver/opencode_gate.py`，暴露 `workflow_controller_ask` 工具）当触发点——worker 调它即拦截，决策作 tool 返回值回流同 run；经 `DriverHooks.on_gate_question` 汇入与 SDK/CLI 同一套 `_resolve_gate_question`（auto→reviewer / manual→人工队列）。其余控制面（看 / 完成 / 暂停-继续）三 runtime 一致。
 
@@ -919,7 +929,7 @@ axcor/
 └── docs/
 ```
 
-内核各包职责（api/core/…）与单仓布局一致；控制台（Web UI、Insight 反代、Context Bay 领域路由）不在本仓，作为控制台发行包消费内核稳定 API——内核稳定 API 的 HTTP 表现在 `api/http`。
+内核各包职责（api/core/…）以本仓内核包为准；控制台（Web UI、Insight 反代、Context Bay 领域路由）不在本仓，作为控制台发行包消费内核稳定 API——内核稳定 API 的 HTTP 表现在 `api/http`。
 
 ## File Provenance（V1）
 

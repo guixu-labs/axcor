@@ -4,7 +4,7 @@ title: "traceback 工作区隔离与统一回滚技术规格（git worktree 写�
 status: Frozen
 owner: "chenyangwang"
 created: 2026-11-23
-updated: 2026-11-24
+updated: 2026-11-30
 related_adrs:
   - docs/adr/0001-worktree-scope-tree-unified-rollback.md
 related_specs:
@@ -16,6 +16,8 @@ related_plans:
 # traceback 工作区隔离与统一回滚技术规格（git worktree 写者作用域树）
 
 > 本规格是 [ADR-0001](../adr/0001-worktree-scope-tree-unified-rollback.md) 的协议全文，已于 2026-11-24 冻结（S0a 三轮评审落档）；修改须先走设计评审。方案选型理由与被否决方案见 ADR，本文不重复。前置阅读：[RSI 在线时长修复闭环规格](rsi-online-repair-loop.md)；本文只定义闭环中「回滚」的文件态实现与归属模型。
+>
+> 2026-11-30 评审核对修订（决策见 ADR 补充决策 D17–D19）：暂停期推进节点回滚链与暂停态完成判据（§9.1、§9.4）、回执可核对字段（§9.4）、换序重放的一般情形与失败语义（§9.2.1）、运行中事件的检查点引用（§14）；措辞修正「集成线始终绿色」（§1.2、§6.1）与「重试优先复用工作区」（§6.1）。
 
 ## 1. 需求与术语
 
@@ -39,7 +41,7 @@ related_plans:
 |---|---|
 | 作用域（scope） | 「集成根 → 主写者 → 子代理」执行树上的节点；核心对编排层概念的唯一抽象 |
 | 集成根 / 主写者 / 子代理作用域 | Graph Run 集成线根 / 节点 executor、单 session 主 agent、bash 进程节点 / 主写者的直接子代理（默认 writer，可声明 reader） |
-| 集成线（integration line） | 集成根的分支；只接收验收通过的合并，始终绿色 |
+| 集成线（integration line） | 集成根的分支；每个集成提交对应一个验收通过的写者 diff。线整体的正确性不由集成保证：并行写者各自只在建区时的视图里通过验收，`git_merge` 档下同一文件还可能是两方片段的自动合并结果，由下游验收节点或 `strict` 档补（§8.1、§16 第 22 条） |
 | scope epoch / root epoch | 作用域自身代次（回退/废弃递增）/ 集成线代次（集成线回退时递增）；两者独立 |
 | 写入闸门（write gate） | 单作用域内的局部写入静止协议（§3.2） |
 | 检查点（checkpoint） | 可回滚恢复点：作用域文件态引用 + 可选对话恢复锚点 + 编排状态引用 |
@@ -219,16 +221,17 @@ Graph 映射（住在 graph 插件内）：executor 出生 → `PrepareScopeWork
 
 | 模块 | 路径 | 职责 | 来源 |
 |---|---|---|---|
-| ScopeTree | `core/workspace/scope_tree.py` 新增 | 作用域树账本（两层 epoch、闸门状态、不透明编排引用） | 新写 |
+| ScopeTree | `core/workspace/scope_tree.py` 新增 | 作用域树记录（两层 epoch、闸门状态、不透明编排引用）；行随动作落表（§7），存储可选装配 | 新写 |
+| ScopeLedgerStore | `core/workspace/scope_ledger.py` 新增 | 作用域记录表 `scopes` 的读写面：按树绑定、多行同一事务、按建区序号读出；建表归 RunStore 统一迁移，本模块只读写不建表 | 新写 |
 | WorkspaceManager | `core/workspace/manager.py` 新增 | worktree 生命周期编排、物化、GC（git 调用经 Repository，不直接拼 git 命令） | 新写 |
 | Gate | `core/workspace/gate.py` 新增 | 闸门状态机 | 新写 |
 | Repository | `core/workspace/repository.py` 新增 | 私有仓、基线导入、首层物化与 `scope_base_commit`；**git 子进程出口之一**（仓布局/worktree/提交/refs/核验） | 自 SnapshotEngine 提炼 |
 | IntegrationCoordinator | `core/workspace/integration.py` 新增 | 集成线、串行集成、按路径集成树、两档冲突检测（§8.1）、集成线回退；**git 子进程出口之二**（diff/merge-tree/集成树） | 新写 |
 | Manifest | `core/workspace/manifest.py` 新增 | 两维路径策略、物化/重建脚本登记、`inherit_from` 绑定 | 新写 |
 | oplog | `core/workspace/oplog.py` 新增 | 持久化操作状态机（§11）；**横切 saga 记账**——跨 workspace/checkpoint/restore 的多步操作（含会话替换、检查点落账）均经此记账；留在 workspace/ 因 PREPARED/GIT_WRITTEN 阶段强绑 Git 提交 | 新写 |
-| CheckpointStore | `core/checkpoints.py` 迁移（平铺单文件，对偶 `core/runs.py`，避免与顶层 `store/` 包重名） | 检查点账本（新表 `scope_checkpoints`，与插件旧 `checkpoints` 表并存至 P5，§7）；schema 经 RunStore 统一迁移管理；P5.2 兼容读取器平铺 `core/checkpoint_compat.py` | 插件迁移 |
-| ConversationRestorer | `core/restore/` 迁移提炼（过渡期可先平铺 `core/conversation_restore.py`，P5.2 吸收 `session_reconstructor/` 时升包） | **只做对话态重建编排**：message 级截断、seed、`start_session_with_resume` + Run/作用域/epoch 绑定；L2 读取经 `transcript/`、会话创建经 `session/`，不自行实现 | 插件迁移 |
-| SnapshotEngine | 暂留 `plugins/agent_traceback/`，最后随插件一起退役 | 兼容模式与历史快照读取 | 插件保留 |
+| CheckpointStore | `core/checkpoints.py` 迁移（平铺单文件，对偶 `core/runs.py`，避免与顶层 `store/` 包重名） | 检查点记录（新表 `scope_checkpoints`，与插件旧 `checkpoints` 表并存至 P5，§7）；schema 经 RunStore 统一迁移管理 | 插件迁移 |
+| ConversationRestorer | `core/restore/conversation.py`（自插件迁移提炼） | **只做对话态重建编排**：message 级截断、seed、`start_session_with_resume` + Run/作用域/epoch 绑定；L2 读取经 `transcript/`、会话创建经 `session/`，不自行实现 | 插件迁移 |
+| SnapshotEngine | 已随插件退役删除；历史快照兼容读取面于 2026-11-27 一并退役（§13 第 5 条） | — | 已删除 |
 | 派发屏障 | 驱动层 `DriverHooks` 扩展 | `before_subagent_dispatch`（§10） | 新增契约 |
 | Graph 集成 | graph 插件 `driver/engine.py` 修改 | cwd 注入、映射表、异步回滚 op | 修改 |
 | Web 端点 | 内核 `api/run_api.py` 扩展（CoreAPI 方法）+ 控制台发行包路由装配（`web/routes/runs_routes.py` 住控制台仓，不在本仓） | 异步回滚 op、作用域/检查点查询 | 内核修改 + 控制台仓 PR |
@@ -249,12 +252,12 @@ Graph 映射（住在 graph 插件内）：executor 出生 → `PrepareScopeWork
 | 历史视图（D6） | 默认单基线提交；可选 `history_import: readonly` 把原仓 refs/objects 只读导入 `import/original/*` |
 | 核心表 schema | 经 RunStore 统一迁移管理，不各建表 |
 
-**内部 Git 状态的恢复按目标分三种**（现有 `_restore_inner_git` 先 rmtree 再改名的做法会摧毁托管 worktree 的 `.git` 指针，不可用）：
+**内部 Git 状态的恢复按目标分三种**（把保留路径直接 rmtree 再改名回 `.git` 的做法会摧毁托管 worktree 的 `.git` 指针，不可用）：
 
 | 恢复目标 | 处理 |
 |---|---|
 | 托管作用域 worktree / 根检出 | 保留托管 `.git` 指针；原项目 git 状态只作为保留路径下的基线内容存在 |
-| 离线导出、兼容重放 fork（snapshot 兼容模式） | 可把保留路径恢复成真实 `.git`（仅限该模式） |
+| 离线导出 | 可把保留路径恢复成真实 `.git`（snapshot 兼容模式的离线重放 fork 已随快照代退役，不再是恢复目标） |
 | 单 session 终态同步回原目录（D5） | 默认不改原 `.git`；保留路径不参与同步 |
 
 ### 5.5 工作区物理布局
@@ -268,10 +271,12 @@ $WORK_DIR/（Graph）/ <session cwd>/（单 session）
     └── scopes/<run_id 或 session_id>/
         ├── repo.git/                # 私有仓
         ├── root/                    # 单 session 终态检出（Graph 根检出直接用 $WORK_DIR）
-        └── workspaces/<scope_key>/  # 作用域工作区
+        └── workspaces/<转义作用域键>/  # 作用域工作区
 ```
 
 不用 /tmp：容量、重启清理与误删风险；生命周期与 Run/session 绑定统一 GC；可配置替代根目录。
+
+作用域键进入私有仓分支名（`scope/<转义作用域键>`，含换代后缀 `-e<代次>`）与工作区目录名时统一转义：仅字母、数字、`_`、`-` 原样保留，其余字符按 UTF-8 逐字节编码为 `%XX`（`%` 自身亦转义）。运行时子图节点 ID 形如 `parent:child`，冒号对 Git 分支名为非法字符，转义后分支名恒合法；键本身含 `%XX` 字样时经 `%` 转义不会与被转义键碰撞。作用域记录、检查点行与编排引用一律保存原始作用域键，转义只发生在作用域键映射为分支名与目录名的边界。
 
 ## 6. 作用域生命周期与路径策略
 
@@ -287,7 +292,7 @@ stateDiagram-v2
     Integrated --> Discarded: 验收失败回滚（§9：不动集成线，作用域废弃换代重建）
     Released --> Discarded: 同上（工作树已 prune，仅账面换代，重建时重新检出）
     Integrated --> Released: 立即释放（默认）或保留窗口后释放
-    Active --> Discarded: 未合并回滚 / 重试且基线变化（scope epoch+1）
+    Active --> Discarded: 未合并回滚 / 重试（scope epoch+1，新工作区自当前集成头重建）
     Released --> [*]: worktree prune
     Discarded --> Preparing: 新 attempt 从新基线重建
 ```
@@ -295,8 +300,8 @@ stateDiagram-v2
 要点：
 
 1. 验收通过与集成分离：verifier 通过只进入 `awaiting_integration`；集成成功才 `passed`；冲突时节点未通过。
-2. **executor → verifier 交接必须过闸门**：executor 完成 → 闸门静止并提交 terminal 执行态 commit → verifier 启动 → 验收通过 → `awaiting_integration`，否则 verifier 可能验收仍在变化的文件。两者共用节点作用域工作区；验收失败重试优先复用工作区。
-3. 集成线始终绿色。
+2. **executor → verifier 交接必须过闸门**：executor 完成 → 闸门静止并提交 terminal 执行态 commit → verifier 启动 → 验收通过 → `awaiting_integration`，否则 verifier 可能验收仍在变化的文件。两者共用节点作用域工作区；验收失败重试一律废弃旧作用域、自当前集成头重建（redo on latest integration head）——重试丢掉上一次尝试的工作区内容，agent 只带着验收失败原因的文本从头重来；「在同一现场上接着改」不是本版能力。
+3. 集成线不保证整体正确：线上每个集成提交对应一个验收通过的写者 diff，但并行写者的成果合在一起从未被任何一方验收（§1.2）。需要硬保证的场景开 `strict` 档或 `claims.enforce`。
 4. 所有工作区/集成/回滚操作由 RunCoordinator（Graph）或会话宿主（单 session）串行执行，先过闸门。
 5. `AbandonScope` 对已 `released`（工作树已 prune）的作用域只做账面废弃 + scope epoch+1，重建走 `Preparing` 重新检出——验收失败回滚的目标必已集成、默认已释放（§9），这条迁移是常态路径而非边角。
 
@@ -367,7 +372,7 @@ fix-findings 落点：`op/build/**` 为 `writer_local + rebuildable`，重建脚
 
 ## 7. 数据模型
 
-核心新建 `scope_checkpoints` 表（schema 经 RunStore 统一迁移管理）。**与插件旧 `checkpoints` 表并存至 P5**：旧表由插件以旧列集继续读写、零改动（「旧单 session 与插件路径 P5 前不动」的硬约束）——核心新列均 NOT NULL 无默认值，若加进旧表，插件并存期的旧形态 `INSERT` 会撞约束失败，且 SQLite `ALTER TABLE ADD COLUMN NOT NULL` 必须带默认值，同表迁移在并存期不成立；P5 插件删除后旧表仅经兼容读取器访问：
+核心新建 `scope_checkpoints` 表（schema 经 RunStore 统一迁移管理）。**与插件旧 `checkpoints` 表并存至 P5**：旧表由插件以旧列集继续读写、零改动（「旧单 session 与插件路径 P5 前不动」的硬约束）——核心新列均 NOT NULL 无默认值，若加进旧表，插件并存期的旧形态 `INSERT` 会撞约束失败，且 SQLite `ALTER TABLE ADD COLUMN NOT NULL` 必须带默认值，同表迁移在并存期不成立；P5 插件删除后旧表不再有任何读写方（历史快照兼容读取器已随快照代退役删除，§13 第 5 条），存量库中的旧表原样留存、统一迁移不触碰：
 
 ```sql
 CREATE TABLE IF NOT EXISTS scope_checkpoints (
@@ -408,26 +413,37 @@ CREATE TABLE IF NOT EXISTS scope_checkpoints (
 - 严格模式可选强化 `one_side_effect_per_message`（默认关闭，强制执行同样依赖 ⑤）。
 - 兼容读取：无组信息的旧检查点按「组 = 该 message」处理。
 
-`scopes` 表：
+`scopes` 表（作用域记录，schema 经 RunStore 统一迁移管理，与 `scope_checkpoints` 同库）：
 
 ```sql
 CREATE TABLE IF NOT EXISTS scopes (
-    scope_id      TEXT PRIMARY KEY,
+    root_scope_id TEXT NOT NULL,          -- 所属树的根作用域标识
+    scope_id      TEXT NOT NULL,
     parent_scope_id TEXT,
     scope_kind    TEXT NOT NULL,          -- root | main_writer | subagent
-    workspace_ref TEXT,                   -- worktree 路径 + 分支 ref
+    workspace_ref TEXT,                   -- 工作区路径|分支 ref；根检出与 reader 快照无分支段
     scope_base_commit TEXT,               -- 文件恢复 / 子作用域建区继承
     integration_base_commit TEXT,         -- 集成 diff / 路径集冲突检测 / 根 reset 目标；
-                                         --   子代理场景 = 其 child_base_commit
+                                          --   子代理场景 = 其 child_base_commit
     scope_epoch   INTEGER NOT NULL,       -- 作用域代次（回退/废弃递增）
     root_epoch    INTEGER NOT NULL,       -- 建区时集成线 epoch（判断基线是否失效）
     gate_state    TEXT NOT NULL,          -- running | quiescing | quiesced
     state         TEXT NOT NULL,          -- preparing/active/awaiting_integration/
                                         -- integrated/conflicted/discarded/released
     owner_ref     TEXT,                   -- 不透明：编排层执行单元标识
-    created_at    TEXT NOT NULL
+    abandon_op_id TEXT,                   -- 最近一次废弃该作用域的操作号（重放幂等的识别键）
+    created_at    TEXT NOT NULL,
+    seq           INTEGER NOT NULL,       -- 建区序号：树内单调递增
+    PRIMARY KEY (root_scope_id, scope_id)
 );
 ```
+
+- **主键取（根作用域标识, 作用域标识）**：Graph 平面的作用域键不含 run 标识，同一库内多个 run 的同名节点靠树根区分；一棵树的全部行以根作用域标识锚定。
+- **`seq` 保证遍历序**：`created_at` 的时间精度不足以定序；行首次落表时分配建区序号，同键换代重建不改变序号。重建后的遍历序（根最先、子作用域按建区序）与重建前一致。
+- **`abandon_op_id` 识别废弃的重放**：废弃不经操作日志，发起废弃的操作号随目标行落表。同一操作号、同一预期代次的废弃请求再次到达而目标已废弃在下一代，即崩溃前已换代、回执未达的重放，按原结果回执、不再换代；操作号不同（他者先行废弃）照旧按代次不符拒绝。
+- **记录行是作用域状态的事实源**：状态、两层代次、工作区引用、双基线与属主一律以行为准，不从检查点行或盘上事实推断。根行随建树落表，先于树运行时对外可用；新建树前清掉同根的残留行。作用域行在其首次转为 `active` 时写入，`preparing` 不落表（废弃后同键重建的行保持 `discarded` 直到重新 `active`）。闸门状态是进程内瞬态，闸门迁移不落表；重建时一律归 `running`（崩溃的进程没有持有中的闸门）。
+- **落表时机**：记录行的每次变化都随动作落表，动作成功返回前受影响的行已在表里；一次动作涉及多行（废弃或恢复的目标与后代）时同一事务。写序两类：只改状态的操作（废弃、释放、转待集成）先落表，其中带工作区移除的（废弃、释放）落表之后才移除工作区；含 git 写的多步操作（建区、集成、组检查点恢复、集成线回退）按 §11 经操作日志记账，记录变更在 git 写落定之后、操作收尾之前落表。直接使用作用域记录或管理器时存储可选装配，未装配即只在内存维护；生产接线（Graph run 与单会话两棵树）必须装配。表未建（库未经统一迁移）时作用域记录显式失败。
+- **恢复读表并核对**：重建读出该树的全部行（含子代理作用域），再与操作日志、盘上事实核对（§11）。检查点行仍是检查点标识、派发定位、子会话映射、恢复点与 claims 的来源。
 
 `scope_epoch` 标识「这个作用域的第几代实例」，旧回执按 `(scope_id, scope_epoch)` 拒绝；`root_epoch` 只在集成线回退时递增，拒绝基于失效基线的集成与回滚请求。回滚请求的 `expected_epoch` 按操作对象取对应层。
 
@@ -502,6 +518,7 @@ nodes:
 | 节点回滚（已合并） | 集成线回退到目标检查点的 `integration_commit`（**不得用 `scope_base_commit`**）+ 保留者按原集成序换序重放 + root epoch+1 | Graph：基线谱系含目标集成提交的作用域失效重跑、不含的保留不重跑（选择性保留，D3，§9.2.1） |
 | Graph 内子代理回滚 | `RestoreScope(node_scope, dispatch_group_start)` + 截断父对话 | Graph：目标节点原验收失效，重绑新 executor/epoch |
 | 单 session 子代理回滚 | 同上（父作用域 = 主 agent 作用域） | 无 DAG，替换当前执行代次 |
+| 批量节点回滚（§9.4） | 集成线回退（含已合并目标时）+ 逐目标 `AbandonScope` + 重建，单 operation 整体推进 | Graph：受理原子校验与重叠归并、统一失效计划、全部目标共用单一新回滚代 |
 
 **验收失败回滚的目标必已集成**：`rollback_to` 被校验为失败节点的严格祖先，而 §6.1 下祖先 `passed` ⟺ 集成成功。因此验收失败回滚一律按上表「未合并」行（§9.1）的编排语义执行——废弃目标作用域及后代、在当前集成头重建，目标既有集成成果保留在集成线、不做文件撤回（与改造前共享目录行为一致，§9.1.1 对 generator 的处理即此通则的特例化）；§9.2 的集成线回退只服务显式的已合并回滚请求，不由验收失败回滚触发。**P4.3 之前显式请求命中已集成目标的一律明确拒绝**（回滚 API 返回「已合并回滚未实现」），不自动改按 §9.1 执行——§9.1 的语义由编排层的 rollback_to 机制触发，显式请求不做隐式分流。
 
@@ -537,6 +554,8 @@ sequenceDiagram
 3. **幂等**：`client_op_id` + `expected_epoch`；崩溃后由 oplog 核对（§11）。
 4. **职责分工**：核心做文件/作用域/epoch/对话恢复；Graph 在 `ScopeAbandoned` 后纯决策计算失效与新代。
 5. **通用 `plan_restore(target, reason, expected_gen)`**：既有 `plan_rollback` 的前提是 `failed_node` 为 `failed` 且 gen 匹配（服务验收失败自动回滚）；手动回滚、超时后 stopped 节点、子代理回滚都不满足——新函数承担全部回滚计划计算（reset 集、新代、回滚边、预算），既有 `plan_rollback` 成为其调用方之一；`expected_gen` 不匹配返回 None。`plan_restore` 必须保留动态子图特例（§9.1.1）。
+6. **暂停期推进（D17）**：节点回滚链（未合并、已合并、批量）不依赖 resume——Run 暂停时协调器在暂停轮跑「维护 decide」：登记态请求照常发出废弃/回退动作，工作区回执照常落账；维护 decide 只消费回滚链回执（`ScopeAbandoned`、`IntegrationLineRetracted`、`WorkspaceActionFailed`），成员事件与不属于回滚链的回执仍滞留到 resume 后处理，也不调度、不复位成员、不评估终局。维护 decide 只在驱动确认暂停语境后运行（PAUSED 控制已送达，或重启恢复时按持久化状态恢复），置档与控制送达之间的窗口里驱动会按运行态调度。Run 保持暂停直到外部 resume，任一步失败时 Run 仍是暂停态、操作置 failed 留因，不会出现「只回滚了一半的 Run 在跑」。图状态在暂停期落账后保持 paused（有失败节点保持 failed）。**链未落账的显式未合并目标不被调度**：链的废弃动作进行中目标若被调度（他者把它重排为 pending），重试路径的欠账清理会抢先废弃同一作用域、链自己的废弃按代次失败；目标须等切片落账（映射已清）后再由常规调度起步。子代理回滚链（§9.3）的绑定步会创建活会话，与暂停态冲突，不在暂停期推进——仍按「请求 → resume → 轮询」消费（§18 第 9 条）。
+7. **完成判据分两态**：运行中完成 = 目标新工作区就绪（或编排终态化）；暂停态完成 = 编排落账完成（旧写入已停止、旧作用域已废弃或集成线已回退、失效任务已重置到新代、旧 session 绑定已解除、状态已持久化），新工作区在 resume 后节点起步时自当前集成头建立。回执以 `rebuild` 字段区分：`ready`（新工作区已就绪）、`deferred`（暂停态完成，工作区待 resume 后建立，建立后回写为 `ready`）、`terminalized`（目标被编排终态化，无新工作区）。两态下「succeeded」都表示回滚本身已完成，外部据此刻决定 resume。
 
 ### 9.1.1 动态子图（generator）目标的回滚特例
 
@@ -564,15 +583,18 @@ PREPARED(expected_root_head, expected_root_epoch)
 → 校验 reset 目标（目标 scope_start 检查点记录的 integration_commit）：
   ① 已在宿主登记；② 属于当前集成线；③ 是当前 root_integration_head 的祖先；
   ④ 树内不含 writer_local 路径变更。任一不满足 → 停止报告分叉，绝不 reset
+  （空集成目标免②–④：线上无集成提交可撤）
 → 计算失效集：谱系含目标集成提交的已集成作用域 + 基于失效基线的活动写者
 → reset 到该 integration_commit → 按原集成序重放保留者 diff（构造性干净，§9.2.1）
-  → GIT_WRITTEN(actual_root_head) → root_epoch+1
+  → GIT_WRITTEN(actual_root_head) → root_epoch+1（线不动时不推进）
 → 失效集作用域废弃（scope_epoch+1）；保留者作用域不动
   （其分支/worktree/检查点引用自有分支提交，不受线提交重写影响）
 → ScopeRestored 通知 → Graph 失效集任务重跑、保留者不重跑 → 新代重建 → oplog 收口
 ```
 
 旧 root epoch 的完成回执、集成请求、回滚请求一律拒绝（换序省的是重跑，不是代次纪律）。子代理修改已合并进父作用域后的回滚向上传播：组检查点恢复使父分支回退；若已集成到根，按本节语义继续传播。各路径策略按 §6.2 恢复（checkpointed 随检查点、rebuildable 重跑、shared_* 回收租约、external 脚本核对）。
+
+**空集成作用域**（验收通过但未改动 merge 路径文件、集成线上没有集成提交）不阻塞回退，也不引入多余线动作：作为回退目标时无集成提交可撤——不参与回退点与谱系基准、免线位置与区间校验，直接进失效集废弃重建；目标集全部为空集成时回退点即当前集成头，线与根检出不动，root epoch 不推进（根代次只随线动：线不动时活动写者基线仍属当前代次，其集成照常受理，不因旧代次被拒）。作为保留者时线上无成果可重放，原样保留。保留者重放集为「最晚一条集成提交严格晚于回退点」的作用域——回退点之前的集成原样在线，不重放、不重复落提交；同作用域多次集成、回退点落在两次集成之间时按最晚一条判定（最早一条已不代表线上现状，撤下的是后一条）。空集成判定须以作用域分支对建区基线在集成路径上确无变更核对：分支仍带集成路径变更而线上无集成提交时显式拒绝，不静默按空集成跳过（提交信息前缀解析错位时真实改动不得留在线上）。
 
 ### 9.2.1 换序重放的安全性论证与边界
 
@@ -584,11 +606,18 @@ PREPARED(expected_root_head, expected_root_epoch)
 
 机械澄清：git 里「换序」不是移动提交对象（SHA 由父与内容决定，换父必换 SHA），实际为 reset 到 H0 + 重放 B 的 diff 生成新提交——B 的线提交 SHA 必变，`root_integration_head` 更新；B 自己的分支、worktree、检查点行不受任何影响（它们引用的是 B 自己的分支提交，不是线提交）。
 
+**一般情形（保留者基线早于回退点）**：上面第 2 层只对「B 与 A 同基线、回退点 = 该基线」成立。保留判据放宽为「B 的基线谱系不含 A 的集成提交」后，B 的基线 H_B 可能严格早于回退点 T（= A 的建区基线）。此时重放是把 `diff(H_B, B.head)` 以 H_B 为三方基、套在 T 上，等价于「去掉 A 之后把 B 原来的集成重做一遍」：
+
+- 结果树一般**不等于** B 的 worktree 终态，而是 `T + diff(H_B, B.head)`——B 的产出叠在回退后的线上（线含 B 未见的其他保留者成果），这是预期语义。
+- 重放**可能冲突**。B 原集成之所以干净，可能是某个现在被失效的写者的修改掩盖或吸收了碰撞（反例：z 把某行 foo→baz；a 基线含 z，把该行改回 foo；b 基线早于 z，把该行 foo→qux——b 集成时三方基为 foo、线上为 foo，干净合并为 qux；回滚 a 后重放 b，三方基 foo、线上 baz、b 为 qux，冲突）。线历史本身并不保证「去掉任一写者后其余写者仍可重放」。
+- 冲突时**零改动拒绝**：新线先在对象库内构造，任一重放步冲突即在任何引用移动之前抛错——线头、根检出、根代次、作用域记录全部不变，操作意图当场放弃，同操作号可重试，之后其他集成照常。
+- 调用方的两条出路：把冲突的保留者一并纳入回滚目标（回退点前移到更早的基线，冲突写者随之失效、不再重放；已验证可行），或者放弃本次回滚改为从头运行。错误信息点名冲突的保留者作用域与冲突路径。
+
 边界（换序不适用 / 救不了）：
 
 | 情形 | 说明 |
 |---|---|
-| 保留判据 | 不是「同 commit」，精确判据是「B 的基线谱系（`integration_base_commit`  ancestry）不含 A 的集成提交」；同基线只是特例 |
+| 保留判据 | 不是「同 commit」，精确判据是「B 的基线谱系（`integration_base_commit`  ancestry）不含 A 的集成提交」；同基线只是特例，一般情形见上 |
 | B 的 DAG 下游 D（已跑） | D 建区晚于 A 集成 → 基线树含 A → 无法证明未消费过 A → 仍要重跑；换序只救基线谱系不含 A 的写者，不沿 DAG 往下传递 |
 | root_epoch | 照样 +1：语义基线变了，旧 epoch 的回执/集成/回滚请求照旧拒绝——换序省的是重跑，不是代次纪律 |
 | 多个保留者 | 按原集成顺序重放（顺序本身任意，取原序最忠实，冲突检查序列可复现） |
@@ -626,6 +655,80 @@ sequenceDiagram
 **恢复后的派发语义**：首轮信号提供**从检查点自然续跑**，不承诺确定性重派。需要确定性重跑同一子代理时启用 `replay_dispatch`（宿主在组检查点保存原始 task 调用参数，恢复时重放；默认关闭）。**replay_dispatch 仅允许单 task、无其他副作用的 dispatch group**——多副作用组回滚会撤回整组，只重放目标 task 会缺输入（如「A 生成输入 → B 消费」），请求时校验并明确拒绝；多副作用组用自然续跑。
 
 已知边界：孙代理不打点，最小恢复粒度是直接子代派发前。
+
+### 9.4 批量节点回滚（单请求多目标）
+
+> 2026-11-25 增补（决策见 ADR-0001 补充决策 D10–D13）。一次回滚请求携带多个节点目标，未合并与已合并目标混合支持；受理原子、重叠自动归并、单 operation 整体追踪。子代理级目标不在批量范围：targets 的 `scope_id`/`checkpoint_id` 必须对应节点主写者作用域及其 `scope_start` 检查点，传入子代理作用域或 `before_child` 组检查点即拒绝（子代理回滚走 `rollback_subagent`）。
+
+**请求形态**：`rollback_nodes` op——`targets: [{node_id, scope_id?, expected_epoch, checkpoint_id?}, ...]`、请求级 `expected_root_epoch`（含已合并目标时必填）、`client_op_id`、`reason`。幂等键仍为 `client_op_id`：同键重放返回原操作记录与当前状态；同键携带不同目标集或参数返回冲突错误（参数比较按原始请求，不做归并后比较）。已合并目标的 `checkpoint_id` 约束与单目标链一致：须为本作用域的 `scope_start` 行，缺省取 `{scope}:scope_start:e{epoch}`。
+
+**受理面（全量校验，任一不合格整体拒绝、零改动）**：
+
+1. traceback 未开启 → 拒绝。
+2. 幂等重放检查先于一切在册性校验（对齐 §9.1）。
+3. 每目标：节点存在；有在册作用域（无有效检查点拒绝）；`scope_id`/`expected_epoch` 与当前映射匹配；任一目标为 passed 时请求必须携带合法 `expected_root_epoch`。
+4. 重叠归并（归并结果记操作记录 `merged_from`，可审计）：
+   - 未合并目标间：`v ∈ descendants(u) ∪ {u}`（回滚祖先已隐含重置后代）→ v 归并入 u。
+   - 跨桶 DAG 包含：已合并目标 `v ∈ descendants(u) ∪ {u}`（u 未合并）同样归并入 u——`run_on_failure` 下游可以在祖先 failed 时通过验收并集成，单目标回滚 u 的 reset 集本就含 v（§9.1），拒绝会造成「拆开多次单目标请求能成功、合成一次批量请求被拒」的语义倒退。归并的语义后果：v 从「已合并回退」（撤集成线）改判为「未合并编排语义」——其集成成果保留在集成线、随 u 的新 attempt 基线重跑（ADR-0001 D12；batch(u, v) ≡ rollback(u)，而非 rollback(u) + rollback_integrated(v)）。
+   - 已合并目标间：目标 j 的建区基线谱系含目标 i 的集成提交（单回滚 i 时 j 本就在失效集）→ j 归并入 i 的随动失效。
+   - 归并只处理包含关系；reset 集相交但互不包含（兄弟目标共享下游）合法，失效集取并集。
+   - 受理面 handle_op 纯决策不做 git 谱系查询（且并发集成会使受理时的预测过期）：跨桶谱系吸收（未合并目标的基线谱系含某已合并目标的集成提交、将被回退连带失效）不在受理时预测，由回退回执的实际失效清单补记（见执行链）。
+5. 归并后分类：已合并桶（passed）与未合并桶；显式目标全部被归并时按归并后集合照常执行。
+
+**执行链（单 operation，相位整体推进）**：
+
+```text
+pending →（decide 推进，全量复核映射/代次/root epoch，任一目标已变化 → 整操作 failed，零改动）
+→ retracting（已合并桶非空；无已合并桶时跳过本相位与谱系失效落账）：
+  集成线回退到 T = 线上有集成提交的各已合并目标建区基线在首父链上的最早者
+  （空集成目标不参与；目标集全部为空集成时 T 即当前集成头，线与根检出不动）；
+  待撤回集 = 谱系归并后的已合并目标作用域；失效集 = {待撤回目标} ∪ 基线谱系含任一
+  待撤回集成提交的写者（§9.2 先校验后 reset 与原子推进不变）
+→ 回退回执当场落账谱系失效计划（通知消费段、先于本轮调度）：预分配共享 new_gen 记入
+  操作记录、停失效节点的活动会话、失效节点回 pending 并清工作区映射；回执实际失效清单中
+  被连带失效的显式未合并目标补记 merged_from（其物理废弃已被回退完成、编排失效由
+  本计划覆盖）；原计划过期（expected_gen 被他者回滚推进、计算返回 None）时仍按回执
+  实际失效清单以新鲜代次落一次最终失效，随后操作置 failed——物理后果必须反映到编排
+→ abandoning：对其余显式未合并目标逐个 AbandonScope（同轮发出、回执计数）
+→ 每张 ScopeAbandoned 回执到达即落该目标的计划切片（回执增量落账；切片 reset 集 =
+  该目标 plan_restore reset 集，扣除已落账节点；共用预分配 new_gen，单调性核验见下）
+→ 最后一张切片落账后 RestoreCommitted
+→ rebuilding：归并后全部显式目标达到「新工作区就绪 ∨ 编排终态化（skipped/failed）」→ succeeded
+```
+
+**暂停期推进与完成判据**：批量链同 §9.1 第 6、7 条——暂停轮维护 decide 推进登记态，回退与废弃回执照常落账（回执即落账不因 Run 暂停而止）；暂停态下全部显式目标账已落即完成（`rebuild = deferred`），resume 后节点起步时自回退后的集成头建区。
+
+**范围与还原语义（D19，与外部接口约定的核对）**：外部控制方给出 `nodes`，OpsBot 的 reset 集是请求集的闭包再加谱系连带——DAG 后代、父 generator、已合并目标的基线谱系连带（D3、D12），并且互相包含的目标自动归并（D12）。范围不由请求集原样决定：worktree 模型下谱系连带只有 OpsBot 能算（判据是作用域建区基线与目标集成提交的 git 祖先关系，主图依赖算不出来），不扩会把消费过被回滚产物的写者留在集成线上。是否还原文件由目标状态决定，请求里的 `checkpoint_id` 只校验、不选模式：已合并目标回退集成线、未合并目标废弃工作区后在当前集成头重建；没有「只重置编排、不动文件」的模式（验收失败回滚的 `rollback_to` 是内部路径，§9）。外部控制方的核对方式是「回执与请求核对」：`reset` 等于请求集即按请求原样执行，不等则按回执的实际范围决定继续还是放弃。
+
+**回执（D18）**：操作记录的对外视图（受理应答与状态查询共用）携带可核对字段，`nodes_rollback` 事件同步携带：
+
+| 字段 | 含义 |
+|---|---|
+| `reset` | 实际重置到新代的节点（请求集的闭包与谱系连带；批量链为各切片 reset 集的并集），编排终态化的目标也在列 |
+| `discarded` | 被丢弃的旧子图节点，按 generator 分组 `{generator: [子节点…]}`（子图节点目标的父 generator 不废弃子图，§9.1.1，不在列） |
+| `restored` | 逐原始请求目标的实际还原方式：已合并目标 `{mode: "retract_line", to: 回退点提交}`；未合并目标 `{mode: "rebuild_on_head", to: 新工作区的建区集成基线}`，暂停态完成时 `to` 为空、工作区建立后回写；DAG 归并时并入未合并祖先的已合并后代 `{mode: "kept_on_line", to: null}`（集成成果保留在集成线、节点随祖先重跑；若被谱系连带失效则改记 `retract_line`） |
+| `line_retracted_to` / `preserved` | 含已合并目标时：回退点提交、被重放的保留者作用域；不含已合并目标时为空 |
+| `new_gen` / `new_root_epoch` | 新回滚代 / 新根代次（根代次只随线动） |
+| `rebuild` | 完成形态：`ready` / `deferred`（暂停态完成，工作区待 resume 后建立）/ `terminalized`；未完成为空 |
+
+受理应答里 `reset` / `discarded` / `restored` 为空，落账后填入；同键重放返回原记录的当前内容。
+
+**回执即落账（与单目标链的对齐）**：单目标链的失效计划在回执的通知消费段落账、先于本轮调度，物理变更与编排失效之间没有调度轮次；批量链统一为「每张回执都有对应的编排落账，回执的实际清单是事实源」——回退回执当场落谱系失效计划，每张废弃回执当场落该目标切片。若等全部物理步骤完成才统一落账，回执与计划之间会插入拿着过期 GraphState 的调度轮（失效节点映射指向已删除作用域、活动会话无人停）；且部分物理成功、后续逻辑失败时，「作用域已物理废弃、编排从未失效」的目标会掉进缝里——其状态从未被 reset 成 pending，重试欠账清理（节点重新起步才触发）救不回它。**本原则不因操作终态而止**：同轮发出的废弃动作由协调器逐动作独立执行、互不因兄弟失败中止，其成功回执晚于操作置 failed 到达时仍按本节照常落账（含切片单调性核验）；操作终态只门控是否发起新动作与 rebuilding 判定，不门控回执落账。
+
+**执行期逻辑失败（非崩溃）语义**：回退失败或被拒 → 零改动（§9.2 先校验后 reset），操作置 failed；回退成功后谱系失效计划落账过期 → 按回执实际失效清单以新鲜代次落最终失效，随后操作置 failed；某个废弃动作逻辑失败（如代次已被他者改变）→ 已落账切片不回撤（物理与编排一致）、失败目标保持原状（其作用域未被动过），操作置 failed 留因。任何分支都不留「物理先进、编排滞后」的半个现场——失败塌缩到最大一致前缀由回执增量落账自然成立。
+
+**代次与记账**：预分配共享 new_gen 在谱系失效计划首次落账时分配（= 当时 `max_gen()+1`）并记入操作记录，后续切片复用；无已合并桶时不预分配，首张废弃回执的切片落账时新鲜分配。切片落账前做单调性核验（`reset_rollback` 无条件赋代，单调性由落账前核验保证，不依赖 store 侧守卫）：切片 reset 集内任一节点当前代次 ≥ 预分配代 → 不再使用预分配代——目标自身已被他者回滚推进（已 reset 到新代、映射已清）的切片跳过落账并记入操作记录（其编排失效已被他者计划覆盖、作用域已被本链物理废弃，两侧一致）；其余情形该切片以新鲜代次落账并在操作记录标注。**代次单调（§3.1 不变量 4）优先于「全部目标共用同一代」**。root epoch 随线动 +1（目标集全为空集成、线不动时不推进，活动写者基线仍属当前代次）；各失效作用域 scope epoch 各自 +1；回滚边与预算按各显式目标分别记（`(target, old_gen) → (target, new_gen)`，手动/超时回滚的触发节点即目标自身）。
+
+**动态子图（generator）批量交互**（§9.1.1 特例的推广）：
+
+- 批量失效计划的计算约定为「集合并 + 单代赋值」：先按 §9.1/§9.1.1 规则逐目标算 reset 集（含父 generator 归属）取并集，再统一赋共享 new_gen，不逐目标各自赋代；并发交错下的切片改代是单调性核验的例外（见上）。
+- 同一 generator 下多个子图节点目标：父 generator 进 reset 集一次、共享 new_gen、编排后立即置回 passed、其子图不废弃；generator 上的回滚边只记一条 `(G, old_parent_gen) → (G, new_gen)`，各显式子图目标仍各记自身回滚边。
+- generator 自身为未合并显式目标时按 §9.1 通则处理（reset 集 = descendants ∪ 自身，无父 generator 特例），逐目标计算并集天然覆盖。
+- 显式目标含 generator（passed，已合并桶）+ 其子图节点（未合并，基线谱系必含该 generator 的集成提交）：子图目标按跨桶谱系归并随动失效。
+
+**崩溃恢复**：任意相位崩溃退登记态重发，链内动作号稳定（`rb-retract-<seq>` / `rb-abandon-<seq>-<idx>`），核心侧同操作号幂等缓存作后备，不产生二次回退或重复废弃（§11 三态核对不变）；已落账的失效计划随驱动状态快照持久化，恢复后不重复落账。
+
+**与单目标 op 的关系**：`rollback_node`/`rollback_integrated` 保留原语义与消费面；`rollback_nodes` 为新 op，targets 长度为 1 时与对应单目标链语义等价。rebuilding 收尾的「编排终态化」分支同时是对单目标链存量边（目标被失败传播置 skipped 后操作悬挂在 rebuilding）的对齐修复，单目标链同步受益。
 
 ## 10. 派发屏障：`before_subagent_dispatch`
 
@@ -669,6 +772,8 @@ child_base_commit（可前进，含组内前序成果）；task 从 child_base_c
 
 先提交父态再建子区，保证子作用域基线不漏父的未提交修改；编排状态固化在文件 commit 之前，与 §6.3 一致；回滚恢复永远回到组恢复点，`child_base_commit` 仅用于建区与 saga 补账。
 
+子代理自身的工具调用不进父作用域的组仲裁——其写入落在自己的工作区、随组检查点恢复一并废弃，最小恢复粒度是直接子代派发前（与 §9.3 已知边界一致）。
+
 ### 10.3 Runtime 能力矩阵与落地路线（D7）
 
 | 能力 | 用途 | 缺失时严格模式行为 |
@@ -710,6 +815,23 @@ PREPARED(expected_old_head)          # 意图落盘：精确旧头、两层 epoc
 
 各操作的步骤链与恢复要点：建区（有意图无 scope → 清理半成品）；检查点（==new head → 补行；未记 new head → 判据核验；否则检查点不存在）；集成（同三态判据）；集成线回退（须同时精确匹配 root head 与 epoch 且目标通过 §9.2 校验才补账）；会话替换（绑定匹配 → 补齐，否则废弃该 session）。操作 id = `client_op_id`，全链路透传。
 
+**作用域记录核对**（工作区树运行时不在位时的重建）：
+
+1. **读表**：从 `scopes` 表读出该树的全部行（§7）装入作用域记录——状态、两层代次、工作区引用、双基线与属主取自行，根代次取自根行；闸门状态归 `running`。
+2. **对操作日志**：挂起操作按上表三态在其所在的引用上核对（建区的新头在新作用域分支、集成在父作用域引用、恢复在作用域自己的分支、集成线回退在集成线），分叉即停。核对通过（操作已生效）后把操作的记录变更补到行上，再完成操作收尾：
+
+   | 操作 | 记录变更 |
+   |---|---|
+   | 建区 | 只做操作收尾，不补行：半成品作用域不进作用域记录，由编排层重发建区 |
+   | 集成 | 该作用域转 `integrated` |
+   | 组检查点恢复 | 目标作用域代次 +1 并保持 `active`，其后代各自废弃换代 |
+   | 集成线回退 | 根代次 +1（线未动则不推进），失效作用域各自废弃换代 |
+
+   意图未生效的操作直接放弃，行不动。补账幂等：行已是后果形态时跳过。
+3. **对盘上事实**：`active` 与 `awaiting_integration` 的作用域，工作区目录与分支必须在，不在即作用域损坏，显式失败、不做推断回落；`integrated`、`released`、`discarded`、`conflicted` 的行，工作区在不在盘都不改状态，其中 `released` 与 `discarded` 的行若工作区仍在盘（记录已落表、工作区移除未完成的崩溃窗口），按账移除工作区、分支保留。
+
+表里没有该树的根行而盘上有树配置，按建树未完成显式失败，报错说明原因；不迁移、不推断。检查点行不在此重建，仍由检查点记录承载：claims 从检查点行的声明列复登记；活动派发组是进程内状态，不恢复，恢复后的首个副作用开新组。
+
 ## 12. Agent 自行执行 Git 命令的约束
 
 防御三层（协作式定位，非对抗性边界，D8）：
@@ -725,13 +847,21 @@ PREPARED(expected_old_head)          # 意图落盘：精确旧头、两层 epoc
 1. 回溯是通用执行语义：作用域、检查点、恢复由 `core/` 提供，随 traceback 开关生效。
 2. 核心与编排插件解耦：核心只认作用域；Graph 语义经不透明引用与通用动作/通知表达；架构门禁加双向规则。
 3. 迁移期插件经 PluginServices/SDK 端口调用核心能力（不 import `core`）；若端口暴露成本过高，插件保留内部实现至退役时一次性切换——不为迁移新增架构债务。
-4. **`agent_traceback` 插件在全部开发完成且测试通过后才退役删除**：退役前需先把 SnapshotEngine、对话恢复、文件预览、历史检查点读取、清理逻辑（reaper）、`import-db`（独立为 session 导入能力）全部迁移并回归通过；`file_provenance` 不在删除范围。
+4. **`agent_traceback` 插件在全部开发完成且测试通过后才退役删除**：退役前需先把对话恢复、文件预览、清理逻辑（reaper）迁移并回归通过；`file_provenance` 不在删除范围。
 
-允许「最坏情况重写」：模块整体搬运 + 公有 API 重建；与统一模型冲突时直接在 `core/restore` 重写。判断标准：既有用户可感知行为（单 session 重放、导入）在迁移前后两点不回退。
+允许「最坏情况重写」：模块整体搬运 + 公有 API 重建；与统一模型冲突时直接在 `core/restore` 重写。
+
+5. **快照代能力退役（2026-11-27 修订）**：SnapshotEngine 的快照模式、历史检查点兼容读取、快照代检查点重放与 `import-db`（外部 session db 文件重建）不再保留。旧 `checkpoints` 表的唯一在册写入方是 `import-db`（运行会话只写 `scope_checkpoints`），删除后读取与重放面只剩读取已退役插件时代的存量数据，且两仓均无调用方；上述能力连同其 CoreAPI 方法、工作区代检查点预览面与 fork 目录回收链一并删除。单 session 回溯只保留工作区模式（作用域树 + 子代理级回滚，§9.3）。
 
 ## 14. 与 RSI 闭环的衔接
 
-RSI 侧需要同步的小改动：适配器映射新增 `fault.workspace_conflict`、`fault.scope_quiesce_failed`（与超时同级停止信号）；回滚 API 为异步，RSI 轮询 operation_id 状态（或订阅事件）至完成；候选 patch 应用目标仍是工作流源码仓，触及工作目录资产时在新基线重放。
+RSI 侧需要同步的小改动：适配器映射新增 `fault.workspace_conflict`、`fault.scope_quiesce_failed`（与超时同级停止信号）；回滚 API 为异步，RSI 轮询 operation_id 状态（或订阅事件）至完成；候选 patch 应用目标仍是工作流源码仓，触及工作目录资产时在新基线重放。一轮修复涉及多个失效节点时，可一次 `rollback_nodes` 请求批量回滚（§9.4），仍按单 operation_id 轮询；受理原子性与重叠归并规则见 §9.4。
+
+**修复后的继续序列**：pause → patch → `reload_run_definition` → `rollback_nodes`(op) → 轮询 operation 至 `succeeded`（或 `failed`）→ 核对回执 → resume。回滚在暂停期推进并完成（§9.1 第 6、7 条），Run 全程保持暂停；操作 `failed` 时 Run 仍是暂停态、现场按「最大一致前缀」结束，RSI 据错误决定重试、换目标或从头运行，不得带着半个现场 resume。核对内容（§9.4 回执表）：`reset` 与请求集核对（不等则按实际范围决定）、`discarded` 是 generator 的旧子节点、`restored` 逐目标写明还原方式、`new_gen` 前进。
+
+**换图与回滚是两步**：`reload_run_definition` 同步返回换装结果，`rollback_nodes` 异步。两步之间没有整体原子性，失败语义如下——换图被拒：Run 保持原定义与暂停态，零改动，重载幂等可重试；换图成功、回滚受理被拒（如代次不符、目标无在册作用域）：Run 暂停中新定义已生效、节点未动，换图没有单独的撤销手段，RSI 可修正参数重发回滚，或把源文件改回再重载一次；两步都受理、回滚执行失败：见上。两步都是 Run 暂停期内发生，任何失败都不会让 Run 带着半个现场运行；合并为单 op 的接口形态待与外部控制方约定（含 #17、#18）一并评审后另定。
+
+**运行中事件的检查点引用**：traceback 开启时，`node_history` 的 `running` 事件携带 `checkpoint: {kind: "git", ref}`，`ref` 即该次尝试所用作用域的 `scope_start` 检查点标识（`{scope_id}:scope_start:e{epoch}`，可直接作为回滚请求的 `checkpoint_id`）；同一节点重试时作用域换代、`ref` 不同；暂停后复用会话的续跑不是新尝试，不产生新检查点、`ref` 不变。未开启 traceback 或节点尚未建区的事件不带该字段。
 
 fix-findings 案例在本模型下的行为：
 
@@ -820,7 +950,7 @@ D2 与 D5 是固定行为、不设配置项：无法安全建区一律 fail-fast
 11. **崩溃恢复**：五类操作崩溃注入全部按精确匹配补齐/回退；「HEAD 已变化但不匹配」不误判。
 12. **基线完整性**：含未提交/未跟踪/用户 `.git` 的目录建区基线逐字节一致；用户仓未改；根目录无 OpsBot git 元数据；`history_import: readonly` 时原历史可读。
 13. **Git 核验**：agent 自行 commit/移动 ref 后精确核验报作用域损坏。
-14. **既有行为不回退**：单 session 离线重放、import-db 迁移前后回归通过；历史快照兼容读取器可读。
+14. **既有行为不回退**：已作废（2026-11-27）——单 session 离线重放、`import-db` 与历史快照兼容读取随快照代能力退役删除，见 §13 第 5 条。
 15. **单 session 可见性（D5）**：运行期原目录保持基线；live view 反映当前态；终态同步正确（回滚后终态以最终 epoch 为准）。
 16. **分叉不误删**：HEAD 已前进到后续合法提交时停止并报告分叉，绝不 reset。
 17. **子代理回滚定序**：新 session 在 Graph 新代状态持久化之前不得启动（崩溃注入验证）。
@@ -845,6 +975,19 @@ D2 与 D5 是固定行为、不设配置项：无法安全建区一律 fail-fast
 36. **inherit_from 分层解析**：YAML 逻辑声明经 Graph 解析为当前有效三元组；上游已回滚/废弃时解析拒绝；三元组随建区请求记账可审计。
 37. **动态子图回滚特例**：target 为子图节点时，父 generator 进新回滚代但立即置回 `passed`、不重新编排、其子图不废弃；回滚边记在 generator 上；主图下游随子图重跑通过后重新运行。
 38. **验收失败回滚不撤文件**：`rollback_to` 目标必已集成（§9）；回滚按 §9.1 编排语义执行，集成线不变、目标既有集成成果保留为新 attempt 基线，不触发 §9.2 集成线回退。
+39. **批量原子受理**：任一目标不合格（存在性/epoch/scope/检查点不符、缺 `expected_root_epoch`、混入子代理级目标）整体拒绝，文件/作用域记录/编排状态零改动。
+40. **批量归并**：祖先覆盖后代（含 `run_on_failure` 促成的跨桶 DAG 包含）、谱系覆盖随动；归并结果（含回退回执补记的跨桶谱系吸收）入操作记录可审计；归并后执行与只传最浅目标集等价。
+41. **批量混合执行顺序**：先集成线回退（原子推进）后未合并废弃重建；回执即落账——谱系失效计划在回退回执当场落账、每张废弃回执当场落切片，均先于本轮调度（无过期调度轮、无「物理已废弃编排未失效」的缝隙目标）；**迟到成功回执在操作已置 failed 后仍照常落账**（终态只门控新动作发起与 rebuilding 判定）；重建基线 = 回退后的集成头（含保留者重放成果）；被回退连带失效的未合并目标补记 `merged_from`、不重复物理废弃、编排失效不丢失；废弃动作逻辑失败时已落账切片不回撤、失败目标原状、操作置 failed 留因。
+42. **批量幂等与代次纪律**：单 operation 同键重放返回原记录、同键异参冲突；默认全部目标共用预分配新回滚代；切片落账单调性核验生效——reset 集内代次不低于预分配代时改用新鲜代次或跳过（目标已被他者推进），不发生代次回退与归档键碰撞；旧 scope/root epoch 请求拒绝。
+43. **批量崩溃恢复**：各相位崩溃注入后重发稳定动作号幂等收尾，无二次回退、无重复废弃、失效计划不重复落账。
+44. **批量 generator 交互**：同一 generator 下多个子图目标时父 generator 只进一次 reset 集、共享新回滚代、立即置回 passed 且子图不废弃、generator 回滚边只记一条；generator（已合并桶）与其子图节点（未合并）混合时子图目标经谱系归并随动失效。
+45. **批量 rebuilding 终态收尾**：目标被编排终态化（skipped/failed）而无新工作区时按终态收尾记入操作记录，操作不悬挂；单目标链同一边界对齐修复。
+46. **批量并发交错防护**：批量链进行期间他者回滚推进目标代次时——阶段一（谱系失效）计划过期按回执实际失效清单以新鲜代次收尾落账后操作置 failed；阶段二切片按单调性核验跳过或改代，失效覆盖不丢、不重。
+47. **空集成不阻塞回退**：已通过但未改动文件的作用域作为回退目标时不因线上无集成提交被拒（直接进失效集废弃换代、不参与回退点与谱系基准、免线位置校验），作为保留者时不因无集成序被拒（原样保留不重放）；目标集全部为空集成时线与根检出不动、root epoch 不推进；保留者重放集为最晚一条集成提交严格晚于回退点者（同作用域多次集成取最晚判定），回退点之前的集成不重复落提交；线上无集成提交的作用域（目标与保留者两处）须以分支对建区基线在集成路径上无变更核对，分支带变更时显式拒绝。
+48. **暂停期推进回滚链**：暂停的 Run 上请求回滚，不 resume 即推进至完成；Run 状态与图状态保持 paused、节点不出生；恢复后目标自当前集成头重建并通过。换图新增的依赖被回滚产物的节点不得在回滚落账前起步；agent 目标的旧会话不得在回滚执行前被续跑。
+49. **暂停期回滚失败保持暂停**：回滚链动作在暂停期失败时操作置 failed、Run 仍暂停、现场零改动或按最大一致前缀结束，不出现运行中的半回滚 Run。
+50. **回执可核对**：三类节点回滚链的操作视图携带 `reset`（实际重置集）、`discarded`（按 generator 分组的旧子图节点）、`restored`（逐目标还原方式）、`line_retracted_to` / `preserved`、`rebuild`；暂停态完成为 `deferred`，工作区建立后回写 `ready`；运行中事件的 `running` 事件数据带 `checkpoint` 引用且重试后变化。
+51. **换序重放冲突零改动**：保留者基线早于回退点的现场重放冲突时按零改动拒绝、错误点名冲突保留者与路径、操作意图当场放弃（同操作号可重试）、之后其他集成照常；把冲突保留者一并纳入目标即可成功。
 
 ### 17.2 测试层次
 
@@ -861,7 +1004,13 @@ D2 与 D5 是固定行为、不设配置项：无法安全建区一律 fail-fast
 2. 闸门层③通用性：是否需要工作流声明后台写者清单，待真实案例。
 3. verifier 是否需要独立作用域（当前与 executor 共用），留待案例。
 4. bash 进程节点的集成语义：实现时确认 `StartProcess` 与 `StartSession` 共用工作区注入。
-5. 跨 Run/Session 的检查点保留策略：与现有快照 TTL 对齐还是独立配置。
+5. 跨 Run/Session 的检查点保留策略：与现有快照 TTL 对齐还是独立配置。run 平面工作区树的磁盘回收与「被外部引用的检查点不被淘汰」都挂在此项。
 6. RSI 修复 patch 与基线的自动 rebase：扩展到工作目录资产时需定义重放规则。
 7. `file_provenance` 的角色细化：路径集 diff 已提供归属，是否只保留声明核对 + 人审审计。
 8. 单 session live view 的形态（只读快照 vs 流式）；D5 终态同步语义的第三方工具接受度。
+9. **子代理回滚链的暂停期推进**：§9.1 第 6 条只覆盖节点回滚链。子代理回滚的绑定步创建活会话，与暂停态冲突；要让「回滚完成后 resume」对子代理回滚也成立，需把绑定步拆成「恢复数据备好 → resume 门 → 创建会话」，并把 §9.3 序列图的定序保证改写到门两侧。待设计。
+10. **新 Run 从别的 Run 的检查点起跑**（外部约定 #17）：`POST /api/v1/runs` 增 `restore: {run_id, checkpoint}`，回应带 `restored: {checkpoint, excluded}`。worktree 模型下的切入点是主写者作用域的 `scope_base_commit`（含物化路径的完整树）作为还原源、`excluded` 对应清单里的可重建/外部/共享类路径；依赖第 5 条的检查点保留策略与读取接口。待设计。
+11. **按阶段累计活跃时间**（外部约定 #18）：阶段成员为 generator 加当前代全部子节点，暂停与排队不计，超限发 `budget_exceeded` 事件（`when: running / passed`）。积木已有节点级时钟（按 `(run, node, gen)` 记账），缺阶段成员聚合、`when` 语义、事件名与数据，以及把预算作为 Run 创建参数。待设计。
+12. **换图与回滚合并为单 op**：外部约定要求 `rollback { nodes, checkpoint, program_path }` 一次受理。两步都是驱动内纯状态变更、在同一 op 通道串行执行，受理原子可达；接口形态待与第 10、11 条一并评审。
+13. **`strict` 档路径集预检的漏判**：预检比的是写者对建区基线的净 diff；并发写者 z 与 b 改同一行、z 先集成、后到的 a（基线含 z）把该行改回基线内容、b 再集成时路径集不相交而被放行，线上是未经任何人验收的组合。ADR D9「并发单元不得修改同一文件」在 `strict` 档的硬保证在此形态下不成立。修法方向是按集成提交逐个比对路径集而不是比净 diff，属设计变更。
+14. **工作区就绪前的节点状态窗口**：节点在 `_start_node` 里先于工作区就绪置 running，`/state` 的节点状态与「是否已有检查点」之间有窗口；运行中事件的 `checkpoint` 引用以建区回执后的派发时点为准，不受影响。

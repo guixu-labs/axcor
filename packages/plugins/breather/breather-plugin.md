@@ -217,7 +217,7 @@ handoff agent 写 `handoff.md` 时，内容来自三个来源（可靠性高 →
 **检查方式**（`ContextTracker.check()`）：
 
 - 优先 `check_recorded`：按时间倒序读最新一条有效读数——`context_usage` 事件（Claude CLI 每条主会话 assistant 消息即时发布，subagent 返回点 / Stop hook / loop 边界都能读到新鲜快照）、`step_finish`（优先 `context_usage` 快照，兼容历史库 RESULT）。**免 fork**、零子进程开销。输入占用为 input、cache creation、cache read 三项之和；缺失或非法读数不算零（明确上报的全零仍是有效读数），无效读数不覆盖上一条有效快照。占比分母沿用会话已知窗口：读数事件自带 `modelUsage` 用之，否则回溯最近一条上报（`context_usage` 事件不带窗口），都没有才回落 `200000`。
-- 无任何有效读数时 fallback `_check_from_command`：fork 一个 `--resume` 的 driver 查询拿 usage，取 fork 流上最新一条有效读数与窗口（`step_finish` 自带 `modelUsage`，`context_usage` 事件沿用流上已知窗口）。探测按原会话的 runtime / cli_wrapper / cwd 起 fork，model 走 `Session.query` 同一解析口径（`resolve_query_model`：opencode 裸名改写为 env 已解析路由、非 codex 回退 `ANTHROPIC_MODEL`），保证 fork 命中原会话注入的 provider 而非默认 provider，限时 15 秒，结束后清理 driver；读数逐事件即时落账——流中途失败或超时前已得的有效读数照常返回，不因收尾异常作废（慢/半挂死 driver 也能拿到读数触发交接）；仅全程无有效读数（探测失败、超时且一无所获）→ 返回未知（`percentage=null`），自动检查跳过本次判断、手动交接返回 `context_usage_unknown`，不得当作 0% 低于阈值。强制交接不读用量、不探测。
+- 无任何有效读数时 fallback `_check_from_command`：fork 一个 `--resume` 的 driver 查询拿 usage，取 fork 流上最新一条有效读数与窗口（`step_finish` 自带 `modelUsage`，`context_usage` 事件沿用流上已知窗口）。探测按原会话的 runtime / cli_wrapper / cwd 起 fork，用 `Session.prepare_model_and_env()` 准备模型和环境，使 fork 沿用原会话的 provider，限时 15 秒，结束后清理 driver；读数逐事件即时落账——流中途失败或超时前已得的有效读数照常返回，不因收尾异常作废（慢/半挂死 driver 也能拿到读数触发交接）；仅全程无有效读数（探测失败、超时且一无所获）→ 返回未知（`percentage=null`），自动检查跳过本次判断、手动交接返回 `context_usage_unknown`，不得当作 0% 低于阈值。强制交接不读用量、不探测。
 - worker Stop hook（reviewer 之前）只读已记录快照、不 fork 活跃会话：无在途 subagent 且快照超阈值时直接进入交接，等价于阈值检测的后备停点。
 
 ---

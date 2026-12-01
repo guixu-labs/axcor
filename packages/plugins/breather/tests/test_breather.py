@@ -25,6 +25,9 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from workflow_controller.config.settings import SessionConfig
+from workflow_controller.driver.opencode import OpenCodeDriver
+from workflow_controller.driver.protocol import Driver
+from workflow_controller.driver.provider_env_builder import ProviderSettings
 from workflow_controller.plugins.breather.context import ContextTracker
 from workflow_controller.plugins.breather.handoff import HandoffGenerator
 from workflow_controller.plugins.breather.plugin import BreatherPlugin
@@ -322,10 +325,8 @@ class TestContextTracker:
         """
         captured: dict = {}
 
-        class _FakeDriver:
-            @property
-            def is_running(self) -> bool:
-                return False
+        class _FakeDriver(Driver):
+            is_running = False
 
             async def query(self, **kwargs):
                 yield _make_result(input_tokens=50000, cache_read=10000, window=200000)
@@ -359,7 +360,9 @@ class TestContextTracker:
         永不触发。读数经可变容器逐条落账，与收尾异常解耦。
         """
 
-        class _DyingDriver:
+        class _DyingDriver(Driver):
+            is_running = False
+
             async def query(self, **kwargs):
                 yield _make_result(input_tokens=90000, window=100000)
                 raise RuntimeError("driver died mid-stream")
@@ -382,14 +385,14 @@ class TestContextTracker:
 
     @staticmethod
     def test_probe_model_follows_session_query_resolution(session, monkeypatch):
-        """探测 fork 的 model 走 resolve_query_model（Session.query 同口径）：
-        opencode 裸名改写为 env 已解析路由，探测才会命中原会话注入的 provider，
-        而不是 opencode 默认 provider。
-        """
+        """续接探测沿用 OpenCode 路由，环境覆盖不改变已选模型。"""
         monkeypatch.delenv("WORKFLOW_CONTROLLER_DRIVER", raising=False)
         captured: dict = {}
 
-        class _FakeDriver:
+        class _FakeDriver(Driver):
+            is_running = False
+            provider_env_builder = OpenCodeDriver.provider_env_builder
+
             async def query(self, **kwargs):
                 captured.update(kwargs)
                 yield _make_result(input_tokens=50000)
@@ -400,10 +403,14 @@ class TestContextTracker:
         session.config.runtime = "opencode"
         session.config.model = "glm-5.2"  # 裸名：无 provider/ 前缀
         rotator = MagicMock()
-        rotator.env_for_driver.return_value = {
-            "ANTHROPIC_MODEL": "workflow-controller-pool/glm-5.2"
-        }
-        monkeypatch.setattr(session, "_auth_rotator", rotator)
+        rotator.provider_settings.return_value = ProviderSettings(
+            model="glm-5.2",
+            key="test-key",
+            base_url="https://example.test",
+            provider_kind="@ai-sdk/anthropic",
+        )
+        session.set_auth_rotator(rotator)
+        session.config.env_overrides = {"ANTHROPIC_MODEL": "shell-override"}
 
         tracker = ContextTracker(
             lambda _sid: [],
@@ -415,7 +422,7 @@ class TestContextTracker:
         r = asyncio.run(tracker.check())
 
         assert captured["model"] == "workflow-controller-pool/glm-5.2"
-        assert captured["env"]["ANTHROPIC_MODEL"] == "workflow-controller-pool/glm-5.2"
+        assert captured["env"]["ANTHROPIC_MODEL"] == "shell-override"
         assert r.method == "context_command"
 
     @staticmethod
@@ -566,7 +573,9 @@ class TestContextTracker:
         取流上最新读数与窗口，不提前按 200k 扁平分母返回。
         """
 
-        class _FakeDriver:
+        class _FakeDriver(Driver):
+            is_running = False
+
             async def query(self, **kwargs):
                 yield Event.create(
                     session_id="sid",
@@ -1188,10 +1197,8 @@ class TestBreather:
         orch = _make_orchestrator(session, [])  # 无 result event → fallback command
         captured: dict = {}
 
-        class _FakeDriver:
-            @property
-            def is_running(self) -> bool:
-                return False
+        class _FakeDriver(Driver):
+            is_running = False
 
             async def query(self, **kwargs):
                 yield _make_result(input_tokens=50000, window=200000)
@@ -1834,6 +1841,7 @@ async def test_context_probe_uses_session_settings_and_always_stops(monkeypatch,
     session.config.runtime = "claude_cli"
     session.config.model = "test-model"
     driver = MagicMock()
+    driver.prepare_model_and_env.return_value = ("test-model", {})
     captured = {}
 
     async def query(**kwargs):
@@ -1861,4 +1869,25 @@ async def test_context_probe_uses_session_settings_and_always_stops(monkeypatch,
     assert captured["cwd"] == session.config.cwd
     assert captured["model"] == "test-model"
     assert result.percentage == (80.0 if outcome == "snapshot" else None)
+    driver.stop.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_context_probe_prepare_failure_degrades_to_unknown(monkeypatch):
+    """prepare_model_and_env 失败（如 settings 读取异常）降级为 unknown 并
+    照常停 driver，不逃逸出 check()——handoff 请求期间表现为
+    context_usage_unknown 而非 HTTP 错误。
+    """
+    session = _make_session()
+    session.config.runtime = "claude_cli"
+    driver = MagicMock()
+    driver.prepare_model_and_env.side_effect = RuntimeError("settings broken")
+    driver.stop = AsyncMock()
+    factory = MagicMock(return_value=driver)
+
+    tracker = ContextTracker(MagicMock(), session, "auto", 70, driver_factory=factory)
+    result = await getattr(tracker, "_check_from_command")()
+
+    assert result.percentage is None
+    assert result.method == "context_command"
     driver.stop.assert_awaited_once()
