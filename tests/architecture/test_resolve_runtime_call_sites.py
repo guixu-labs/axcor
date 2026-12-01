@@ -28,20 +28,11 @@ from tests.architecture.layout import (
 
 _RESOLVER_NAMES = {"resolve_runtime", "runtime_resolver"}
 _PACKAGE = "src/workflow_controller/"
-_REPLAY = "plugins/agent_traceback/traceback_runner.py"
 
-# 工厂、配置查询和回放入口。
-# registry.py 的 `_driver_factories` 条目计的是端口接线行
-# `"runtime_resolver": resolve_runtime`——引用的是 registry 自身定义的本地包装
-# 函数，而非 driver/factory.py 的 resolve_runtime 本体；扫描器按名字匹配、
-# 不区分被引用者，对本不变量是保守正确的。
+# 工厂与配置查询入口。
 _ALLOWED = {
     ("driver/factory.py", "create_driver"): 1,
     ("api/session_api.py", "SessionAPI.effective_runtime"): 2,
-    ("plugin/context.py", "PluginServices.resolve_runtime"): 2,
-    ("plugin/registry.py", "_driver_factories"): 1,
-    ("plugin/registry.py", "_driver_factories.resolve_runtime"): 1,
-    (_REPLAY, "TracebackRunner._resolve_replay_runtime"): 1,
 }
 
 # 迁移时删除对应条目，现有引用次数只减不增。

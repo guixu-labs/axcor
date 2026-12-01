@@ -82,20 +82,34 @@ class SessionReviewerConfig(BaseModel):
     max_tokens: int = MIN_REVIEWER_MAX_TOKENS
     task_goal: str = DEFAULT_TASK_GOAL
 
-    # 删除：旧插件/外部调用方仍可能使用旧布尔字段；全部迁移到 thinking_mode 后删除。
-    @property
-    def thinking_enabled(self) -> bool:
-        return self.thinking_mode == "enabled"
-
-    @thinking_enabled.setter
-    def thinking_enabled(self, value: bool) -> None:
-        self.thinking_mode = "enabled" if value else "disabled"
-
     @model_validator(mode="before")
     @classmethod
     def migrate_thinking_enabled(cls, data: Any) -> Any:
         """Translate pre-matrix session snapshots into the mode representation."""
         return _migrate_thinking_enabled(data)
+
+
+class SessionTracebackConfig(BaseModel):
+    """单会话 traceback 工作区模式配置（内核侧配置通道）。
+
+    词面与工作流侧 traceback 段对齐：未携带或 ``enabled`` 关闭的会话
+    行为不变；snapshot 兼容模式已随旧插件退役移除，本通道只管
+    workspace 模式。
+    """
+
+    enabled: bool = True
+    # 模式仅支持 workspace：snapshot_compatible 已随旧插件退役，显式拒绝防旧配置误配
+    mode: str = "workspace"
+    # 派发屏障弱化档：fail（默认，严格）| compat_late_barrier（显式弱化）
+    on_no_dispatch_barrier: str = "fail"
+    conflict_policy: str = "git_merge"
+    retain_after_merge: bool = False
+    background_drain_timeout_s: float = 60.0
+    merge: list[str] = []
+    writer_local: list[str] = []
+    shared_readonly: list[str] = []
+    shared_exclusive: list[str] = []
+    external: list[str] = []
 
 
 class SessionConfig(BaseModel):
@@ -108,6 +122,9 @@ class SessionConfig(BaseModel):
     initial_prompt: str = ""
     permission_mode: str = "bypassPermissions"
     allowed_tools: list[str] | None = None
+    # 禁用工具（cc PascalCase 词面）：严格 traceback 下缺屏障能力的 runtime
+    # 借此拒绝 writer 子代理派发（opencode 顶层 permission deny / cc 原生禁用）
+    disallowed_tools: list[str] | None = None
     max_turns: int | None = None
     max_budget_usd: float | None = None
     model: str | None = None
@@ -137,16 +154,18 @@ class SessionConfig(BaseModel):
     context_threshold_pct: float | None = Field(default=None, gt=0, le=100)
     subagent_context_threshold_pct: float | None = Field(default=None, gt=0, le=100)
     context_window: int | None = Field(default=None, gt=0)
-    # 子进程环境变量覆盖（per-session，traceback 重放用）：driver 起 opencode/claude 子进程
-    # 时把这些 key 注入 proc_env（覆盖 os.environ）。traceback 重放靠它把 worker 的
-    # ``XDG_DATA_HOME`` 指向 ``<fork_cwd>/.workflow-controller``，使 opencode.db 落在 fork 独立路径
-    # （隔离 + 嵌套重放友好）。非重放场景留空。
+    # 子进程环境变量覆盖（per-session）：driver 起 opencode/claude 子进程时把这些 key
+    # 注入 proc_env（覆盖 os.environ）。子代理回滚的恢复会话靠它把 ``CLAUDE_CONFIG_DIR``
+    # 指向恢复种子所在的配置目录（core/restore/conversation.py）；其余场景留空。
     env_overrides: dict[str, str] = {}
     # run 归属（宿主级 run 记账层，ARCHITECTURE.md「Run 身份」）：解释器起节点
     # session 时传入；内核照存不解析（argv 类比）。None = 不归属任何 run；
     # labels 里的 run_id 是给消费者免 join 的冗余，归属判定以 run_id 为准。
     run_id: str | None = None
     labels: dict[str, str] = {}
+    # 单会话 traceback 工作区模式开关（None = 未开启，行为逐字不变）：
+    # 开启后原目录只做基线导入，会话工作在托管工作区，终态经三方同步写回
+    traceback: SessionTracebackConfig | None = None
 
 
 class HookServerConfig(BaseModel):

@@ -115,9 +115,9 @@
 
 `claude_event`、`session_update`、`pipeline_update`、`usage_update`、`config_update`、`auth_update`、`handoff_update`、`loop_update`、`server_reload`
 
-## 告警事件词表（3 个）
+## 告警事件词表（4 个）
 
-`fault.subagent_timeout`、`fault.file_stall`、`fault.keyword_detected`
+`fault.subagent_timeout`、`fault.file_stall`、`fault.keyword_detected`、`fault.node_timeout`
 
 ## 事件行与 payload 字段
 
@@ -128,4 +128,5 @@
 | event_info | `rowid`、`session_id`、`event_type`、`iteration`、`timestamp`、`data`、`run_id`、`context` | api/event_api.py |
 | session_outcome | `session_id`、`kind`、`stop_reason`、`last_error`、`result_digest`、`iteration`、`context` | session/events.py（SessionOutcome.to_payload） |
 | config_update | `brand_name`、`project_dir`、`skills_path`、`agents_path`、`hook_server`、`reviewer`、`sessions`、`watchdog`、`recent_dirs`；另按宿主装配期注入的领域配置段动态追加键 | api/config_api.py + api/http/routes/common.py（段组合） |
-| fault_alert | `alert_id`、`rule`、`severity`、`session_id`、`message`、`agent_id`、`agent_type`、`started_at`、`elapsed_seconds`、`threshold_seconds`、`file_path`、`stall_count`、`keyword`、`timestamp` | watchdog/state.py（Alert.to_dict） |
+| fault_alert | `alert_id`、`rule`、`severity`、`session_id`、`message`、`agent_id`、`agent_type`、`run_id`、`node_id`、`started_at`、`elapsed_seconds`、`threshold_seconds`、`file_path`、`stall_count`、`keyword`、`timestamp`；run_id / node_id 为事件打戳与 graph 成员 context 解析所得，可得范围外为空串 | watchdog/state.py（Alert.to_dict） |
+| fault_node_timeout | `rule`、`run_id`、`node_id`、`gen`、`attempt`、`session_id`、`verify_session_id`、`started_at`、`elapsed_seconds`、`threshold_seconds` | watchdog/core.py（NodeTimeoutRule，run 键领域事实而非 Alert 序列化） |

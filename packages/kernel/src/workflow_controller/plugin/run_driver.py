@@ -252,9 +252,9 @@ class KillProcesses(RunAction):
 
 @dataclass(frozen=True)
 class ReadArtifact(RunAction):
-    """读 run 工作目录下的产物文件，结果以 ArtifactRead 回投。"""
+    """读产物文件，结果以 ArtifactRead 回投；基准目录由发起方 context 决定。"""
 
-    path: str  # 相对 run.work_dir
+    path: str  # 相对发起方节点的作用域工作区；该节点无活动作用域时相对 run.work_dir
     field: str | None = None  # None = 整文件去空白；给定 = JSON 标量字段
     context: str | None = None
 
@@ -316,22 +316,6 @@ class PauseRun(RunAction):
                 f"PauseRun.reason 需为 {sorted(_PAUSE_RUN_REASONS)} 之一"
                 f"（manual 保留给手动暂停的受理回执）：{self.reason!r}"
             )
-
-
-@dataclass(frozen=True)
-class SetRunLabel(RunAction):
-    """改 run 的可读标签。"""
-
-    label: str
-
-
-@dataclass(frozen=True)
-class AdoptSession(RunAction):
-    """把既有 session 收编为本 run 成员。"""
-
-    session_id: str
-    role: str
-    context: str | None = None
 
 
 START_LIKE_ACTIONS = (StartSession, RestartSession)
@@ -450,6 +434,43 @@ class OpRequest(RunNotification):
     reply: Any = None
 
 
+@dataclass(frozen=True)
+class DispatchBarrierRequest(RunNotification):
+    """派发屏障请求：会话宿主发起，run 任务内执行核心动作后经 Future 回传。
+
+    kind 词面：side_effect（⑤ 写文件类/Bash 副作用前）| dispatch（① task
+    创建前）。data 为驱动层规整后的 CC 风格 payload（tool_name/tool_input/
+    tool_use_id/native 会话与消息标识）；reply 为 asyncio.Future，结果为
+    驱动层屏障结果（放行 + 子工作区 cwd / 拒绝）。
+    """
+
+    kind: str
+    session_id: str
+    runtime: str
+    context: str | None = None
+    data: Mapping[str, Any] = field(default_factory=dict)
+    reply: Any = None
+    # 子代理工作区声明：writer（默认）| reader（detached 只读快照）
+    workspace: str = "writer"
+    # 子代理来源：任一非空即子代理自身的调用（父工具调用号 / 子代理标识），缺省为空
+    parent_tool_use_id: str = ""
+    agent_id: str = ""
+
+
+@dataclass(frozen=True)
+class SubagentResultRequest(RunNotification):
+    """子代理结果交付前的收尾请求：会话宿主发起，run 任务内执行后经 Future 回传。
+
+    data 为驱动层规整后的子代理停止 payload（agent_id）；reply 为
+    asyncio.Future，收尾链结束即回填——没有决策面，钩子只等它完成。
+    """
+
+    session_id: str
+    context: str | None = None
+    data: Mapping[str, Any] = field(default_factory=dict)
+    reply: Any = None
+
+
 # ── 协议 ──────────────────────────────────────────────────────────
 
 
@@ -521,4 +542,16 @@ class RunDriverFactory(Protocol):
         self, run: RunRecord, snapshot: Mapping[str, Any], sessions: Sequence[RunSessionInfo]
     ) -> RunDriver:
         """从快照恢复；快照不可解析时抛错、run 标 failed(unrecoverable)。"""
+        ...
+
+
+class RunDriverReloader(Protocol):
+    """可选扩展：工厂侧重读当前程序定义（I/O 侧）并翻译为换装 payload。
+
+    payload 不透明（协调器只透传），经 reload_definition 驱动 op 在 run 任务
+    内完成换装；翻译/校验失败抛错，run 保持原定义原状态。
+    """
+
+    def reload_definition(self, run: RunRecord, driver: RunDriver, source: Path) -> Any:
+        """重读工作流源文件并翻译；driver 为协调器在册实例（只读快照可用）。"""
         ...

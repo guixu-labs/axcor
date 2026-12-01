@@ -17,6 +17,8 @@ jobs:
       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
     # Fixture 13 调用 5 次，单模型最坏约 25min（见 BASELINE.md「CI 并行配置」）。
+    # traceback 冒烟：真实模型 3 例，每例 run 等待上界 900s，最坏约 45min；
+    # 离线 7 例只走 loopback，约 1 分钟。
     # 多模型并行共用限流预算，保留 240min。
     timeout-minutes: 240
     # Configure required reviewers before adding the model token to this environment.
@@ -68,12 +70,15 @@ jobs:
           trap 'dump_partial_logs; exit 143' TERM
           trap 'rm -rf -- "$logs_dir"' EXIT
           pids=()
-          # 固定 fixture 13 的 pytest 节点：合并队列执行 base+PR 合并代码，
+          # 只跑固定的 fixture 13 pytest 节点与 traceback 冒烟目录：合并队列执行 base+PR 合并代码，
           # 不能按 marker 全仓选择测试，否则 fork PR 可在别处新增打标测试窃取实模凭证。
+          # 冒烟目录里真实模型用例需要实模凭证，离线用例只走 loopback、不需要凭证，
+          # 两类同打 live_llm 标记，随每个模型一并执行。
           for index in "${!models[@]}"; do
             ANTHROPIC_MODEL="${models[$index]}" \
               uv run --locked pytest -q --live \
                 'packages/kernel/kernel_tests/regression/reviewer/test_reviewer_replay.py::test_reviewer_replay[13_stop_external_blocker_required_item]' \
+                packages/kernel/kernel_tests/regression/traceback_live/ \
               > "$logs_dir/$index.log" 2>&1 &
             pids+=("$!")
           done

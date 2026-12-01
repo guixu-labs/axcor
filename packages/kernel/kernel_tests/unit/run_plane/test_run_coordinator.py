@@ -592,20 +592,26 @@ class TestDriverGuards:
         await h.await_terminal(slow_b, timeout_s=10.0)
 
     async def test_unsupported_action_fails_run(self, tmp_path):
-        from workflow_controller.plugin.run_driver import SetRunLabel
+        from dataclasses import dataclass
+
+        from workflow_controller.plugin.run_driver import RunAction
+
+        @dataclass(frozen=True)
+        class OddAction(RunAction):
+            """协调器未实现的驱动动作。"""
 
         class OddDriver(FakeDriver):
             def decide(self, world, notifications):
                 if self.rounds == 0:
                     self.rounds += 1
-                    return [SetRunLabel(label="x")]
+                    return [OddAction()]
                 return super().decide(world, notifications)
 
         h = Harness(tmp_path, FakeFactory("odd@1", OddDriver()))
         run_id = await h.start("odd@1")
         status = await h.await_terminal(run_id)
         run = await h.store.get(run_id)
-        assert status == "failed" and "SetRunLabel" in run.error
+        assert status == "failed" and "OddAction" in run.error
 
 
 # ── 应答通道与投影 ────────────────────────────────────────────────
@@ -697,6 +703,12 @@ class TestOpChannel:
         )  # CancelTimer 已派发
         assert emitted == ["projection_updated"]  # 事件照派发
         assert h.so.started == []  # 读路径不出生成员
+        # 驱动 run 键事件同流总线分发（只分发不落库）：watchdog 等订阅者的事实源
+        assert len(h.bus.ephemeral) == 1
+        relayed = h.bus.ephemeral[0]
+        assert relayed.event_type == "projection_updated"
+        assert relayed.run_id == run_id
+        assert relayed.session_id == ""
 
     async def test_late_op_settle_leaves_trace(self, tmp_path, caplog, monkeypatch):
         """回执晚于调用方等待上界：留痕「结果未送达」，不得静默丢弃。"""

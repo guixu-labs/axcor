@@ -151,19 +151,11 @@ def _limit_rotation_args(event: Event) -> tuple[str, datetime | None, str]:
     return scope, reset_at, str(signal.get("source") or "")
 
 
-def _preset_resume_session(
-    session: Session,
-    resume_native_session_id: str | None,
-    initial_current_iteration: int | None,
-) -> None:
-    """激活前预设 resume 位与迭代计数（首轮 query 恢复种子会话）。"""
+def _preset_resume_session(session: Session, resume_native_session_id: str | None) -> None:
+    """激活前预设 resume 位（首轮 query 恢复种子会话）。"""
     if resume_native_session_id:
         session.native_session_id = resume_native_session_id
         session.mark_resume_next()
-    if initial_current_iteration is not None:
-        # Transparent replay: align iteration counter with origin's checkpoint
-        # so Jinja {{ iteration }} matches the LLM's self-perceived progress.
-        session.current_iteration = int(initial_current_iteration)
 
 
 def _resolve_evaluator(
@@ -318,32 +310,6 @@ def _build_run_attached_event(session_id: str, run_id: str) -> Event:
         iteration=0,
         event_type=EventType.LOG_AUTO,
         data={"action": "run_attached", "run_id": run_id},
-    )
-
-
-def _build_session_end_event(session_id: str, end_state: str) -> Event:
-    return Event.create(
-        session_id=session_id,
-        iteration=0,
-        event_type=EventType.LOG_AUTO,
-        data={"action": "session_ended", "state": end_state},
-    )
-
-
-def _build_session_failed_event(
-    session_id: str,
-    reason: str,
-    traceback_text: str,
-) -> Event:
-    return Event.create(
-        session_id=session_id,
-        iteration=0,
-        event_type=EventType.LOG_AUTO,
-        data={
-            "action": "session_failed",
-            "reason": reason[:400],
-            "traceback": traceback_text[:2000] if traceback_text else "",
-        },
     )
 
 

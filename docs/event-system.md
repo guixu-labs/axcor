@@ -43,7 +43,7 @@ class Event:
 | | `STEP_FINISH` | step/turn 结果（含 usage）| driver | auth_rotator、breather（抽 usage）、reviewer |
 | | `ERROR` | 错误（**可观测日志**）| driver | 前端展示；LimitDetector 不消费（限流信号已由 driver 翻成 `RATE_LIMIT`，ERROR 不再承载轮换决策）|
 | | `RATE_LIMIT` | **driver 无关的归一化限流事件**（`data.limit_signal={kind,scope,reset_at,utilization,source}` + `data.raw` 原生负载）| 四路 driver（claude_cli 结构化 `rate_limit_info` / claude_sdk 异常文本正则 / opencode error dict `statusCode` / codex_cli 错误文本）| LimitDetector（on_rate_limit / on_limit_detected / on_quota_warning）|
-| **子代理** | `SUBAGENT_START` | 子代理启动 | orchestrator | watchdog、agent_traceback（**可被拦截**——冻文件态快照，阻塞串行）、前端 |
+| **子代理** | `SUBAGENT_START` | 子代理启动 | orchestrator | watchdog、前端 |
 | | `SUBAGENT_PROGRESS` | 子代理增量消息流（opencode 轮询、claude 暂未支持）| orchestrator | watchdog、前端 |
 | | `SUBAGENT_STOP` | 子代理结束（含 token/content/messages）| orchestrator | watchdog、breather（handoff 检查时机）、前端 |
 | | `PROMPT_OVERLAY_REGISTERED` | 用户注册 prompt overlay（per-subagent-type 或 global）| session_api（`bus.emit`，回流总线）| 审计追踪 + 可 `bus.observe` 订阅；overlay 注册表状态**同步写**（不进 observer，保「注册→下一轮生效」契约，见重构设计附录 C.5）|
@@ -53,7 +53,7 @@ class Event:
 | | `"iteration_boundary"` | loop iteration 边界门禁 | orchestrator（`_run_iteration_boundary_gates`） | 插件 `bus.intercept("iteration_boundary", ...)`（staged_pipeline/breather）+ reviewer 拦截器，inline 返回 InterceptResult |
 | | `"gate_question"` | opencode per-query MCP gate 触发的问答 | orchestrator（`_resolve_gate_question`） | reviewer 拦截器（auto→reviewer AUQ / manual→人工队列），inline 返回 InterceptResult |
 | | `"session_complete"` | session loop 跑完（`loop_status=no`+完成 stop_reason）| orchestrator（loop 回调）| 插件 `bus.observe("session_complete", ...)`（fire-and-forget，终态快照/清理）|
-| | `"session_delete"` | session 被删除（核心表清完之后）| orchestrator（`SessionAPI.delete`）| 插件 `bus.intercept("session_delete", ...)`（**inline 拦截器**，sync 清理如 rmtree fork_root）|
+| | `"session_delete"` | session 被删除（核心表清完之后）| orchestrator（`SessionAPI.delete`）| 插件 `bus.intercept("session_delete", ...)`（**inline 拦截器**，sync 清理如 provenance store 按会话脱敏）|
 | **系统日志** | `LOG_AUTO` | orchestrator 自动审计（session 启停、hook 决策）| orchestrator | 前端展示 |
 | | `LOG_QUERY` | loop prompt 渲染 | loop engine | 前端展示 |
 | | `LOG_EVAL` | evaluator 结果 | loop engine | 前端展示 |
@@ -156,7 +156,7 @@ EventBus 内部是 **拦截器链（inline）+ 观察者队列（async）** 的�
   - **拦截器通道**：控制事件（`stop_requested`/`pre_tool_use`/`iteration_boundary`/`gate_question`/`session_delete`/`SUBAGENT_START`）走 `emit()` 时的 **inline 链**，按 priority 降序逐个 await，首个返回非 `pass` 的 `InterceptResult` 即短路，`emit()` 把它返回给调用方。用于"可否决"的决策点，**同步阻塞调用方**——决策结果要回流给 driver/loop（如 stop hook 的 allow/deny）。
   - **观察者通道**：观察事件（TOOL_RESULT/SUBAGENT_{START,PROGRESS,STOP}/ITERATION_START/RATE_LIMIT/LOG_* 等）走 `asyncio.Queue` + 单后台 task `_process_observers` **串行派发**。观察者只读不决、不影响控制流，故**异步、不阻塞 emit**。
 - **`emit()` 的三步**（`event_bus.py:98`）：(1) `store_router.store` 持久化 → (2) `_run_interceptors` 跑拦截器链（inline，可能返回 `InterceptResult`）→ (3) 事件入 `_observer_queue`。故观察者拿到的事件一定已落盘且拦截器已跑完。
-- **类型化订阅**：`observe(event_type, handler)` 按 event_type 字符串键登记（`EventType` 取 `.value`，控制事件直接用字符串）；**无 catch-all `subscribe`**——需要全量订阅用 `observe_all(handler)`（`"*"` 键）。旧 EventBridge 的 `subscribe(callback)` 已移除。
+- **类型化订阅**：`observe(event_type, handler)` 按 event_type 字符串键登记（`EventType` 取 `.value`，控制事件直接用字符串）；**无 catch-all `subscribe`**——需要全量订阅用 `observe("*", handler)`。旧 EventBridge 的 `subscribe(callback)` 已移除。
 - **拦截器 priority**：`intercept(event_type, handler, *, priority=0)`，priority 大者先跑。插件拦截器 priority=10、reviewer 拦截器 priority=0——插件优先于 reviewer。
 - **无 unsubscribe**：`observe`/`intercept` 只 append，无移除 API。插件卸载后回调留在列表里，但回调内部检查 `_orchestrator is None` 后早返回，不会崩溃。
 - **不 flush 观察者队列**：`stop()` 直接 cancel `_process_observers` task，队列里残留事件丢弃。
@@ -208,8 +208,7 @@ EventBus 内部是 **拦截器链（inline）+ 观察者队列（async）** 的�
 | `pre_tool_use` | reviewer（:1285）+ 插件 | 0 / 插件 10 | AskUserQuestion 拦截决策 |
 | `iteration_boundary` | reviewer（:1290）+ 插件（staged_pipeline/breather） | 0 / 插件 10 | loop 边界门禁 |
 | `gate_question` | reviewer（:1295） | 0 | opencode MCP gate 问答：auto→reviewer AUQ、manual→人工队列 |
-| `session_delete` | 插件（agent_traceback） | 插件 10 | inline sync 清理（rmtree fork_root 等） |
-| `SUBAGENT_START` | 插件（agent_traceback） | 插件 10 | 冻文件态快照、阻塞串行 |
+| `session_delete` | 插件（file_provenance） | 插件 10 | inline sync 清理（provenance store 按会话脱敏） |
 
 **为什么拦截器与两类观察者采用不同投递方式**：拦截器要回流决策结果给调用方（`_decide_stop` 拿 InterceptResult 决定 allow/deny 并回 driver），因此 inline 执行并允许短路。普通 `observe` 观察者只读、不影响控制流，放后台队列让 `emit()` 尽快返回，避免 worker loop 被慢观察者拖住；`observe_awaited` 也只读、没有控制权，但用于发布者返回前必须完成的副作用，因此在 interceptor 之后 inline 串行执行。两类 observer 都先执行事件类型对应的 handler，再执行 `"*"` 通配 handler。持久化先于所有派发，观察者不需要自己再查库确认事件已落盘。普通观察者的代价是有队列调度延迟（通常 <1ms）；awaited observer 的代价是其耗时直接增加到 `emit()` 延迟。
 
@@ -219,14 +218,11 @@ EventBus 内部是 **拦截器链（inline）+ 观察者队列（async）** 的�
 |------|----|------|
 | `emit(event)` | — | **主入口**：store 持久化 → 跑拦截器链 → 跑 awaited observer → 入普通观察者队列；返回 `InterceptResult \| None`（仅控制事件非空） |
 | `observe(event_type, handler)` | — | 普通观察者类型化订阅：append 到 `_observers[type_key]` |
-| `observe_all(handler)` | — | 普通观察者通配订阅：append 到 `_observers["*"]`，收到所有事件 |
 | `observe_awaited(event_type, handler)` | — | awaited observer 类型化订阅：append 到 `_awaited_observers[type_key]` |
 | `observe_all_awaited(handler)` | — | awaited observer 通配订阅：append 到 `_awaited_observers["*"]`，在 `emit()` 返回前收到所有事件 |
-| `detach_observer(event_type, handler)` | — | 移除指定类型（包括 `"*"`）的普通观察者 |
 | `detach_awaited_observer(event_type, handler)` | — | 移除指定类型（包括 `"*"`）的 awaited observer |
 | `intercept(event_type, handler, *, priority=0)` | — | 拦截器订阅：append 到 `_interceptors[type_key]` 并按 priority 降序排序 |
 | `detach_interceptor(event_type, handler)` | — | 移除指定类型的拦截器 |
-| `register_type(td)` | — | 注册自定义事件类型到 `EventTypeRegistry`（内置类型已预注册） |
 | `start()` | — | 创建 `_process_observers` task（仅普通观察者派发） |
 | `stop()` | — | cancel processor task——**不 flush 队列，残留普通观察者事件丢弃** |
 
@@ -432,7 +428,7 @@ opencode 的 task 工具在一个已完成 tool_use 事件里（call + result �
 
 - **breather**（`plugin.py`）：`_on_context_event` 只关心 `SUBAGENT_STOP`——subagent 返回点是 handoff 检查时机。在 `_register_observers` 里通过 `bus.observe(SUBAGENT_STOP)` 注册。
 - **breather**（`plugin.py`）：`_on_notify_skill_hook` 查 `TOOL_RESULT` 的 `tool_name` 匹配 `notify_skill`；工具事件对齐后（§1.3）三路 driver + HookServer 均命中（此前仅 CLI/HTTP hook）。在 `_register_observers` 里通过 `bus.observe(TOOL_RESULT)` 注册（`notify_skill` 配置时）。
-- **agent_traceback / staged_pipeline**：不 observe bus；拦截器/观察者一律在 `_register_interceptors` / `_register_observers`（由 `install` 默认 body 派发）里 `ctx.bus.intercept(...)` / `ctx.bus.observe(...)` 自注册到 `EventBus`。
+- **staged_pipeline**：不 observe bus；拦截器/观察者一律在 `_register_interceptors` / `_register_observers`（由 `install` 默认 body 派发）里 `ctx.bus.intercept(...)` / `ctx.bus.observe(...)` 自注册到 `EventBus`。
 
 ### 5.3 SSE 推送
 

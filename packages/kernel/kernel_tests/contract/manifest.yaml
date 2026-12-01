@@ -121,6 +121,7 @@ fault_event_types:
   - fault.subagent_timeout
   - fault.file_stall
   - fault.keyword_detected
+  - fault.node_timeout
 
 # 事件行与 payload 的顶层字段
 event_payload_fields:
@@ -142,4 +143,8 @@ event_payload_fields:
     note: 另按宿主装配期注入的领域配置段动态追加键
   fault_alert:
     source: watchdog/state.py（Alert.to_dict）
-    fields: [alert_id, rule, severity, session_id, message, agent_id, agent_type, started_at, elapsed_seconds, threshold_seconds, file_path, stall_count, keyword, timestamp]
+    fields: [alert_id, rule, severity, session_id, message, agent_id, agent_type, run_id, node_id, started_at, elapsed_seconds, threshold_seconds, file_path, stall_count, keyword, timestamp]
+    note: run_id / node_id 为事件打戳与 graph 成员 context 解析所得，可得范围外为空串
+  fault_node_timeout:
+    source: watchdog/core.py（NodeTimeoutRule，run 键领域事实而非 Alert 序列化）
+    fields: [rule, run_id, node_id, gen, attempt, session_id, verify_session_id, started_at, elapsed_seconds, threshold_seconds]

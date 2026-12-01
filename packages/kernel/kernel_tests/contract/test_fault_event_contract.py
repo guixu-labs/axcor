@@ -16,13 +16,18 @@
 
 from __future__ import annotations
 
-from workflow_controller.watchdog.core import FileStallRule, KeywordRule, SubagentTimeoutRule
+from workflow_controller.watchdog.core import (
+    FileStallRule,
+    KeywordRule,
+    NodeTimeoutRule,
+    SubagentTimeoutRule,
+)
 from workflow_controller.watchdog.fault import fault_event_type
 from workflow_controller.watchdog.state import Alert, Severity, make_alert_id
 
 from .manifest import event_payload_fields, fault_event_types
 
-_RULES = (SubagentTimeoutRule, FileStallRule, KeywordRule)
+_RULES = (SubagentTimeoutRule, FileStallRule, KeywordRule, NodeTimeoutRule)
 
 
 def test_fault_vocabulary_matches_manifest() -> None:

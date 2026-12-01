@@ -75,13 +75,6 @@ class SessionState(Enum):
     # and worker --resume. See design.md §11.
 
 
-# New design: simplified states (will replace SessionState in future)
-# For now, keep both for backward compatibility
-class SessionStateNew(Enum):
-    IDLE = "idle"
-    RUNNING = "running"
-
-
 class Session:
     def __init__(
         self,
@@ -164,9 +157,8 @@ class Session:
         self.birth_handoff_doc: str | None = None
         self.result: str = "fail"
 
-        # Per-plugin metadata (e.g. agent_traceback's birth_traceback: origin
-        # session/checkpoint for fork tracking). Generic dict — plugins own
-        # their sub-keys; the session model is agnostic.
+        # Capability metadata (e.g. graph's node_id lineage). Generic dict —
+        # capability owners manage their sub-keys; the session model is agnostic.
         self.plugin_metadata: dict[str, dict[str, Any]] = {}
 
         # staged_pipeline per-stage review channel
@@ -300,6 +292,9 @@ class Session:
                 cwd=self.config.cwd if self.config.cwd else None,
                 max_turns=self.config.max_turns if self.config.max_turns else None,
                 allowed_tools=list(self.config.allowed_tools) if self.config.allowed_tools else [],
+                disallowed_tools=(
+                    list(self.config.disallowed_tools) if self.config.disallowed_tools else []
+                ),
                 env=sdk_env,
                 hooks=self._driver_hooks,
                 system_prompt=self.config.system_prompt,
@@ -558,9 +553,9 @@ class Session:
             else {}
         )
         model = resolve_query_model(self.config, sdk_env)
-        # Per-session env_overrides（traceback 重放注入 XDG_DATA_HOME 等）覆盖 auth_rotator
-        # 的 env：env_overrides 是会话级显式配置，应当赢。traceback 的 env_overrides 只含
-        # XDG_DATA_HOME 等 isolation key，不与 auth_rotator 的 API key 冲突。
+        # Per-session env_overrides（恢复会话注入 CLAUDE_CONFIG_DIR 等）覆盖 auth_rotator
+        # 的 env：env_overrides 是会话级显式配置，应当赢。恢复会话的 env_overrides 只含
+        # 配置目录定位 key，不与 auth_rotator 的 API key 冲突。
         env_overrides = getattr(self.config, "env_overrides", None) or {}
         if env_overrides:
             sdk_env = {**sdk_env, **env_overrides}
