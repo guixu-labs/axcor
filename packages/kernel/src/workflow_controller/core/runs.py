@@ -48,6 +48,10 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 
+from workflow_controller.core.checkpoints import (
+    IDX_SCOPE_CHECKPOINTS_SCOPE_DDL,
+    SCOPE_CHECKPOINTS_DDL,
+)
 from workflow_controller.core.status_maps import (
     NON_TERMINAL_STATUSES,
     TERMINAL_STATUSES,
@@ -98,14 +102,16 @@ def _coerce_enum(value: str, enum_cls: type[StrEnum]) -> str:
 # events.db user_version 阶梯当前档（唯一写者 = RunStore）：
 # v1 = runs 族建表；v2 = events 重建（维度列/持久主键）+ run_events + runs 扩删列；
 # v3 = 驱动状态两表（最新快照 + append-only 历史）；
-# v4 = run_driver_state 增终态投影列（/state 降级读源）。
-SCHEMA_VERSION = 4
+# v4 = run_driver_state 增终态投影列（/state 降级读源）；
+# v5 = 作用域检查点记录表（与遗留插件的旧检查点表并存，互不相扰）。
+SCHEMA_VERSION = 5
 
 # 档位特征列：判定库 schema 是否齐备（幂等位探针）。
 _V1_RUNS_FEATURES = ("kind", "work_dir", "reopened_at")
 _V2_RUNS_FEATURES = ("pause_reason", "max_parallel")
 _V3_TABLES = ("run_driver_state", "run_driver_snapshots")
 _V4_RDS_FEATURES = ("projection",)
+_V5_TABLES = ("scope_checkpoints",)
 # v2 撤销的预算两列（run 级预算不实现）
 _RETIRED_RUNS_COLUMNS = ("max_budget_usd", "spent_usd")
 _V1_SESSIONS_ADDITIONS = (
@@ -350,6 +356,7 @@ class RunStore:
         }
         v3_ok = set(_V3_TABLES) <= tables
         v4_ok = set(_V4_RDS_FEATURES) <= _table_columns(conn, "run_driver_state")
+        v5_ok = set(_V5_TABLES) <= tables
         version = conn.execute("PRAGMA user_version").fetchone()[0]
         return (
             runs_ok
@@ -358,6 +365,7 @@ class RunStore:
             and roster_ok
             and v3_ok
             and v4_ok
+            and v5_ok
             and version >= SCHEMA_VERSION
         )
 
@@ -674,6 +682,8 @@ class RunStore:
                 conn.execute("ALTER TABLE run_driver_state ADD COLUMN projection TEXT")
             conn.execute(RUN_DRIVER_SNAPSHOTS_DDL)
             conn.execute(IDX_RDS_HIST_DDL)
+            conn.execute(SCOPE_CHECKPOINTS_DDL)
+            conn.execute(IDX_SCOPE_CHECKPOINTS_SCOPE_DDL)
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             conn.execute("COMMIT")
         except BaseException:
