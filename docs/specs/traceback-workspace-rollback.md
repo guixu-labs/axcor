@@ -4,7 +4,7 @@ title: "traceback 工作区隔离与统一回滚技术规格（git worktree 写�
 status: Frozen
 owner: "chenyangwang"
 created: 2026-11-23
-updated: 2026-11-30
+updated: 2026-12-02
 related_adrs:
   - docs/adr/0001-worktree-scope-tree-unified-rollback.md
 related_specs:
@@ -470,6 +470,8 @@ overlap ≠ ∅ 且 git_merge → 对 overlap 路径做三方合并（git merge-
     合并干净 → 合并结果随集成树一并提交 → 发布 → 解冻
     合并冲突 → fault.workspace_conflict（集成不发生）
 ```
+
+父或写者工作区在暂存后以索引与当前提交的差异为准。若外层仓只报告嵌套仓内部有未跟踪文件，嵌套仓的提交引用保持原值，索引无差异时直接沿用当前提交。若有已暂存的变更，则照常提交。该无操作判定与回退路径的「根检出干净」闸门（`root_status_clean`）存在已知分歧：闸门在回退受理时仍以 `git status --porcelain` 核对根工作区，同一状态（仅嵌套仓内部未跟踪文件）在回退视角下仍是脏的、照旧被拒；此类文件不构成可经集成落账的内容，该拒绝属既有严格性，本段的无操作判定不放宽它。
 
 同一公式覆盖三个冲突来源：并行子代理互撞（parent_paths 含先到者已合入的 diff）；父后台写入与子代理撞（闸门内落账的父写入）；Graph 并行节点撞（节点集成时 parent_paths = 建区时 root_integration_head 之后的集成线变化）。
 

@@ -375,7 +375,11 @@ class IntegrationCoordinator:
         if not status.strip():
             return (await self._run_target_git(target, ["rev-parse", "HEAD"])).strip()
         await self._run_target_git(target, ["add", "-A", "--force", "--", *restriction])
-        await self._run_target_git(target, ["commit", "--quiet", "--message", message])
+        staged = await self._run_target_git(
+            target, ["diff", "--cached", "--name-only", "--ignore-submodules=none", "-z"]
+        )
+        if staged:
+            await self._run_target_git(target, ["commit", "--quiet", "--message", message])
         return (await self._run_target_git(target, ["rev-parse", "HEAD"])).strip()
 
     async def release_worktree(self, workspace_path: Path) -> None:
