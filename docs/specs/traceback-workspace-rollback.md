@@ -18,6 +18,8 @@ related_plans:
 > 本规格是 [ADR-0001](../adr/0001-worktree-scope-tree-unified-rollback.md) 的协议全文，已于 2026-11-24 冻结（S0a 三轮评审落档）；修改须先走设计评审。方案选型理由与被否决方案见 ADR，本文不重复。前置阅读：[RSI 在线时长修复闭环规格](rsi-online-repair-loop.md)；本文只定义闭环中「回滚」的文件态实现与归属模型。
 >
 > 2026-11-30 评审核对修订（决策见 ADR 补充决策 D17–D19）：暂停期推进节点回滚链与暂停态完成判据（§9.1、§9.4）、回执可核对字段（§9.4）、换序重放的一般情形与失败语义（§9.2.1）、运行中事件的检查点引用（§14）；措辞修正「集成线始终绿色」（§1.2、§6.1）与「重试优先复用工作区」（§6.1）。
+>
+> **落地范围（2026-12-02）**：本文描述 `traceback` 分支的完整终态；main 当前只落地**节点级回滚**。子代理级回滚（§9.3）、派发屏障与组仲裁（§10）、`agent_traceback` 插件退役（§13 第 4、5 条）暂不落地，相关条款保留为设计记录并逐处标注「main 暂不落地」。
 
 ## 1. 需求与术语
 
@@ -628,6 +630,8 @@ schema 已就绪：谱系判据的数据源 `integration_base_commit` 已冻结�
 
 ### 9.3 子代理级回滚（Graph 与单 session 共用）
 
+> main 暂不落地：子代理级回滚不进 main，本节保留为设计记录。
+
 ```mermaid
 sequenceDiagram
     participant API as 回滚 API（异步 op）
@@ -731,6 +735,8 @@ pending →（decide 推进，全量复核映射/代次/root epoch，任一目�
 **与单目标 op 的关系**：`rollback_node`/`rollback_integrated` 保留原语义与消费面；`rollback_nodes` 为新 op，targets 长度为 1 时与对应单目标链语义等价。rebuilding 收尾的「编排终态化」分支同时是对单目标链存量边（目标被失败传播置 skipped 后操作悬挂在 rebuilding）的对齐修复，单目标链同步受益。
 
 ## 10. 派发屏障：`before_subagent_dispatch`
+
+> main 暂不落地：派发屏障与组仲裁不进 main，本章保留为设计记录。
 
 ### 10.1 为什么现有拦截器不够
 
@@ -847,11 +853,11 @@ PREPARED(expected_old_head)          # 意图落盘：精确旧头、两层 epoc
 1. 回溯是通用执行语义：作用域、检查点、恢复由 `core/` 提供，随 traceback 开关生效。
 2. 核心与编排插件解耦：核心只认作用域；Graph 语义经不透明引用与通用动作/通知表达；架构门禁加双向规则。
 3. 迁移期插件经 PluginServices/SDK 端口调用核心能力（不 import `core`）；若端口暴露成本过高，插件保留内部实现至退役时一次性切换——不为迁移新增架构债务。
-4. **`agent_traceback` 插件在全部开发完成且测试通过后才退役删除**：退役前需先把对话恢复、文件预览、清理逻辑（reaper）迁移并回归通过；`file_provenance` 不在删除范围。
+4. **`agent_traceback` 插件在全部开发完成且测试通过后才退役删除**：退役前需先把对话恢复、文件预览、清理逻辑（reaper）迁移并回归通过；`file_provenance` 不在删除范围。（main 暂不落地：插件保留，snapshot 模式与子代理级对话恢复仍由插件提供。）
 
 允许「最坏情况重写」：模块整体搬运 + 公有 API 重建；与统一模型冲突时直接在 `core/restore` 重写。
 
-5. **快照代能力退役（2026-11-27 修订）**：SnapshotEngine 的快照模式、历史检查点兼容读取、快照代检查点重放与 `import-db`（外部 session db 文件重建）不再保留。旧 `checkpoints` 表的唯一在册写入方是 `import-db`（运行会话只写 `scope_checkpoints`），删除后读取与重放面只剩读取已退役插件时代的存量数据，且两仓均无调用方；上述能力连同其 CoreAPI 方法、工作区代检查点预览面与 fork 目录回收链一并删除。单 session 回溯只保留工作区模式（作用域树 + 子代理级回滚，§9.3）。
+5. **快照代能力退役（2026-11-27 修订）**：SnapshotEngine 的快照模式、历史检查点兼容读取、快照代检查点重放与 `import-db`（外部 session db 文件重建）不再保留。旧 `checkpoints` 表的唯一在册写入方是 `import-db`（运行会话只写 `scope_checkpoints`），删除后读取与重放面只剩读取已退役插件时代的存量数据，且两仓均无调用方；上述能力连同其 CoreAPI 方法、工作区代检查点预览面与 fork 目录回收链一并删除。单 session 回溯只保留工作区模式（作用域树 + 子代理级回滚，§9.3）。（main 暂不落地：`agent_traceback` 插件保留，snapshot 模式仍由插件提供。）
 
 ## 14. 与 RSI 闭环的衔接
 
