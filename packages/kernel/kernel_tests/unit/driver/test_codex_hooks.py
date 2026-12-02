@@ -77,7 +77,7 @@ def test_hook_config_writer_rejects_unknown_configuration(tmp_path):
 
 
 def test_make_driver_hooks_requires_effective_runtime_and_active_hook_server(
-    orchestrator,
+    orch,
     tmp_path,
     monkeypatch,
 ):
@@ -95,14 +95,14 @@ def test_make_driver_hooks_requires_effective_runtime_and_active_hook_server(
             cwd=str(project_dir),
         )
     )
-    getattr(orchestrator.pool, "_sessions")[session.id] = session
+    getattr(orch.pool, "_sessions")[session.id] = session
 
-    driver_hooks = orchestrator.make_driver_hooks(session.id)
+    driver_hooks = orch.make_driver_hooks(session.id)
     assert driver_hooks.runtime_hook_config_valid is None
     assert not (project_dir / ".codex" / "hooks.json").exists()
 
-    monkeypatch.setattr(orchestrator, "_hook_server", object())
-    driver_hooks = orchestrator.make_driver_hooks(session.id)
+    monkeypatch.setattr(orch, "_hook_server", object())
+    driver_hooks = orch.make_driver_hooks(session.id)
     assert driver_hooks.runtime_hook_config_valid is not None
     assert driver_hooks.runtime_hook_config_valid()
     assert (project_dir / ".codex" / "hooks.json").exists()

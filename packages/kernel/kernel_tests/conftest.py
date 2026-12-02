@@ -52,10 +52,6 @@ def orch(tmp_path: Path) -> Orchestrator:
     return Orchestrator(config=config, auth_rotator=auth_rotator)
 
 
-# Keep the fixture available under the variable names used by existing tests.
-orchestrator = orch
-
-
 @pytest.fixture
 def tmp_store(tmp_path: Path):
     from workflow_controller.store.event_store import EventStore

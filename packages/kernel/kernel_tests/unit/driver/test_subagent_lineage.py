@@ -39,7 +39,7 @@ async def test_late_parent_is_kept() -> None:
 
 
 @pytest.mark.asyncio
-async def test_codex_nested_thread_uses_parent_route(orchestrator, monkeypatch) -> None:
+async def test_codex_nested_thread_uses_parent_route(orch, monkeypatch) -> None:
     """Codex 嵌套线程的 start 和 stop 都路由到原会话。"""
     emitted = []
 
@@ -47,16 +47,16 @@ async def test_codex_nested_thread_uses_parent_route(orchestrator, monkeypatch) 
         """记录测试中的事件。"""
         emitted.append(event)
 
-    monkeypatch.setattr(orchestrator.bus, "emit", capture)
-    getattr(orchestrator, "_cli_to_workflow_controller_session")["codex-main"] = "session"
+    monkeypatch.setattr(orch.bus, "emit", capture)
+    getattr(orch, "_cli_to_workflow_controller_session")["codex-main"] = "session"
 
-    await getattr(orchestrator, "_handle_subagent_start_request")(
+    await getattr(orch, "_handle_subagent_start_request")(
         "codex-main", {"agent_id": "designer", "agent_type": "designer"}
     )
-    await getattr(orchestrator, "_handle_subagent_start_request")(
+    await getattr(orch, "_handle_subagent_start_request")(
         "designer", {"agent_id": "explore", "agent_type": "Explore"}
     )
-    await getattr(orchestrator, "_handle_subagent_stop_request")(
+    await getattr(orch, "_handle_subagent_stop_request")(
         "designer", {"agent_id": "explore", "agent_type": "Explore"}
     )
 
