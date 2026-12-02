@@ -4,7 +4,7 @@ title: "RSI 在线时长修复闭环规格"
 status: Frozen
 owner: "chenyangwang"
 created: 2026-11-23
-updated: 2026-11-30
+updated: 2026-12-02
 related_adrs:
   - docs/adr/0001-worktree-scope-tree-unified-rollback.md
 related_specs:
@@ -31,7 +31,8 @@ related_plans:
 | 术语 | 含义 |
 |---|---|
 | Run | 一次 OpsBot Graph 执行；一个 Run 可经历多次修复，每次回滚产生新的 Graph 代次 |
-| `fault.subagent_timeout` / `fault.node_timeout` | OpsBot watchdog 的子代理/节点累计超时事件（后者本次新增） |
+| `fault.subagent_timeout` | OpsBot watchdog 的子代理超时事件（既有 progress / stop 回调检查） |
+| 节点累计超时 | 适配器从 Run 事件流自算，阈值读工作流 yaml `timeouts:` 段 |
 | `budget.exceeded` | 适配器向 RSI 上报的拟新增监督信号（内存事件，不需要输入文件） |
 | `policy` 中断 | RSI 监督新增的停止原因类别，经原有 `resolveStopFamily()` 归入已有 F3 类进入诊断 |
 | 知识卡片 | 人工提供的先验知识 Markdown（构建与测试产物一致性），供诊断与修复 agent 引用 |
@@ -47,9 +48,9 @@ flowchart TD
     START(["开始"]) --> BOOT["新增启动脚本<br/>启动 OpsBot 后端，等待 API 就绪"]
     BOOT --> A["RSI 原有<br/>loop start 自动启动后台 worker"]
     A --> B["新增接入层<br/>通过 API 创建并启动 Graph 任务"]
-    B --> D["新增 OpsBot<br/>接通 session 前检查点与超时计时"]
+    B --> D["新增 OpsBot<br/>接通 session 前检查点"]
     D --> C["OpsBot 原有<br/>执行 Glacier Graph"]
-    C --> E[/"新增适配器<br/>observe_live：读取状态与事件"/]
+    C --> E[/"新增适配器<br/>observe_live：读取状态与事件，累计节点用时"/]
     E --> F{"新增 RSI<br/>收到任务超时信号？"}
 
     F -->|否| T{"RSI 原有监督<br/>本轮 Run 已结束？"}
@@ -161,10 +162,10 @@ OpsBot 连接与启动参数放在 `glacier-loop.yaml` 的产品运行参数中�
 
 执行方：RSI 原有 loop + 新增适配器 + OpsBot 运行 API。适配器通过 API 创建并启动 Graph 任务（不启动后端进程），输出 OpsBot Run ID。RSI 修复轮次与 Run ID 分别记录。开启 traceback 后，session 开始前打点由 Graph 协调（见 traceback 规格）。
 
-### 6.2 OpsBot 发现耗时超过阈值
+### 6.2 发现耗时超过阈值
 
-- 子代理开始时注册到期定时器，到期仍在运行就发出 `fault.subagent_timeout`；完成时取消。**无论是否持续输出日志，到期检查都执行**。
-- 新增节点累计超时规则，输出 `fault.node_timeout`：整图默认时限 + 单节点覆盖；从本代节点开始执行到验收结束累计计时；暂停不计时、续跑不清零、回滚到新代次重新计时、服务重启保留已用时间；同一代同一调用只报一次。
+- 子代理超时沿用既有 progress / stop 回调检查，发出 `fault.subagent_timeout`；静默卡死由 RSI 原有 `stall_ms` 检出。
+- 节点累计超时由适配器计算：以 `node_history` 的 running 起步 / 终态冻结、`graph_paused` 暂停不计时、更大 gen 重新计时；`run_events` 持久，重启天然保留；事实源要求见 §8.1。
 - RSI 原有 `stall_ms`（无新事件/数据增长）只作卡死兜底，不能承担持续有输出的慢任务检测；`run_wall_clock_ms` 仍管整轮时限。
 
 ### 6.3 超时事件触发 RSI 修复
@@ -175,7 +176,7 @@ sequenceDiagram
     participant A as 新增适配器
     participant S as RSI 在线监督
     participant D as RSI 原有诊断流程
-    O->>O: Watchdog 到期，持久化 fault 事件
+    A->>A: 累计节点用时到期（从事件流自算）
     S->>A: 原有 observe_live(state_dir, cursor)
     A->>O: 原有 GET /api/v1/runs/{id}/events
     O-->>A: 事件与 next_cursor
@@ -188,7 +189,7 @@ sequenceDiagram
     S->>D: 原有停止分流、Step.diagnose
 ```
 
-适配器把 `fault.subagent_timeout` / `fault.node_timeout` 映射为 `budget.exceeded`，保留 Run/节点/session/子代理身份、节点代次、原事件 ID（去重并过滤旧代次迟到告警）、开始时间/实际耗时/阈值。若 Run 事件流缺少某子会话的告警，补齐 OpsBot 的 Run 事件关联或走公开会话事件接口。
+适配器把 `fault.subagent_timeout` 与自算的节点超时同级映射为 `budget.exceeded`，保留 Run/节点/session/子代理身份、节点代次、开始时间/实际耗时/阈值，告警事件带原事件 ID（去重并过滤旧代次迟到告警）；Run 身份取事件行的 `run_id` 戳，节点身份经 `node_history` 的会话字段反查。若 Run 事件流缺少某子会话的告警，补齐 OpsBot 的 Run 事件关联或走公开会话事件接口。
 
 RSI 侧补三处（路径为 RSI 仓内相对路径）：
 
@@ -238,7 +239,7 @@ RSI 侧补三处（路径为 RSI 仓内相对路径）：
 
 其他长耗时环节（code-review、run-gate、GEIR 全量等）与内部子代理候选（STYLE/SUNSET 审查、PyTorch/CANN 研究）分析后未优先选择：或因果证据不足，或无法稳定复现。这不表示 `fix-findings` 已证实能稳定复现或节省全部历史耗时，节省量由实验测量。
 
-本例信号为 `fault.node_timeout`，恢复动作为节点级回滚，回退位置 = 该节点执行开始前。
+本例信号为节点累计超时（适配器自算，映射为 `budget.exceeded`），恢复动作为节点级回滚，回退位置 = 该节点执行开始前。
 
 ### 7.2 优化点与验证方式
 
@@ -268,9 +269,9 @@ RSI 侧补三处（路径为 RSI 仓内相对路径）：
 
 ### 8.1 OpsBot 需要补充的能力
 
-1. **子代理超时自动检查**：独立计时，无新事件也按时告警，完成后取消。
-2. **节点累计超时规则**：整图默认 + 单节点覆盖；暂停不计时、续跑不清零、回滚重新计时、重启保留；同代只报一次；与原有超时/重试协调，避免告警后工作流已被别的规则结束。
-3. **准确的超时告警**：含运行、节点、代次、会话、已用时间和时限，经公开接口提供。
+1. **子代理超时检查**：沿用既有 progress / stop 回调检查，完成后取消。
+2. **节点累计超时**：不在本仓；由适配器从 Run 事件流自算，阈值读工作流 yaml `timeouts:` 段。
+3. **事件完整性**：`node_history` 覆盖全部相位且 bash 节点派进程即发 running、携带 gen / attempt / session / timestamp；`graph_paused` 与图终态事件在场。
 4. **会话开始前检查点**：开启 traceback 后执行/验收会话开始前自动打点；未开启或无有效检查点时拒绝文件回滚。
 5. **统一的 Graph 回滚能力**：节点级与子代理级；失效范围 = 回滚目标及其 DAG 后代（验收失败回滚另含失败节点），已通过的其余并行分支保留；新会话属原 Graph 新代次；重复请求幂等，旧代事件不影响新代。详细语义见 traceback 规格。
 6. **在原 Graph 中加载修复并继续**：重读当前工作流定义、保留运行与产物；恢复失败时保持停止，不带半个现场继续。
@@ -315,7 +316,7 @@ RSI 侧补三处（路径为 RSI 仓内相对路径）：
 ## 10. 验收标准
 
 - [ ] 运行一次 `start_online.py` 即可启动完整闭环。
-- [ ] 超时后 RSI 收到 `budget.exceeded`，远端真实暂停，进入原生诊断。
+- [ ] 超时后 RSI 收到 `budget.exceeded`（节点累计超时由适配器自算），远端真实暂停，进入原生诊断。
 - [ ] 候选经 RSI 原有验证判定；未通过按预算重试，不自动重新诊断。
 - [ ] 候选通过后本地应用 patch、Graph 回滚并 resume；重复回滚幂等，旧代事件不影响新代。
 - [ ] fix-findings 端到端跑通，候选在同时限内完成原验收；整图完成后从头开始下一轮。

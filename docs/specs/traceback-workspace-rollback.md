@@ -4,7 +4,7 @@ title: "traceback 工作区隔离与统一回滚技术规格（git worktree 写�
 status: Frozen
 owner: "chenyangwang"
 created: 2026-11-23
-updated: 2026-11-30
+updated: 2026-12-02
 related_adrs:
   - docs/adr/0001-worktree-scope-tree-unified-rollback.md
 related_specs:
@@ -506,7 +506,7 @@ nodes:
 
 ### 8.4 与 RSI 闭环的衔接
 
-`fault.workspace_conflict` 与 `fault.scope_quiesce_failed` 进 watchdog 开放词表；RSI 适配器把它们与 `fault.node_timeout` 同级映射为停止信号；诊断证据里的 merge-path diff 即「谁改了什么」。
+`fault.workspace_conflict` 与 `fault.scope_quiesce_failed` 进 watchdog 开放词表；RSI 适配器把它们与超时信号同级映射为停止信号（节点超时信号由适配器自算）；诊断证据里的 merge-path diff 即「谁改了什么」。
 
 ## 9. 回滚语义：统一异步确认链
 
