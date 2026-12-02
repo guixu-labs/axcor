@@ -179,11 +179,13 @@ async def test_delete_key_returns_conflict_for_running_session() -> None:
     assert conflict.value.status_code == 409
 
 
-async def test_delete_key_returns_conflict_for_running_session_index_shift() -> None:
-    """活跃会话引用更高索引：删除低位使其下移，同样 409。"""
+@pytest.mark.parametrize("state", [SessionState.RUNNING, SessionState.IDLE])
+async def test_delete_key_returns_conflict_for_active_session_index_shift(state) -> None:
+    """运行中或等待首轮查询的会话都会保护已绑定的索引。"""
     session = SimpleNamespace(
         id="s1",
-        state=SessionState.RUNNING,
+        state=state,
+        loop_status="yes",
         config=SimpleNamespace(provider_index=1, reviewer=None),
     )
     with pytest.raises(HTTPException) as conflict:
@@ -309,7 +311,8 @@ def test_subscription_can_be_tested_and_saved_over_http_without_a_key() -> None:
     assert rotator.candidate_type == "chatgpt_subscription"
     assert rotator.saved_keys is None
 
-    entries = [{"key": "api-key", "runtime": "claude_sdk"}, subscription]
+    api_provider = {"type": "api_key", "key": "api-key", "runtime": "claude_sdk"}
+    entries = [api_provider, subscription]
     saved = client.post("/api/v1/auth/keys", json={"keys": entries})
     assert saved.status_code == 200
     assert rotator.saved_keys == entries

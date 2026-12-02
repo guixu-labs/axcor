@@ -138,7 +138,8 @@ A Codex worker runtime
 - 查询和限流处理直接比较当前 provider 的订阅绑定与会话记录的 home。运行时能力由启动校验和 Driver 查询入口约束。
 - 首版交付内核 Headless 与 HTTP。`workflow-controller run --provider-index <index>` 和 HTTP 会话启动的 `provider_index` 提供显式绑定。上线验收使用目标 Codex CLI 实测登录、额度、重启续跑、双模式并行、Stop、Ask、子代理进度与 hook 信任；控制台随后使用相同 HTTP 合约。
 - 订阅 Worker 推理失败时保留 Codex 错误和 failed 终态，Headless 收到终态后退出。续跑保留原目录归属，FRESH 重启先验证新绑定，成功后清除旧原生会话并按新绑定记录归属。
-- 全局设置写入前拒绝改变活跃或暂停 Worker 与 Reviewer 正在引用的 provider 槽位。异步探测只将结果写回仍匹配原身份和配置的条目，避免旧 catalog 写入订阅条目。
+- 全局设置写入和删除 provider 前，拒绝改变或移位正在启动、运行或暂停的 Worker 与 Reviewer 所引用的槽位。异步探测只将结果写回仍匹配原身份和配置的条目，避免旧 catalog 写入订阅条目。
+- Breather 回退探测订阅会话上下文时，将当前模型、工作目录、环境和订阅绑定传给 Driver 的 `query_for_worker_probe()`，用返回的用量事件计算上下文占用，沿用原有超时和进程清理。
 - 订阅会话启动或恢复时，在写入项目 hooks 后，用同一个 Codex CLI、工作目录和订阅环境通过 stdio app-server 调用 `hooks/list`。只有项目对应的受管 hook 均启用且受信任才激活会话。模型探测和普通推理轮次省略这次信任检查。系统与用户的 hook 信任配置由 Codex 管理。
 
 ## 6. 控制面（B / C / D）

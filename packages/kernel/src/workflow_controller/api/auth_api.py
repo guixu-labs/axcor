@@ -42,10 +42,8 @@ def _provider_shift_block_ids(pool: Any, provider_index: int, provider_count: in
     return _find_blocking_session_ids(pool, set(range(provider_index, provider_count)))
 
 
-def _find_blocking_session_ids(
-    pool: Any, changed_slots: set[int], *, include_starting: bool = False
-) -> list[str]:
-    """Find active or paused sessions bound to changed provider slots."""
+def _find_blocking_session_ids(pool: Any, changed_slots: set[int]) -> list[str]:
+    """Find starting, active or paused sessions bound to changed provider slots."""
     from workflow_controller.session.session import SessionState
 
     active_states = {
@@ -75,7 +73,7 @@ def _find_blocking_session_ids(
         if (
             session.state not in active_states
             and not getattr(session, "pause_requested", False)
-            and not (include_starting and getattr(session, "loop_status", None) == "yes")
+            and getattr(session, "loop_status", None) != "yes"
         ):
             continue
         config = session.config
@@ -282,11 +280,7 @@ class AuthAPI:
         keys = settings.get("api_keys")
         if keys is not None:
             changed = set(rotator.find_changed_provider_slots(keys))
-            blocked = (
-                _find_blocking_session_ids(self._orch.pool, changed, include_starting=True)
-                if changed
-                else []
-            )
+            blocked = _find_blocking_session_ids(self._orch.pool, changed) if changed else []
             if blocked:
                 raise ProviderInUseError(
                     f"以下会话正在使用变更的供应商：{', '.join(blocked)}。请先停止后再修改。"

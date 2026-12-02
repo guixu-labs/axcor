@@ -138,14 +138,15 @@ class ContextTracker:
         # context_usage 不带窗口，先到先记，收尾的 step_finish 自带
         # modelUsage 会覆盖，与 loop 边界同分母。
         window_hint: int | None = None
-        async for event in driver.query(
-            prompt="hi",
-            max_turns=1,
-            env=driver_env,
-            cwd=config.cwd,
-            model=model,
-            **({"provider_binding": binding} if binding is not None else {}),
-        ):
+        if binding is not None:
+            events = driver.query_for_worker_probe(
+                "hi", model=model, cwd=config.cwd, env=driver_env, provider_binding=binding
+            )
+        else:
+            events = driver.query(
+                prompt="hi", max_turns=1, env=driver_env, cwd=config.cwd, model=model
+            )
+        async for event in events:
             if event.event_type in (EventType.CONTEXT_USAGE, EventType.STEP_FINISH):
                 window_hint = window_hint or self._model_usage_window(event.data)
                 result = self._from_data(event.data, "context_command", window_hint)
