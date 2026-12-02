@@ -388,6 +388,20 @@ def test_kernel_route_surface_interlocks_with_manifest() -> None:
     assert [tag["name"] for tag in schema["tags"]] == [tag["name"] for tag in KERNEL_OPENAPI_TAGS]
 
 
+def test_transcript_source_openapi_describes_both_http_200_bodies() -> None:
+    """成功和业务失败各有明确的字段和布尔标记。"""
+    schema = _kernel_app(_fake_core_api()).openapi()
+    endpoint = schema["paths"]["/api/v1/sessions/{session_id}/transcript-source"]["get"]
+    alternatives = endpoint["responses"]["200"]["content"]["application/json"]["schema"]["anyOf"]
+    models = [
+        schema["components"]["schemas"][item["$ref"].rsplit("/", 1)[-1]] for item in alternatives
+    ]
+    assert {model["properties"]["ok"]["const"]: set(model["required"]) for model in models} == {
+        True: {"ok", "source", "sessionId", "filePath"},
+        False: {"ok", "error"},
+    }
+
+
 def test_kernel_routes_stay_in_openapi_schema() -> None:
     """路由面互锁经 OpenAPI 枚举：路由退出 schema 会让未登记端点被漏检。"""
     routes_dir = Path(kernel_route_modules.__file__).parent

@@ -18,9 +18,10 @@ from __future__ import annotations
 
 import asyncio
 import functools
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Path, Request
+from pydantic import BaseModel, Field
 
 from workflow_controller.api.http.routes.common import get_core_api
 from workflow_controller.api.session_api import (
@@ -115,6 +116,36 @@ async def get_session(session_id: str, request: Request) -> dict[str, Any]:
     if s is None:
         return {"error": "session not found"}
     return s.__dict__
+
+
+class TranscriptSourceSuccess(BaseModel):
+    """已定位到会话转录文件。"""
+
+    ok: Literal[True]
+    source: str = Field(description="转录格式。", examples=["codex-jsonl"])
+    session_id: str = Field(alias="sessionId", description="运行时分配的原生会话 ID。")
+    file_path: str = Field(alias="filePath", description="服务端转录文件的绝对路径。")
+
+
+class TranscriptSourceFailure(BaseModel):
+    """暂时无法定位会话转录文件。"""
+
+    ok: Literal[False]
+    error: str = Field(description="无法定位转录源的原因。")
+
+
+@router.get(
+    "/sessions/{session_id}/transcript-source",
+    response_model=TranscriptSourceSuccess | TranscriptSourceFailure,
+)
+async def get_transcript_source(
+    session_id: Annotated[str, Path(description="Axcor 会话 ID。")],
+    request: Request,
+) -> dict[str, Any]:
+    """按 Axcor 会话 ID 查询服务端转录源。"""
+    return await asyncio.to_thread(
+        get_core_api(request).session.locate_transcript_source, session_id
+    )
 
 
 @router.post("/sessions/start")

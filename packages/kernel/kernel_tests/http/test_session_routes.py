@@ -20,13 +20,124 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from fastapi import HTTPException
+from fastapi import FastAPI, HTTPException
+from httpx import ASGITransport, AsyncClient
 
 import workflow_controller.api.session_api as session_api_module
 from workflow_controller.api.event_api import EventAPI
 from workflow_controller.api.http.routes import sessions_routes
 from workflow_controller.api.http.routes.sessions_routes import cancel_handoff_session
 from workflow_controller.api.session_api import SessionAPI, WorkflowSessionOperationError
+from workflow_controller.config.settings import AppConfig, SessionConfig
+from workflow_controller.session.manager import SessionPool
+from workflow_controller.session.session import SessionState
+from workflow_controller.store.event_router import EventStoreRouter
+from workflow_controller.transcript.sources import claude_project_key
+
+
+async def _transcript_response(orch, session_id):
+    """通过真实 HTTP 路由和 SessionAPI 查询转录。"""
+    app = FastAPI()
+    app.state.api = SimpleNamespace(session=SessionAPI(orch))
+    app.include_router(sessions_routes.router, prefix="/api/v1")
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.get(f"/api/v1/sessions/{session_id}/transcript-source")
+    assert response.status_code == 200
+    return response.json()
+
+
+@pytest.mark.parametrize(
+    ("runtime", "kind"),
+    [
+        ("claude_cli", "claude-jsonl"),
+        ("codex_cli", "codex-jsonl"),
+        ("opencode", "opencode-db"),
+    ],
+)
+async def test_transcript_source_returns_native_file(tmp_path, runtime, kind):
+    """三种原生转录使用会话配置定位，并返回原生 ID。"""
+    native_id = "native-id"
+    cwd = str(tmp_path)
+    config = SessionConfig(name="lookup", cwd=cwd, runtime=runtime)
+    content = ""
+    if runtime == "claude_cli":
+        config.env_overrides = {"CLAUDE_CONFIG_DIR": str(tmp_path / "claude")}
+        path = tmp_path / "claude" / "projects" / claude_project_key(cwd) / f"{native_id}.jsonl"
+    elif runtime == "codex_cli":
+        config.codex_subscription_home = str(tmp_path / "subscription")
+        path = tmp_path / "subscription" / "sessions" / f"rollout-{native_id}.jsonl"
+        content = '{"type":"session_meta","payload":{"id":"native-id"}}\n'
+    else:
+        path = tmp_path / "opencode.db"
+        config.env_overrides = {"OPENCODE_DB_PATH": str(path)}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+    pool = SessionPool()
+    router = EventStoreRouter(tmp_path)
+    pool.set_event_router(router)
+    session = await pool.create(config)
+    session.native_session_id = native_id
+    orch = SimpleNamespace(pool=pool, event_router=router, config=AppConfig())
+    expected = {"ok": True, "source": kind, "sessionId": native_id, "filePath": str(path)}
+
+    assert await _transcript_response(orch, session.id) == expected
+    if runtime == "codex_cli":
+        session.state = SessionState.COMPLETED
+        assert await pool.persist(session)
+        restarted = SimpleNamespace(
+            pool=SessionPool(), event_router=EventStoreRouter(tmp_path), config=AppConfig()
+        )
+        assert await _transcript_response(restarted, session.id) == expected
+        assert restarted.pool.get(session.id) is None
+        assert restarted.event_router.get_session_sync(session.id)["state"] == "completed"
+    if runtime == "claude_cli":
+        path.unlink()
+        assert await _transcript_response(orch, session.id) == {
+            "ok": False,
+            "error": "Transcript file not found for session native-id",
+        }
+
+
+async def test_cpx_capture_takes_precedence_and_reports_missing_capture(tmp_path):
+    """Codex cpx 用捕获格式导入，缺失时即使有原生 rollout 也返回业务错误。"""
+    native_id = "cpx-native-id"
+    capture = tmp_path / "proxy" / f"cpx-{native_id}.jsonl.gz"
+    capture.parent.mkdir()
+    capture.touch()
+    rollout = tmp_path / ".codex" / "sessions" / f"rollout-{native_id}.jsonl"
+    rollout.parent.mkdir(parents=True)
+    rollout.write_text(
+        '{"type":"session_meta","payload":{"id":"cpx-native-id"}}\n', encoding="utf-8"
+    )
+    pool = SessionPool()
+    pool.set_event_router(EventStoreRouter(tmp_path))
+    session = await pool.create(
+        SessionConfig(
+            name="wrapped",
+            cwd=str(tmp_path),
+            runtime="codex_cli",
+            cli_wrapper="cpx",
+            env_overrides={"CANNBOT_PROXY_DIR": "proxy", "HOME": str(tmp_path)},
+        )
+    )
+    session.native_session_id = native_id
+    assert await pool.persist(session)
+    orch = SimpleNamespace(
+        pool=SessionPool(), event_router=EventStoreRouter(tmp_path), config=AppConfig()
+    )
+
+    assert await _transcript_response(orch, session.id) == {
+        "ok": True,
+        "source": "claude-jsonl",
+        "sessionId": native_id,
+        "filePath": str(capture),
+    }
+    capture.unlink()
+    assert await _transcript_response(orch, session.id) == {
+        "ok": False,
+        "error": "cpx capture file not found for session cpx-native-id",
+    }
+    assert session.config.runtime == "codex_cli"
 
 
 class _HandoffSession:

@@ -5,7 +5,7 @@
 
 > 控制台发行包自有的领域端点（如 Context Bay）由该仓另行登记，不在本清单内。
 
-## Stable API — 已承担兼容责任；只允许向后兼容地增加端点、字段与事件类型（58 条）
+## Stable API — 已承担兼容责任；只允许向后兼容地增加端点、字段与事件类型（59 条）
 
 | 方法 | 路径 | 登记状态码 |
 |---|---|---|
@@ -32,6 +32,7 @@
 | DELETE | `/api/v1/runs/{run_id}` | — |
 | GET | `/api/v1/sessions` | — |
 | GET | `/api/v1/sessions/{session_id}` | — |
+| GET | `/api/v1/sessions/{session_id}/transcript-source` | — |
 | POST | `/api/v1/sessions/start` | 400 |
 | POST | `/api/v1/sessions/stop-all` | — |
 | POST | `/api/v1/sessions/{session_id}/stop` | 409 |

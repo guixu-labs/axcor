@@ -28,6 +28,7 @@ routes:
     # Session 生命周期与控制（sessions_routes.py）
     - [GET, "/api/v1/sessions", []]
     - [GET, "/api/v1/sessions/{session_id}", []]
+    - [GET, "/api/v1/sessions/{session_id}/transcript-source", []]
     - [POST, "/api/v1/sessions/start", [400]]
     - [POST, "/api/v1/sessions/stop-all", []]
     - [POST, "/api/v1/sessions/{session_id}/stop", [409]]
