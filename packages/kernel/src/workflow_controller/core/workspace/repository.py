@@ -35,8 +35,11 @@ __all__ = [
 ]
 
 import asyncio
+import contextlib
 import os
+import re
 import shutil
+import string
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -61,6 +64,9 @@ _BASELINE_EXCLUDE_PATHSPECS = (
 # 作用域分支前缀，作用域工作区与检查点提交一律落该命名空间
 _SCOPE_BRANCH_PREFIX = "scope/"
 
+# 作用域键进入分支名/目录名时原样保留的字符；其余字符（含 % 自身）按 UTF-8 逐字节 %XX 编码
+_SCOPE_KEY_SAFE_CHARS = frozenset(string.ascii_letters + string.digits + "_-")
+
 # 每次 checkout 传入的路径数上限，避免超长命令行
 _CHECKOUT_PATH_CHUNK = 200
 
@@ -84,6 +90,35 @@ _GIT_COMMON_ARGS = (
 
 # 需要显式管控的分离环境变量（先剥掉环境残留再按需注入）
 _SEPARATED_GIT_VARS = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")
+
+
+def _escape_scope_key(scope_key: str) -> str:
+    """作用域键转义为合法且互不冲突的分支名/目录名组件。"""
+    return "".join(
+        char
+        if char in _SCOPE_KEY_SAFE_CHARS
+        else "".join(f"%{byte:02X}" for byte in char.encode("utf-8", "surrogatepass"))
+        for char in scope_key
+    )
+
+
+def _git_env(
+    git_dir: Path | None = None,
+    work_tree: Path | None = None,
+    index_file: Path | None = None,
+) -> dict[str, str]:
+    """git 子进程环境：剥掉分离变量残留后按需注入，并带统一提交身份。"""
+    env = dict(os.environ)
+    for var in _SEPARATED_GIT_VARS:
+        env.pop(var, None)
+    if git_dir is not None:
+        env["GIT_DIR"] = str(git_dir)
+    if work_tree is not None:
+        env["GIT_WORK_TREE"] = str(work_tree)
+    if index_file is not None:
+        env["GIT_INDEX_FILE"] = str(index_file)
+    env.update(_GIT_IDENTITY_ENV)
+    return env
 
 
 class WorkspaceRepositoryError(RuntimeError):
@@ -132,6 +167,14 @@ class WorkspaceRepository:
         self.repo_dir = self.tree_dir / "repo.git"
         self.workspaces_dir = self.tree_dir / "workspaces"
 
+    def workspace_dir_for(self, scope_key: str) -> Path:
+        """作用域键的默认工作区目录（目录名取转义键，作用域键原样保留）。"""
+        return self.workspaces_dir / _escape_scope_key(scope_key)
+
+    def scope_branch_for(self, scope_key: str) -> str:
+        """作用域键对应的作用域分支名（建区与建区意图落账共用同一映射）。"""
+        return f"{_SCOPE_BRANCH_PREFIX}{_escape_scope_key(scope_key)}"
+
     async def import_baseline(self, *, writer_local_pathspecs: Sequence[str]) -> RootRefs:
         """导入基线并建立根双引用；私有仓已存在或 git 缺席时拒绝。"""
         if shutil.which("git") is None:
@@ -162,12 +205,20 @@ class WorkspaceRepository:
         base_commit: str,
         materialize_from: str | None = None,
         materialize_pathspecs: Sequence[str] = (),
+        workspace_dir: Path | None = None,
     ) -> ScopeWorkspace:
-        """建作用域工作区：自 base_commit 检出、按需物化路径后提交建区基线。"""
+        """建作用域工作区：自 base_commit 检出、按需物化路径后提交建区基线。
+
+        workspace_dir 显式指定落点（默认 ``workspaces/<转义作用域键>``）；
+        分支名与默认目录名均取转义作用域键——单会话主写者的固定
+        ``root/`` 落点用它保住建区代次命名的分支空间。
+        """
         if not scope_key or "/" in scope_key:
             raise WorkspaceRepositoryError(f"非法 scope_key：{scope_key!r}")
-        branch = f"{_SCOPE_BRANCH_PREFIX}{scope_key}"
-        workspace_path = self.workspaces_dir / scope_key
+        branch = self.scope_branch_for(scope_key)
+        workspace_path = (
+            workspace_dir if workspace_dir is not None else self.workspace_dir_for(scope_key)
+        )
         if workspace_path.exists():
             raise WorkspaceRepositoryError(f"作用域工作区已存在：{workspace_path}")
         await self._run_repo_git(
@@ -189,6 +240,31 @@ class WorkspaceRepository:
             base_commit=base_commit_after_materialize,
         )
 
+    async def create_reader_workspace(self, scope_key: str, *, commit: str) -> Path:
+        """建 reader 子代理的 detached worktree 只读快照：无分支、不建基线提交。
+
+        严格模式下 reader 的写入不构成保证：本仓不做只读挂载强制，按
+        审计约定处理（越界写由 file_provenance 审计与核对发现）。
+        """
+        if not scope_key or "/" in scope_key:
+            raise WorkspaceRepositoryError(f"非法 scope_key：{scope_key!r}")
+        workspace_path = self.workspace_dir_for(scope_key)
+        if workspace_path.exists():
+            raise WorkspaceRepositoryError(f"作用域工作区已存在：{workspace_path}")
+        await self._run_repo_git(
+            ["worktree", "add", "--quiet", "--detach", str(workspace_path), commit]
+        )
+        return workspace_path
+
+    async def reset_workspace_state(self, workspace_path: Path, commit: str) -> None:
+        """把工作区文件态硬恢复到目标提交：reset 后清掉全部未跟踪残留。
+
+        clean 带 -x：被忽略路径中未跟踪的构建产物同属检查点之后的
+        副作用，一并撤回（可重建路径由重建脚本重新生成）。
+        """
+        await self._run_workspace_git(workspace_path, ["reset", "--hard", commit])
+        await self._run_workspace_git(workspace_path, ["clean", "-fdx", "--quiet"])
+
     async def commit_workspace_state(self, workspace_path: Path, message: str) -> str:
         """全量暂存并提交工作区当前状态，返回提交号。"""
         await self._run_workspace_git(workspace_path, ["add", "-A", "--force"])
@@ -208,6 +284,40 @@ class WorkspaceRepository:
             if exc.returncode == 1:
                 return None
             raise
+
+    async def tree_blob_entries(self, commit: str) -> dict[str, str]:
+        """列出一个提交树的全部 blob：路径 → blob 哈希（子模块等非 blob 项跳过）。"""
+        out = await self._run_repo_git(["ls-tree", "-r", "-z", commit])
+        entries: dict[str, str] = {}
+        for record in out.split("\0"):
+            if not record:
+                continue
+            meta, _, path = record.partition("\t")
+            fields = meta.split()
+            if len(fields) >= 3 and fields[1] == "blob":
+                entries[path] = fields[2]
+        return entries
+
+    async def blob_content(self, commit: str, path: str) -> bytes | None:
+        """提交内一个文件的内容；路径不在树内返回 None。"""
+        try:
+            return await self._run_repo_git_bytes(["cat-file", "blob", f"{commit}:{path}"])
+        except WorkspaceRepositoryError:
+            return None
+
+    async def prune_scope_residue(self, workspace_dir: Path, scope_key: str) -> None:
+        """清理无账的半成品建区残留：工作树与同名分支（含代次后缀）一并移除。"""
+        if workspace_dir.exists():
+            with contextlib.suppress(WorkspaceRepositoryError):
+                await self._run_repo_git(["worktree", "remove", "--force", str(workspace_dir)])
+        prefix = self.scope_branch_for(scope_key)
+        out = await self._run_repo_git(
+            ["for-each-ref", "--format=%(refname:short)", f"refs/heads/{prefix}"]
+        )
+        pattern = re.compile(rf"^{re.escape(prefix)}(-e\d+)?$")
+        for branch in (line.strip() for line in out.splitlines()):
+            if branch and pattern.match(branch):
+                await self._run_repo_git(["branch", "-D", branch])
 
     async def _init_bare_repo(self) -> None:
         """初始化裸私有仓：禁 hooks、关换行归一、HEAD 指向集成线。"""
@@ -322,6 +432,10 @@ class WorkspaceRepository:
             stdin_text=stdin_text,
         )
 
+    async def _run_repo_git_bytes(self, args: Sequence[str]) -> bytes:
+        """私有仓级 git 调用，返回原始字节（文件内容读取用）。"""
+        return await self._run_git_bytes(args, git_dir=self.repo_dir)
+
     async def _run_workspace_git(self, workspace_path: Path, args: Sequence[str]) -> str:
         """作用域工作区内 git 调用（环境不带分离变量，由 .git 指针解析）。"""
         return await self._run_git(args, cwd=workspace_path)
@@ -337,16 +451,34 @@ class WorkspaceRepository:
         stdin_text: str | None = None,
     ) -> str:
         """执行 git 子进程：分离环境显式注入，成功返回 stdout。"""
-        env = dict(os.environ)
-        for var in _SEPARATED_GIT_VARS:
-            env.pop(var, None)
-        if git_dir is not None:
-            env["GIT_DIR"] = str(git_dir)
-        if work_tree is not None:
-            env["GIT_WORK_TREE"] = str(work_tree)
-        if index_file is not None:
-            env["GIT_INDEX_FILE"] = str(index_file)
-        env.update(_GIT_IDENTITY_ENV)
+        stdin_bytes = (
+            stdin_text.encode("utf-8", "surrogateescape") if stdin_text is not None else None
+        )
+        stdout_bytes = await self._execute_git(
+            args, env=_git_env(git_dir, work_tree, index_file), cwd=cwd, stdin_bytes=stdin_bytes
+        )
+        # stdout 可能再经 stdin 交给 git（ls-files 输出进 update-index/checkout）：
+        # surrogateescape 保证非 UTF-8 路径字节可往返；stderr 仅供诊断，替换非法字节即可
+        return stdout_bytes.decode("utf-8", "surrogateescape")
+
+    async def _run_git_bytes(
+        self,
+        args: Sequence[str],
+        *,
+        git_dir: Path | None = None,
+    ) -> bytes:
+        """执行 git 子进程并返回原始 stdout 字节（内容读取面）。"""
+        return await self._execute_git(args, env=_git_env(git_dir), cwd=None, stdin_bytes=None)
+
+    async def _execute_git(
+        self,
+        args: Sequence[str],
+        *,
+        env: dict[str, str],
+        cwd: Path | None,
+        stdin_bytes: bytes | None,
+    ) -> bytes:
+        """启动 git 子进程并等待结束：非零退出显式抛错（携带退出码与 stderr 尾部）。"""
         try:
             proc = await asyncio.create_subprocess_exec(
                 "git",
@@ -354,22 +486,17 @@ class WorkspaceRepository:
                 *args,
                 cwd=str(cwd) if cwd is not None else None,
                 env=env,
-                stdin=asyncio.subprocess.PIPE if stdin_text is not None else None,
+                stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
         except FileNotFoundError as exc:
             raise WorkspaceRepositoryError("git 不可用") from exc
-        stdout_bytes, stderr_bytes = await proc.communicate(
-            stdin_text.encode("utf-8", "surrogateescape") if stdin_text is not None else None
-        )
-        # stdout 可能被回灌给 git（ls-files 输出进 update-index/checkout）：surrogateescape
-        # 保证非 UTF-8 路径字节可往返；stderr 仅供诊断，替换非法字节即可
-        stdout = stdout_bytes.decode("utf-8", "surrogateescape")
-        stderr = stderr_bytes.decode("utf-8", "replace")
+        stdout_bytes, stderr_bytes = await proc.communicate(stdin_bytes)
         if proc.returncode != 0:
+            stderr = stderr_bytes.decode("utf-8", "replace")
             raise WorkspaceRepositoryError(
                 f"git {' '.join(args)} 失败（rc={proc.returncode}）：{stderr.strip()[-500:]}",
                 returncode=proc.returncode,
             )
-        return stdout
+        return stdout_bytes
