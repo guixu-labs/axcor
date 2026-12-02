@@ -165,8 +165,9 @@ CREATING → IDLE → RUNNING            COMPLETED/STOPPED/FAILED
 - **SessionAPI.inject_prompt()**：`pool.inject_prompt()` + `event_store.store(LOG_MANUAL)`
 - **会话转录源查询**：调用方通过 `GET /api/v1/sessions/{session_id}/transcript-source` 按 Axcor 会话 ID 查询转录源。路由调用公开入口 `SessionAPI.locate_transcript_source()`，后者通过 `transcript_context()` 优先读取内存会话，池外则经 `EventStoreRouter.get_session_sync()` 读取 `sessions` 表中的原生 ID 和配置。后端用会话保存的 runtime、工作目录、环境覆盖、CLI wrapper 和 Codex 订阅目录定位文件。结果为 HTTP 200，成功体为 `{"ok":true,"source":"codex-jsonl","sessionId":"<原生会话 ID>","filePath":"<服务端绝对路径>"}`，会话不存在、原生 ID 未登记或文件缺失等业务失败返回 `{"ok":false,"error":"…"}`。
 - 转录源路由通过 Pydantic 校验 HTTP 响应，OpenAPI 以 `ok: true` 和 `ok: false` 声明两种 HTTP 200 响应体及各自的必填字段。
+- **转录源错误边界**：`locate_transcript_source()` 只把业务失败（会话不存在、原生 ID 未登记、存储配置损坏如非 dict 的 `env_overrides`、文件缺失）折算为 `ok:false` 响应；SQLite 短暂锁忙等基础设施故障不在此兜底，按 HTTP 500 暴露（与 `list_sessions()` 对同步读包 `except Exception` 的降级风格不同——单会话查询的失败不需要连带降级整批结果）。
 - **定位时机与状态**：会话创建时将配置写入 `sessions` 表，驱动取得原生 ID 后的持久化仍由会话生命周期负责。启动恢复、执行或结束后均在查询时检查文件是否存在。查询只读，成功、失败、取消和重试均无会话状态或池驻留变更。配置为 `cli_wrapper="cpx"` 时，在 `CANNBOT_PROXY_DIR`、有效 home 和服务进程 home 的 Insight 捕获目录中依次查找 `cpx-<原生 ID>.jsonl` 及其 gzip、7z 版本，按捕获格式返回 `claude-jsonl`，捕获缺失直接返回业务失败。
-- `resources/cpx_capture_locations.json` 随内核包分发，记录 cpx 的目录约定及历史兼容名称，供中性转录定位器读取。
+- `resources/cpx_capture_locations.json` 随内核包分发，记录 cpx 的目录约定及历史兼容名称，供中性转录定位器读取；文件只读一次并经 `functools.lru_cache` 缓存。
 - **Claude Stop 后台任务判定**：CLI 与 SDK 保留 Stop hook 请求里的 `background_tasks` 快照；运行中任务非空时放行 Stop，不调用 reviewer。快照为空时照常审查；旧版运行时没有该字段时，沿用 SubagentStart/Stop 运行中名单。事件记录只存任务 ID、类型与状态，不存命令正文。该快照覆盖后台 shell 与子代理；Bash 超时转后台若被 Claude 登记为运行中 shell，也走同一判断。子代理跟踪仍供其他生命周期消费者使用。
 - **Stop HTTP 集成测试隔离**：测试启动 Orchestrator 时关闭其常驻 Hook Server，再用 aiohttp TestServer 为同一 Stop 回调分配临时端口，避免占用控制器默认端口。
 - **发送人工消息**：直连 session 由 SessionAPI 单请求完成「恢复池外历史对象 → 注入并留痕 → 若可续跑则恢复」；workflow 成员只经 RunCoordinator 的成员操作面完成同一请求内的顺序操作，由它检查 run 状态与成员资格，再调用 Session Orchestrator 原语。前端不能拆成 inject、resume 两次请求，避免两次请求之间成员出池或状态变化而丢失输入。
@@ -519,7 +520,7 @@ ClaudeSDKDriver  ClaudeCLIDriver  OpenCodeDriver  CodexCLIDriver
 
 `cli_wrapper` 是 CLI runtime 的可选透明命令前缀，当前只支持 `cpx`；空值表示直接执行原生命令。配置从项目配置进入会话快照，可被启动请求、workflow run 选项和重放覆盖覆盖；handoff 接续会话继承原会话取值。Claude CLI 生成 `cpx claude ...`，OpenCode 生成 `cpx opencode ...`，Codex CLI 生成 `cpx codex ...`。SDK 不接受该配置；Provider 匹配与 driver 事件语义仍按原生 runtime 判定。
 
-启用 cpx 的 Claude 会话在 Insight 导入和 Context Bay 上传时读取 `CANNBOT_PROXY_DIR` 或 `~/.cannbot-insight/proxy/`、`~/.context-insight/proxy/` 下的 `cpx-<session_id>.jsonl`；压缩后的 `.jsonl.gz` / `.jsonl.7z` 仅支持 Insight 导入，上传会明确拒绝，且不回退到原生 Claude JSONL。Codex Insight 导入优先读取 workspace `.codex/sessions` 下的原生 rollout（`codex-jsonl`），不读取 cpx 捕获；Context Bay 上传暂不支持 Codex。
+启用 cpx 的 Claude 会话在 Insight 导入和 Context Bay 上传时读取 `CANNBOT_PROXY_DIR` 或 `~/.context-insight/proxy/`、`~/.cannbot-insight/proxy/` 下的 `cpx-<session_id>.jsonl`；压缩后的 `.jsonl.gz` / `.jsonl.7z` 仅支持 Insight 导入，上传会明确拒绝，且不回退到原生 Claude JSONL。Codex Insight 导入优先读取 workspace `.codex/sessions` 下的原生 rollout（`codex-jsonl`），不读取 cpx 捕获；Context Bay 上传暂不支持 Codex。
 
 CLI 子进程启动失败时按实际执行的第一个命令报错；配置了 `cpx` 且其命令缺失时，错误明确指出 `cpx`，并提示安装后加入 `PATH` 或关闭 cpx wrapper，避免误报为 Claude/OpenCode CLI 缺失。
 

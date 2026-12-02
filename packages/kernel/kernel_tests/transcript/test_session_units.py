@@ -533,6 +533,28 @@ def test_claude_session_id_rejects_glob_metacharacters(tmp_path: Path, monkeypat
     assert resolve_transcript_source("onl*", runtime="claude_cli", cwd="/work") is None
 
 
+def test_cpx_capture_uses_session_home_for_tilde(tmp_path: Path, monkeypatch) -> None:
+    """CANNBOT_PROXY_DIR 的 ~ 按会话有效 HOME 展开，而非服务进程 HOME。"""
+    monkeypatch.setenv("HOME", str(tmp_path / "process-home"))
+    session_home = tmp_path / "session-home"
+    capture = session_home / "proxy" / "cpx-ses_c.jsonl"
+    capture.parent.mkdir(parents=True)
+    capture.write_text("{}\n", encoding="utf-8")
+    decoy = tmp_path / "process-home" / "proxy" / "cpx-ses_c.jsonl"
+    decoy.parent.mkdir(parents=True)
+    decoy.write_text("{}\n", encoding="utf-8")
+
+    source = resolve_transcript_source(
+        "ses_c",
+        runtime="codex_cli",
+        cwd=str(tmp_path / "work"),
+        env={"CANNBOT_PROXY_DIR": "~/proxy", "HOME": str(session_home)},
+        cli_wrapper="cpx",
+    )
+
+    assert source is not None and source.path == capture
+
+
 def test_claude_roster_uses_session_environment(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr("workflow_controller.transcript.sources._USER_HOME_ROOTS", ())
     path = tmp_path / "custom" / "projects" / "-work" / "ses_3.jsonl"

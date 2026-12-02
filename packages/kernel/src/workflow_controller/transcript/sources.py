@@ -21,6 +21,7 @@ opencode.db（定位优先级见 find_opencode_db）。
 
 from __future__ import annotations
 
+import functools
 import json
 import logging
 import os
@@ -100,15 +101,28 @@ def _is_safe_session_id(session_id: str) -> bool:
     return not any(ch in session_id for ch in "*?[")
 
 
+@functools.lru_cache(maxsize=1)
+def _cpx_capture_locations() -> dict[str, Any]:
+    """随包分发的 cpx 捕获目录约定；只读一次并缓存。"""
+    resource = Path(__file__).parents[1] / "resources" / "cpx_capture_locations.json"
+    return json.loads(resource.read_text(encoding="utf-8"))
+
+
 def _find_cpx_capture(session_id: str, cwd: str, env: Mapping[str, str] | None) -> Path | None:
     """按代理目录与压缩后缀的优先顺序查找 cpx 捕获。"""
     if not _is_safe_session_id(session_id):
         return None
-    resource = Path(__file__).parents[1] / "resources" / "cpx_capture_locations.json"
-    locations = json.loads(resource.read_text(encoding="utf-8"))
+    locations = _cpx_capture_locations()
     effective_env = {**os.environ, **(env or {})}
     configured = effective_env.get(locations["directory_env"], "").strip()
-    roots = [Path(configured).expanduser()] if configured else []
+    if configured == "~" or configured.startswith("~/"):
+        # expanduser 读服务进程 HOME；会话覆盖 HOME 时须按有效 HOME 展开
+        session_home = effective_env.get("HOME", "").strip() or str(Path.home())
+        configured = str(Path(session_home)) + configured[1:]
+    elif configured.startswith("~"):
+        # ~user 仍解析为系统用户目录
+        configured = str(Path(configured).expanduser())
+    roots = [Path(configured)] if configured else []
     homes = [Path.home()]
     if home := effective_env.get("HOME", "").strip():
         homes.insert(0, Path(home))

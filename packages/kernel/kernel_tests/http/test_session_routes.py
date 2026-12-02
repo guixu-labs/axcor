@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -138,6 +139,25 @@ async def test_cpx_capture_takes_precedence_and_reports_missing_capture(tmp_path
         "error": "cpx capture file not found for session cpx-native-id",
     }
     assert session.config.runtime == "codex_cli"
+
+
+def test_transcript_source_reports_corrupt_stored_config():
+    """池外会话存储的 env_overrides 非 dict 时返回业务失败而非 HTTP 500。"""
+    row = {
+        "native_session_id": "dirty-id",
+        "name": "dirty",
+        "config_json": json.dumps({"runtime": "claude_cli", "cwd": "/work", "env_overrides": 42}),
+    }
+    orch = SimpleNamespace(
+        pool=SimpleNamespace(get=lambda _sid: None),
+        event_router=SimpleNamespace(get_session_sync=lambda _sid: row),
+        config=AppConfig(),
+    )
+
+    assert SessionAPI(orch).locate_transcript_source("ses-dirty") == {
+        "ok": False,
+        "error": "Invalid stored env_overrides",
+    }
 
 
 class _HandoffSession:

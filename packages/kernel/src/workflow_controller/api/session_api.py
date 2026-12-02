@@ -667,7 +667,11 @@ class SessionAPI:
         }
 
     def locate_transcript_source(self, session_id: str) -> dict[str, Any]:
-        """按 Axcor 会话 ID 返回已有转录文件的定位结果。"""
+        """按 Axcor 会话 ID 返回已有转录文件的定位结果。
+
+        业务失败（会话不存在、原生 ID 未登记、存储配置损坏、文件缺失）返回 ok:false；
+        SQLite 锁忙等基础设施故障不在此兜底，按 HTTP 500 暴露。
+        """
         try:
             context = self.transcript_context(session_id)
             if context is None:
@@ -677,7 +681,10 @@ class SessionAPI:
                 return {"ok": False, "error": "Axcor session has no native session ID"}
             runtime = context["runtime"] or self.effective_runtime(session_id)
             cwd = context["cwd"]
-            env = dict(context["env_overrides"] or {})
+            env_overrides = context["env_overrides"]
+            if env_overrides is not None and not isinstance(env_overrides, dict):
+                raise TypeError("Invalid stored env_overrides")
+            env = dict(env_overrides or {})
             if cwd:
                 env.setdefault("PWD", cwd)
             source = resolve_transcript_source(
@@ -693,7 +700,7 @@ class SessionAPI:
                 return {"ok": False, "error": f"No transcript source for runtime {runtime}"}
             if not source.path.is_file():
                 return {"ok": False, "error": f"Transcript file not found for session {native_id}"}
-        except (ValueError, OSError) as exc:
+        except (TypeError, ValueError, OSError) as exc:
             return {"ok": False, "error": str(exc)}
         return {
             "ok": True,
