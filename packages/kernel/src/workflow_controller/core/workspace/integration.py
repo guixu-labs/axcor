@@ -376,8 +376,9 @@ class IntegrationCoordinator:
         """把目标工作区未提交状态按排除规格落成提交，返回当前头。
 
         排除规格须为 git 就绪形态（带魔法前缀）；清单外的内容全部视
-        为该工作区的真实写入并落账，无未提交变更时不产生空提交。根
-        检出另固定排除用户仓与托管目录。
+        为该工作区的真实写入并落账，无未提交变更或暂存后索引无差异时
+        不产生空提交（status 可因嵌套仓内部的未跟踪文件报脏）。根检出
+        另固定排除用户仓与托管目录。
         """
         restriction = [".", *exclude_pathspecs]
         if target.separated_env:
@@ -386,7 +387,11 @@ class IntegrationCoordinator:
         if not status.strip():
             return (await self._run_target_git(target, ["rev-parse", "HEAD"])).strip()
         await self._run_target_git(target, ["add", "-A", "--force", "--", *restriction])
-        await self._run_target_git(target, ["commit", "--quiet", "--message", message])
+        staged = await self._run_target_git(
+            target, ["diff", "--cached", "--name-only", "--ignore-submodules=none", "-z"]
+        )
+        if staged:
+            await self._run_target_git(target, ["commit", "--quiet", "--message", message])
         return (await self._run_target_git(target, ["rev-parse", "HEAD"])).strip()
 
     async def release_worktree(self, workspace_path: Path) -> None:
