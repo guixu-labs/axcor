@@ -165,7 +165,7 @@ CREATING → IDLE → RUNNING            COMPLETED/STOPPED/FAILED
 - **SessionAPI.inject_prompt()**：`pool.inject_prompt()` + `event_store.store(LOG_MANUAL)`
 - **会话转录源查询**：调用方通过 `GET /api/v1/sessions/{session_id}/transcript-source` 按 Axcor 会话 ID 查询转录源。路由调用公开入口 `SessionAPI.locate_transcript_source()`，后者通过 `transcript_context()` 优先读取内存会话，池外则经 `EventStoreRouter.get_session_sync()` 读取 `sessions` 表中的原生 ID 和配置。后端用会话保存的 runtime、工作目录、环境覆盖、CLI wrapper 和 Codex 订阅目录定位文件。结果为 HTTP 200，成功体为 `{"ok":true,"source":"codex-jsonl","sessionId":"<原生会话 ID>","filePath":"<服务端绝对路径>"}`，会话不存在、原生 ID 未登记或文件缺失等业务失败返回 `{"ok":false,"error":"…"}`。
 - 转录源路由通过 Pydantic 校验 HTTP 响应，OpenAPI 以 `ok: true` 和 `ok: false` 声明两种 HTTP 200 响应体及各自的必填字段。
-- **定位时机与状态**：创建时会话配置随名册行写入，驱动取得原生 ID 后的持久化仍由会话生命周期负责。启动恢复、执行或结束后均在查询时检查文件是否存在。查询只读，成功、失败、取消和重试均无会话状态或池驻留变更。配置为 `cli_wrapper="cpx"` 时，在 `CANNBOT_PROXY_DIR`、有效 home 和服务进程 home 的 Insight 捕获目录中依次查找 `cpx-<原生 ID>.jsonl` 及其 gzip、7z 版本，按捕获格式返回 `claude-jsonl`，捕获缺失直接返回业务失败。
+- **定位时机与状态**：会话创建时将配置写入 `sessions` 表，驱动取得原生 ID 后的持久化仍由会话生命周期负责。启动恢复、执行或结束后均在查询时检查文件是否存在。查询只读，成功、失败、取消和重试均无会话状态或池驻留变更。配置为 `cli_wrapper="cpx"` 时，在 `CANNBOT_PROXY_DIR`、有效 home 和服务进程 home 的 Insight 捕获目录中依次查找 `cpx-<原生 ID>.jsonl` 及其 gzip、7z 版本，按捕获格式返回 `claude-jsonl`，捕获缺失直接返回业务失败。
 - `resources/cpx_capture_locations.json` 随内核包分发，记录 cpx 的目录约定及历史兼容名称，供中性转录定位器读取。
 - **Claude Stop 后台任务判定**：CLI 与 SDK 保留 Stop hook 请求里的 `background_tasks` 快照；运行中任务非空时放行 Stop，不调用 reviewer。快照为空时照常审查；旧版运行时没有该字段时，沿用 SubagentStart/Stop 运行中名单。事件记录只存任务 ID、类型与状态，不存命令正文。该快照覆盖后台 shell 与子代理；Bash 超时转后台若被 Claude 登记为运行中 shell，也走同一判断。子代理跟踪仍供其他生命周期消费者使用。
 - **Stop HTTP 集成测试隔离**：测试启动 Orchestrator 时关闭其常驻 Hook Server，再用 aiohttp TestServer 为同一 Stop 回调分配临时端口，避免占用控制器默认端口。
