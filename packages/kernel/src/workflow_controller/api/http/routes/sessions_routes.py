@@ -134,6 +134,7 @@ async def start_session(body: dict[str, Any], request: Request) -> dict[str, Any
     reviewer_enabled = body.get("reviewer_enabled")
     reviewer_thinking_budget_tokens = body.get("reviewer_thinking_budget_tokens")
     reviewer_thinking_mode = body.get("reviewer_thinking_mode")
+    reviewer_max_tokens = body.get("reviewer_max_tokens")
     legacy_thinking_enabled = body.get("reviewer_thinking_enabled")
     if reviewer_thinking_mode in (None, "") and isinstance(legacy_thinking_enabled, bool):
         reviewer_thinking_mode = "enabled" if legacy_thinking_enabled else "disabled"
@@ -159,6 +160,7 @@ async def start_session(body: dict[str, Any], request: Request) -> dict[str, Any
                 enabled=reviewer_enabled,
                 thinking_mode=reviewer_thinking_mode,
                 thinking_budget_tokens=reviewer_thinking_budget_tokens,
+                max_tokens=reviewer_max_tokens,
             ),
         )
     except ValueError as exc:
@@ -221,6 +223,25 @@ async def set_session_reviewer_mode(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"ok": True, "mode": mode}
+
+
+@router.put("/sessions/{session_id}/reviewer-task-goal")
+async def set_session_reviewer_task_goal(
+    session_id: str,
+    body: dict[str, Any],
+    request: Request,
+) -> dict[str, Any]:
+    """更新会话当前生效的 reviewer 任务目标，回显保存后的值。"""
+    task_goal = body.get("task_goal")
+    if not isinstance(task_goal, str):
+        raise HTTPException(status_code=400, detail="task_goal must be a string")
+    try:
+        stored = await get_core_api(request).session.set_session_reviewer_task_goal(
+            session_id, task_goal
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"ok": True, "task_goal": stored}
 
 
 @router.post("/sessions/{session_id}/restart")
