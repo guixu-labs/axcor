@@ -2,7 +2,6 @@
 
 ## 规则
 
-- git commit 信息不携带 Co-Authored-By 等 agent 协作信息
 - main code（各包 `src/`）禁止用 `getattr`/`setattr`/`hasattr`/`delattr` 的字符串成员名形态访问受保护成员；外部访问受保护成员须在所属类提供公有成员函数或 `@property`。该字符串形态仅限测试与 `examples/`。门禁：`tests/architecture/test_protected_member_escape.py`（棘轮冻结既有清单，只减不增）
 - 所有发行包共享 `workflow_controller` PEP 420 命名空间：`workflow_controller/`、`workflow_controller/plugins/` 不携带 `__init__.py`，包内子目录的 `__init__.py` 随包维护
 - 修改代码前先修改设计文档；修改或生成文档前，先阅读目标目录或项目相关的 `README.md`
@@ -13,7 +12,7 @@
 
 ## Git 提交信息与 PR 标题
 
-Git 提交信息的首行和 PR 标题统一使用 `type: subject`，需要说明影响范围时使用 `type(scope): subject`。`type` 使用下表中的小写类型，英文冒号后加一个空格，`subject` 简洁描述变更。提交类型按该次提交的主要目的选择，PR 类型按整个 PR 的主要目的选择。
+Git 提交信息的首行和 PR 标题统一使用 `type: subject`，需要说明影响范围时使用 `type(scope): subject`。`type` 使用下表中的小写类型，英文冒号后加一个空格，`subject` 简洁描述变更。提交类型按该次提交的主要目的选择，PR 类型按整个 PR 的主要目的选择；仅代码格式调整归 `style`，文档内容修改归 `docs`。
 
 | 类型 | 适用场景 | 示例 |
 | --- | --- | --- |
@@ -30,6 +29,8 @@ Git 提交信息的首行和 PR 标题统一使用 `type: subject`，需要说�
 | `revert` | 回滚既有提交 | `revert: 回滚 feat: 增加用户注册功能` |
 
 带范围的示例为 `fix(kernel): 修复会话恢复失败`。
+
+- git commit 信息不携带 Co-Authored-By 等 agent 协作信息
 
 ## 跨模块重构评审
 
