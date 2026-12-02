@@ -40,10 +40,18 @@ async def auth_get_keys(request: Request) -> dict[str, Any]:
     return get_core_api(request).auth.keys_for_ui()
 
 
-@router.post("/auth/keys")
+@router.post(
+    "/auth/keys",
+    responses={
+        400: {"description": "Invalid provider entries"},
+        409: {"description": "Provider is in use"},
+    },
+)
 async def auth_set_keys(body: dict[str, Any], request: Request) -> dict[str, Any]:
     try:
         return await get_core_api(request).auth.set_keys_validated(body.get("keys", []))
+    except ProviderInUseError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

@@ -49,9 +49,11 @@ class ParsedKey:
 
 def parse_key_entry(entry: dict[str, str]) -> ParsedKey | None:
     """Parse a provider entry, ignoring empty legacy key rows."""
-    provider_type = AuthProviderType(
-        entry.get("type", "").strip() or AuthProviderType.API_KEY.value
-    )
+    raw_type = entry.get("type", "").strip() or AuthProviderType.API_KEY.value
+    try:
+        provider_type = AuthProviderType(raw_type)
+    except ValueError as exc:
+        raise ValueError(f"unknown provider type {raw_type!r} in entry {entry!r}") from exc
     key = entry.get("key", "").strip() or None
     if provider_type == AuthProviderType.API_KEY and not key:
         return None

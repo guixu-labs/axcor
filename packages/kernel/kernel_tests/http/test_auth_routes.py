@@ -72,6 +72,10 @@ class _RotatorStub:
     def get_global_settings_dict():
         return {"auto_switch": True}
 
+    @staticmethod
+    def find_changed_provider_slots(keys):
+        return []
+
     def get_provider_count(self):
         return self._provider_count
 
@@ -367,6 +371,27 @@ def test_settings_reject_reordering_bound_providers(tmp_path, binding) -> None:
     assert (
         client.put(endpoint, json={"api_keys": [*keys, {"key": "test-third"}]}).status_code == 200
     )
+
+
+def test_keys_route_rejects_reordering_bound_providers(tmp_path) -> None:
+    """POST /auth/keys 与 PUT /auth/settings 共用槽位 409 保护。"""
+    rotator = AuthRotator(state_path=tmp_path / "auth_state.json", env_path=tmp_path / ".env")
+    keys = [{"key": "test-first", "model": "m"}, {"key": "test-second", "model": "m"}]
+    rotator.set_keys(keys)
+    session = SimpleNamespace(
+        id="bound-session",
+        state=SessionState.RUNNING,
+        pause_requested=False,
+        loop_status="yes",
+        config=SimpleNamespace(provider_index=0, reviewer=None),
+    )
+    client = TestClient(_auth_app(rotator, [session]))
+
+    response = client.post("/api/v1/auth/keys", json={"keys": keys[::-1]})
+
+    assert response.status_code == 409
+    assert "bound-session" in response.json()["detail"]
+    assert rotator.get_provider(0).key == "test-first"
 
 
 async def test_settings_roundtrip() -> None:

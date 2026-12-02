@@ -154,10 +154,21 @@ class AuthAPI:
         return {"keys": rotator.get_api_keys_for_ui()}
 
     async def set_keys_validated(self, keys: list[dict[str, str]]) -> dict[str, Any]:
-        """批量写入已验证 key；非法输入抛 ValueError 由路由映射 400。"""
+        """批量写入已验证 key；非法输入抛 ValueError 由路由映射 400。
+
+        与 PUT /auth/settings 共用槽位保护：运行中会话绑定被重排或替换的
+        槽位时抛 ProviderInUseError（路由映射 409），避免首轮 query 按旧
+        索引静默热绑定到同槽位的另一个 key/model。
+        """
         rotator = self._rotator()
         if rotator is None:
             return {"error": "auth rotator not available"}
+        changed = set(rotator.find_changed_provider_slots(keys))
+        blocked = _find_blocking_session_ids(self._orch.pool, changed) if changed else []
+        if blocked:
+            raise ProviderInUseError(
+                f"以下会话正在使用变更的供应商：{', '.join(blocked)}。请先停止后再修改。"
+            )
         await rotator.set_keys_validated(keys)
         return {"ok": True}
 

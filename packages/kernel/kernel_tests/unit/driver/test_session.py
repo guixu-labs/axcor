@@ -150,6 +150,70 @@ class TestSession:
         assert session.last_error == "no port"
         assert outcomes == ["failed"]
 
+    @pytest.mark.parametrize("user_action", ["pause", "stop"])
+    async def test_codex_subscription_proc_exit_keeps_user_pause_or_stop(
+        self, monkeypatch, user_action
+    ):
+        """用户主动暂停/停止后，订阅会话尾部 proc_exit 不得改写成 failed。
+
+        回归：_process_query_event 在 proc_exit 且本轮出现过 ERROR 时把
+        reason 改写为 error；若用户在尾部已请求暂停/停止，改写会覆盖
+        idle/user_pause，暂停会话将无法按暂停恢复。
+        """
+        from workflow_controller.session.events import Event, EventType
+
+        outcomes: list[str] = []
+
+        async def emit_outcome(_session, kind):
+            outcomes.append(kind)
+
+        class FakeDriver(_QueryDriver):
+            async def kill(self):
+                """No-op kill for the fake driver."""
+
+            async def query(self, *args, **kwargs):
+                yield Event.create(
+                    session_id=session.id,
+                    iteration=1,
+                    event_type=EventType.ERROR,
+                    data={"error": "non-fatal stream error"},
+                )
+                yield Event.create(
+                    session_id=session.id,
+                    iteration=1,
+                    event_type=EventType.ITERATION_END,
+                    data={"reason": "proc_exit"},
+                )
+
+        session = Session(
+            config=SessionConfig(
+                name="worker",
+                runtime="codex_cli",
+                codex_subscription_home="/subscription",
+            )
+        )
+        session.set_outcome_emitter(emit_outcome)
+        monkeypatch.setattr(session, "resolve_query_binding", lambda: None)
+        monkeypatch.setattr(
+            "workflow_controller.driver.factory.create_driver",
+            lambda *args, **kwargs: FakeDriver(),
+        )
+
+        async for event in session.query("work"):
+            if event.event_type == EventType.ERROR:
+                if user_action == "pause":
+                    await session.pause()
+                else:
+                    await session.stop()
+
+        assert "failed" not in outcomes
+        assert session.loop_status == "no"
+        assert session.stop_reason == "user_pause"
+        if user_action == "pause":
+            assert session.state is SessionState.IDLE
+        else:
+            assert session.state is SessionState.STOPPED
+
     @staticmethod
     def _model_rotation_session(runtime: str, pinned: bool) -> Session:
         """构造带旧 model 与 provider_index 的会话（模型轮换测试用）。"""

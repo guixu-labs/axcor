@@ -902,8 +902,12 @@ class AuthRotator:
         from workflow_controller.core.auth_rotator.key_store import parse_keys
         from workflow_controller.core.auth_rotator.settings import GlobalSettings
 
-        settings = GlobalSettings.load(self._config_dir / "settings.conf")
-        parsed = parse_keys(settings.api_keys)
+        settings_path = self._config_dir / "settings.conf"
+        settings = GlobalSettings.load(settings_path)
+        try:
+            parsed = parse_keys(settings.api_keys)
+        except ValueError as exc:
+            raise ValueError(f"invalid provider entry in {settings_path}: {exc}") from exc
 
         old_providers = list(self._providers)
         used_old: set[int] = set()

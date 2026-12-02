@@ -482,7 +482,15 @@ class Session:
         ):
             driver_error = ""
         reason = event.data.get("reason")
-        if reason == "proc_exit" and driver_error and self.config.codex_subscription_home:
+        # 用户主动暂停/停止已拥有结局：被它杀掉的 driver 尾部残留的
+        # proc_exit 不得再改写成 failed（否则暂停会话无法按 paused 恢复）。
+        if (
+            reason == "proc_exit"
+            and driver_error
+            and self.config.codex_subscription_home
+            and not self.pause_requested
+            and not self.stop_requested
+        ):
             reason = "error"
         if event.event_type == EventType.ITERATION_END and reason in ("gate_failed", "error"):
             self.state = SessionState.IDLE if reason == "gate_failed" else SessionState.FAILED

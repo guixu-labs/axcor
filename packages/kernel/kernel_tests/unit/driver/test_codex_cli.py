@@ -1369,6 +1369,58 @@ async def test_subscription_activation_checks_hooks_with_same_sanitized_home_as_
 
 
 @pytest.mark.asyncio
+async def test_subscription_hook_check_reports_missing_codex_binary(monkeypatch, tmp_path):
+    """codex 二进制缺失时提示安装/检查 PATH，而非误导为 hook 未信任。"""
+    spawn = AsyncMock(side_effect=FileNotFoundError("codex"))
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    hooks = DriverHooks(
+        session_id="session-1",
+        runtime_hook_config_valid=lambda: True,
+        hook_server_base_url="http://127.0.0.1:18765",
+    )
+    driver = CodexCLIDriver(codex_bin="codex-missing")
+
+    with pytest.raises(ValueError, match="Install the Codex CLI"):
+        await driver.validate_session_hooks(
+            tmp_path,
+            provider_binding=SubscriptionBinding(tmp_path / "codex-subscription"),
+            env={},
+            hooks=hooks,
+        )
+
+    assert spawn.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_subscription_hook_check_reports_unsupported_codex_cli(monkeypatch, tmp_path):
+    """app-server 不支持实验性 hooks/list（无结果）时提示升级 Codex CLI。"""
+    app_server = AsyncMock()
+    app_server.returncode = 0
+    app_server.stdin = Mock()
+    app_server.stdin.drain = AsyncMock()
+    app_server.stdout = asyncio.StreamReader()
+    app_server.stdout.feed_eof()
+    spawn = AsyncMock(return_value=app_server)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    hooks = DriverHooks(
+        session_id="session-1",
+        runtime_hook_config_valid=lambda: True,
+        hook_server_base_url="http://127.0.0.1:18765",
+    )
+    driver = CodexCLIDriver(codex_bin="codex-old")
+
+    with pytest.raises(ValueError, match="does not support the experimental hooks/list API"):
+        await driver.validate_session_hooks(
+            tmp_path,
+            provider_binding=SubscriptionBinding(tmp_path / "codex-subscription"),
+            env={},
+            hooks=hooks,
+        )
+
+    assert spawn.await_count == 1
+
+
+@pytest.mark.asyncio
 async def test_subscription_reports_exec_error_without_login_preflight(monkeypatch, tmp_path):
     """The only subprocess is inference, and its error reaches the caller."""
     execution = _FakeCodexProc(1, [], [b"Error: ChatGPT login is required.\n"])

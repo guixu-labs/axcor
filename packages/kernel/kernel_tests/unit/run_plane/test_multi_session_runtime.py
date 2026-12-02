@@ -694,6 +694,61 @@ async def test_codex_subscription_activation_pins_home_for_resume(tmp_path, monk
         await orchestrator.resume_session(session.id)
 
 
+@pytest.mark.asyncio
+async def test_subscription_hook_validation_runs_outside_global_runtime_lock(
+    tmp_path, monkeypatch
+) -> None:
+    """Hook 信任探测在全局运行时锁外执行：codex app-server 卡死只阻塞本会话。
+
+    回归：validate_session_hooks 原先位于 _runtime_lock 临界区内，探测挂死
+    时最长 5 秒阻塞其他所有会话激活。校验必须在取锁前完成。
+    """
+    events: list[str] = []
+
+    class _RecordingLock:
+        """记录进入顺序的 asyncio.Lock 替身。"""
+
+        def __init__(self) -> None:
+            self._lock = asyncio.Lock()
+
+        async def __aenter__(self):
+            events.append("lock")
+            await self._lock.acquire()
+            return self
+
+        async def __aexit__(self, *_exc):
+            self._lock.release()
+
+    orchestrator = _blocking_loop_orchestrator(tmp_path, monkeypatch)
+    orchestrator._runtime_lock = _RecordingLock()
+
+    async def record_validate(*_args, **_kwargs):
+        events.append("validate")
+
+    driver = MagicMock(validate_session_hooks=record_validate)
+    monkeypatch.setattr(orchestrator, "_refresh_runtime_hooks", MagicMock(return_value=driver))
+    home = tmp_path / "codex-subscription"
+    rotator = MagicMock()
+    rotator.get_provider_count.return_value = 1
+    rotator.get_default_provider_index.return_value = None
+    rotator.resolve_provider_binding.return_value = SubscriptionBinding(home)
+    rotator.ensure_provider_capability = AsyncMock()
+    orchestrator.auth_rotator = rotator
+
+    session = await orchestrator.start_session_with_config(
+        SessionConfig(
+            name="worker",
+            cwd=str(tmp_path),
+            runtime="codex_cli",
+            provider_index=0,
+            reviewer=SessionReviewerConfig(enabled=False),
+        )
+    )
+
+    assert events[:2] == ["validate", "lock"]
+    await orchestrator.stop_session(session.id)
+
+
 @pytest.mark.parametrize("starts_with_subscription", [False, True])
 async def test_codex_fresh_restart_rebinds_subscription_home(
     tmp_path, monkeypatch, starts_with_subscription

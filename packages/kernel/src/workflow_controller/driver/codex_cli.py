@@ -24,6 +24,7 @@ import os
 import re
 from collections import deque
 from datetime import UTC, datetime, timedelta
+from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple, override
 from urllib.parse import urlsplit, urlunsplit
@@ -285,6 +286,14 @@ class _CodexRun(NamedTuple):
     subscription: bool
 
 
+class _HookTrustFailure(Enum):
+    """Why the subscription hook-trust probe could not confirm the project hooks."""
+
+    CLI_UNAVAILABLE = "cli_unavailable"
+    UNSUPPORTED = "unsupported"
+    UNTRUSTED = "untrusted"
+
+
 def _validate_codex_run(opts: QueryOptions) -> _CodexRun:
     """校验调用参数并返回 provider 与子进程环境。"""
     # 当前稳定版 Codex 无 --system-prompt，暂显式拒绝非空 system_prompt；
@@ -515,7 +524,19 @@ class CodexCLIDriver(CLIDriverBase):
         project = project_dir.resolve()
         proc_env = _codex_proc_env(env, str(project), provider_binding=provider_binding)
         proc_env.update(hook_env)
-        if not await self._check_subscription_hook_trust(proc_env, project):
+        failure = await self._check_subscription_hook_trust(proc_env, project)
+        if failure is _HookTrustFailure.CLI_UNAVAILABLE:
+            raise ValueError(
+                f"Could not run the Codex CLI ({self.codex_bin}) to verify project hook "
+                "trust. Install the Codex CLI or check the configured binary path."
+            )
+        if failure is _HookTrustFailure.UNSUPPORTED:
+            raise ValueError(
+                "The Codex CLI in the subscription CODEX_HOME does not support the "
+                "experimental hooks/list API. Upgrade the Codex CLI, then trust the "
+                "project and review its enabled hooks in /hooks."
+            )
+        if failure is _HookTrustFailure.UNTRUSTED:
             raise ValueError(
                 "Could not verify Codex project hook trust. Use the subscription "
                 "CODEX_HOME with a Codex CLI supporting hooks/list, trust the project, "
@@ -681,8 +702,10 @@ class CodexCLIDriver(CLIDriverBase):
             if gate is not None:
                 await gate.stop()
 
-    async def _check_subscription_hook_trust(self, env: dict[str, str], project: Path) -> bool:
-        """Ask Codex to verify the project's hook trust."""
+    async def _check_subscription_hook_trust(
+        self, env: dict[str, str], project: Path
+    ) -> _HookTrustFailure | None:
+        """Ask Codex to verify the project's hook trust; None = trusted."""
         try:
             proc = await self._spawn_proc(
                 [self.codex_bin, "app-server", "--listen", "stdio://"],
@@ -690,7 +713,7 @@ class CodexCLIDriver(CLIDriverBase):
                 cwd=str(project),
             )
         except OSError:
-            return False
+            return _HookTrustFailure.CLI_UNAVAILABLE
         self._proc = proc
         assert proc.stderr is not None
         drain = asyncio.create_task(proc.stderr.read())
@@ -711,9 +734,11 @@ class CodexCLIDriver(CLIDriverBase):
                 result = await _send_app_server_request(
                     proc, {"id": 1, "method": "hooks/list", "params": {"cwds": [str(project)]}}
                 )
-                return _has_trusted_project_hooks(result, project)
+                if not _has_trusted_project_hooks(result, project):
+                    return _HookTrustFailure.UNTRUSTED
+                return None
         except (TimeoutError, OSError, ValueError, TypeError, KeyError):
-            return False
+            return _HookTrustFailure.UNSUPPORTED
         finally:
             kill_proc_group(proc)
             await asyncio.gather(proc.wait(), drain)

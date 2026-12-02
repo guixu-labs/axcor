@@ -1279,17 +1279,21 @@ class Orchestrator:
             ),
         )
 
+        # 订阅 hook 信任校验在全局运行时锁外执行：codex app-server 探测
+        # 挂死时只阻塞本会话激活，不会卡住其他所有会话（锁内最多 5s 全场的
+        # 旧行为）。校验不依赖锁内状态（binding/driver/hooks 均已在锁前就绪）。
+        if binding is not None:
+            await driver.validate_session_hooks(
+                project_dir,
+                provider_binding=binding,
+                env=session.config.env_overrides or {},
+                hooks=driver_hooks,
+            )
+
         async with self._runtime_lock:
             existing = self._loop_tasks.get(session.id)
             if existing is not None and not existing.done():
                 return
-            if binding is not None:
-                await driver.validate_session_hooks(
-                    project_dir,
-                    provider_binding=binding,
-                    env=session.config.env_overrides or {},
-                    hooks=driver_hooks,
-                )
             if prepare is not None:
                 await prepare()
             if fresh:
