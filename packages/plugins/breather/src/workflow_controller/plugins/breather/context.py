@@ -138,7 +138,9 @@ class ContextTracker:
         # context_usage 不带窗口，先到先记，收尾的 step_finish 自带
         # modelUsage 会覆盖，与 loop 边界同分母。
         window_hint: int | None = None
-        if binding is not None:
+        # 订阅或 codex 运行时一律走 Codex 兼容探测入口（read-only sandbox，
+        # 不带 max_turns，Codex 可正常收尾）；其余运行时保留原 max_turns=1 探测。
+        if binding is not None or config.runtime == "codex_cli":
             events = driver.query_for_worker_probe(
                 "hi", model=model, cwd=config.cwd, env=driver_env, provider_binding=binding
             )

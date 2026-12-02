@@ -76,6 +76,7 @@ _CODEX_SECRET_PREFIXES = (
 _CODEX_PROVIDER_SECRET_PREFIXES = ("WORKFLOW_CONTROLLER_CODEX_",)
 _CODEX_PROVIDER_SECRET_KEYS = {"OPENAI_API_KEY"}
 _HOOK_TRUST_TIMEOUT = 5.0
+_HOOK_TRUST_DRAIN_TIMEOUT = 1.0
 _CODEX_INTERNAL_PROVIDER_FIELDS = {"model_catalog_path"}
 _CODEX_HOOK_ENV_KEYS = {
     "WORKFLOW_CONTROLLER_HOOK_SERVER_URL",
@@ -290,6 +291,7 @@ class _HookTrustFailure(Enum):
     """Why the subscription hook-trust probe could not confirm the project hooks."""
 
     CLI_UNAVAILABLE = "cli_unavailable"
+    TIMED_OUT = "timed_out"
     UNSUPPORTED = "unsupported"
     UNTRUSTED = "untrusted"
 
@@ -536,6 +538,12 @@ class CodexCLIDriver(CLIDriverBase):
                 "experimental hooks/list API. Upgrade the Codex CLI, then trust the "
                 "project and review its enabled hooks in /hooks."
             )
+        if failure is _HookTrustFailure.TIMED_OUT:
+            raise ValueError(
+                f"The Codex CLI did not respond within {_HOOK_TRUST_TIMEOUT:g} seconds "
+                "while verifying project hook trust. This may be a slow start or a "
+                "transient hang; retry activation."
+            )
         if failure is _HookTrustFailure.UNTRUSTED:
             raise ValueError(
                 "Could not verify Codex project hook trust. Use the subscription "
@@ -737,11 +745,24 @@ class CodexCLIDriver(CLIDriverBase):
                 if not _has_trusted_project_hooks(result, project):
                     return _HookTrustFailure.UNTRUSTED
                 return None
-        except (TimeoutError, OSError, ValueError, TypeError, KeyError):
+        except TimeoutError:
+            return _HookTrustFailure.TIMED_OUT
+        except (OSError, ValueError, TypeError, KeyError):
             return _HookTrustFailure.UNSUPPORTED
         finally:
             kill_proc_group(proc)
-            await asyncio.gather(proc.wait(), drain)
+            try:
+                async with asyncio.timeout(_HOOK_TRUST_DRAIN_TIMEOUT):
+                    await drain
+            except TimeoutError:
+                logger.warning(
+                    "codex hook-trust probe stderr did not drain within %ss; abandoning",
+                    _HOOK_TRUST_DRAIN_TIMEOUT,
+                )
+                drain.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await drain
+            await proc.wait()
             self._proc = None
 
     async def _spawn_codex_proc(

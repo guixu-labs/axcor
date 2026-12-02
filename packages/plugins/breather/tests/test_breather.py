@@ -1920,3 +1920,29 @@ async def test_context_probe_uses_worker_probe_for_subscription(tmp_path, monkey
     )
     driver.query.assert_not_called()
     driver.stop.assert_awaited_once()
+
+
+async def test_context_probe_uses_worker_probe_for_api_key_codex(tmp_path):
+    """API-key 的 Codex 会话没有 binding，也走 worker probe，避免探测恒为 unknown。"""
+    session = _make_session(cwd=str(tmp_path))
+    session.config.runtime = "codex_cli"
+    # API-key codex 会话的 resolve_query_binding 返回 None
+    driver = MagicMock(prepare_model_and_env=MagicMock(return_value=("test-model", {})))
+    driver.stop = AsyncMock()
+
+    async def usage_events():
+        yield _live_usage_event()
+
+    driver.query_for_worker_probe.return_value = usage_events()
+    tracker = ContextTracker(
+        lambda _: [], session, "auto", 70, driver_factory=lambda *a, **kw: driver
+    )
+
+    result = await tracker.check()
+
+    assert result.percentage == 80.0
+    driver.query_for_worker_probe.assert_called_once_with(
+        "hi", model="test-model", cwd=str(tmp_path), env={}, provider_binding=None
+    )
+    driver.query.assert_not_called()
+    driver.stop.assert_awaited_once()

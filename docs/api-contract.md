@@ -53,7 +53,7 @@
 | DELETE | `/api/v1/recent-dirs` | — |
 | GET | `/api/v1/auth/status` | — |
 | GET | `/api/v1/auth/keys` | — |
-| POST | `/api/v1/auth/keys` | 400 |
+| POST | `/api/v1/auth/keys` | 400, 409 |
 | DELETE | `/api/v1/auth/keys/{provider_index}` | — |
 | POST | `/api/v1/auth/activate` | — |
 | POST | `/api/v1/auth/test` | — |

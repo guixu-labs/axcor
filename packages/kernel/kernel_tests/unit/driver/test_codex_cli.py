@@ -1421,6 +1421,72 @@ async def test_subscription_hook_check_reports_unsupported_codex_cli(monkeypatch
 
 
 @pytest.mark.asyncio
+async def test_subscription_hook_check_reports_timeout_as_retryable(monkeypatch, tmp_path):
+    """探测超时不归入「CLI 不支持」，提示缓慢启动/瞬时挂起并建议重试激活。"""
+    from workflow_controller.driver import codex_cli
+
+    monkeypatch.setattr(codex_cli, "_HOOK_TRUST_TIMEOUT", 0.05)
+    app_server = AsyncMock()
+    app_server.returncode = 0
+    app_server.stdin = Mock()
+    app_server.stdin.drain = AsyncMock()
+    app_server.stdout = asyncio.StreamReader()  # 无响应也无 EOF → readline 挂起
+    app_server.stderr = asyncio.StreamReader()
+    app_server.stderr.feed_eof()
+    spawn = AsyncMock(return_value=app_server)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    hooks = DriverHooks(
+        session_id="session-1",
+        runtime_hook_config_valid=lambda: True,
+        hook_server_base_url="http://127.0.0.1:18765",
+    )
+    driver = CodexCLIDriver(codex_bin="codex-slow")
+
+    with pytest.raises(ValueError, match=r"did not respond within 0\.05 seconds"):
+        await driver.validate_session_hooks(
+            tmp_path,
+            provider_binding=SubscriptionBinding(tmp_path / "codex-subscription"),
+            env={},
+            hooks=hooks,
+        )
+
+    assert spawn.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_subscription_hook_check_drain_timeout_does_not_hang(monkeypatch, tmp_path):
+    """stderr 读端被外部持有而挂死时，收尾有防御性超时，不无限阻塞激活。"""
+    from workflow_controller.driver import codex_cli
+
+    monkeypatch.setattr(codex_cli, "_HOOK_TRUST_DRAIN_TIMEOUT", 0.05)
+    app_server = AsyncMock()
+    app_server.returncode = 0
+    app_server.stdin = Mock()
+    app_server.stdin.drain = AsyncMock()
+    app_server.stdout = asyncio.StreamReader()
+    app_server.stdout.feed_eof()  # 主路径：hooks/list 无结果 → UNSUPPORTED
+    app_server.stderr = asyncio.StreamReader()  # 永不 EOF → drain 挂死，靠防御性超时收尾
+    spawn = AsyncMock(return_value=app_server)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    hooks = DriverHooks(
+        session_id="session-1",
+        runtime_hook_config_valid=lambda: True,
+        hook_server_base_url="http://127.0.0.1:18765",
+    )
+    driver = CodexCLIDriver(codex_bin="codex-old")
+
+    with pytest.raises(ValueError, match="does not support the experimental hooks/list API"):
+        await driver.validate_session_hooks(
+            tmp_path,
+            provider_binding=SubscriptionBinding(tmp_path / "codex-subscription"),
+            env={},
+            hooks=hooks,
+        )
+
+    assert spawn.await_count == 1
+
+
+@pytest.mark.asyncio
 async def test_subscription_reports_exec_error_without_login_preflight(monkeypatch, tmp_path):
     """The only subprocess is inference, and its error reaches the caller."""
     execution = _FakeCodexProc(1, [], [b"Error: ChatGPT login is required.\n"])

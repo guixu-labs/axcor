@@ -320,6 +320,11 @@ _STATUS_CASES: dict[
         {},
         _reject("auth", "set_keys_validated", ValueError("empty key")),
     ),
+    ("POST", "/api/v1/auth/keys", 409): (
+        "/api/v1/auth/keys",
+        {},
+        _reject("auth", "set_keys_validated", ProviderInUseError("provider in use")),
+    ),
     ("POST", "/api/v1/auth/test-key", 400): (
         "/api/v1/auth/test-key",
         {},
