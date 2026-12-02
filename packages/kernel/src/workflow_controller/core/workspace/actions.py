@@ -39,11 +39,9 @@ __all__ = [
     "IntegrationLineRetracted",
     "PrepareScopeWorkspace",
     "RestoreCommitted",
-    "RestoreScope",
     "ScopeAbandoned",
     "ScopeIntegrated",
     "ScopeIntegrationRejected",
-    "ScopeRestored",
     "ScopeWorkspacePrepared",
     "ScopeWorkspaceSpec",
 ]
@@ -81,16 +79,6 @@ class IntegrateScope:
     scope_id: str  # 待集成的作用域标识
     receipt: str | None  # 编排层出具的验收回执，核心不解读只随账留存
     client_op_id: str  # 操作号：幂等与崩溃恢复核对
-
-
-@dataclass(frozen=True)
-class RestoreScope:
-    """恢复动作请求：把作用域文件态恢复到检查点，代次不符拒绝。"""
-
-    scope_id: str  # 待恢复的作用域标识
-    checkpoint_id: str  # 恢复到的检查点标识
-    client_op_id: str  # 操作号：幂等与崩溃恢复核对
-    expected_epoch: int  # 作用域预期代次，不符即拒绝
 
 
 @dataclass(frozen=True)
@@ -138,17 +126,6 @@ class ScopeIntegrationRejected:
     scope_id: str  # 被拒的作用域标识
     parent_scope_id: str  # 目标父作用域标识
     conflict: IntegrationConflict  # 冲突详情：冲突路径与双方身份
-
-
-@dataclass(frozen=True)
-class ScopeRestored:
-    """恢复完成通知：作用域新代次与当前根代次。"""
-
-    scope_id: str  # 已恢复的作用域标识
-    new_scope_epoch: int  # 恢复后的作用域代次
-    root_epoch: int  # 恢复后作用域所属的根代次
-    checkpoint_id: str = ""  # 恢复所用的检查点标识，可缺省
-    abandoned_descendants: tuple[tuple[str, int], ...] = ()  # 随恢复废弃的后代及其新代次
 
 
 @dataclass(frozen=True)

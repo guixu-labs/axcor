@@ -58,6 +58,21 @@ from workflow_controller.plugin.run_driver import (
     StartSession,
     TimerFired,
 )
+from workflow_controller.plugin.workspace import (
+    AbandonScope,
+    CommitScopeTerminal,
+    IntegrateScope,
+    PrepareScopeWorkspace,
+    RebuildScriptDecl,
+    ScopeAbandoned,
+    ScopeIntegrated,
+    ScopeIntegrationRejected,
+    ScopeTerminalCommitted,
+    ScopeWorkspacePrepared,
+    WorkspaceActionFailed,
+    WorkspaceScopeKind,
+    WorkspaceTreeConfig,
+)
 from workflow_controller.plugins.graph import translator
 from workflow_controller.plugins.graph.driver import gates, prompts, scheduler
 from workflow_controller.plugins.graph.driver.dag import prefix_subgraph_nodes, subgraph_topology
@@ -88,6 +103,48 @@ def _resolve_timeout(raw: Any, default: float = 7200.0) -> float | None:
     return value if value > 0 else None
 
 
+def _workspace_tree_config(
+    config: Mapping[str, Any],
+    work_dir: Path,
+) -> WorkspaceTreeConfig | None:
+    """从工作流配置解析工作区隔离配置；未开启或兼容模式返回 None。"""
+    traceback_cfg = config.get("traceback")
+    if not isinstance(traceback_cfg, dict) or not traceback_cfg.get("enabled"):
+        return None
+    if traceback_cfg.get("mode", "workspace") != "workspace":
+        return None
+    workspace_cfg = traceback_cfg.get("workspace") or {}
+    claims_cfg = traceback_cfg.get("claims") or {}
+    manifest_cfg = workspace_cfg.get("manifest") or {}
+    rebuild_decls: dict[str, RebuildScriptDecl] = {}
+    for pathspec, decl in (manifest_cfg.get("rebuild_scripts") or {}).items():
+        if isinstance(decl, dict):
+            rebuild_decls[str(pathspec)] = RebuildScriptDecl(
+                cmd=str(decl.get("cmd", "")),
+                verify=str(decl.get("verify", "")),
+            )
+    return WorkspaceTreeConfig(
+        root_dir=str(work_dir),
+        conflict_policy=str(workspace_cfg.get("conflict_policy", "git_merge")),
+        retain_after_merge=bool(workspace_cfg.get("retain_after_merge", False)),
+        claims_enforce=bool(claims_cfg.get("enforce", False)),
+        merge=tuple(str(p) for p in manifest_cfg.get("merge") or ()),
+        writer_local=tuple(str(p) for p in manifest_cfg.get("writer_local") or ()),
+        shared_readonly=tuple(str(p) for p in manifest_cfg.get("shared_readonly") or ()),
+        shared_exclusive=tuple(str(p) for p in manifest_cfg.get("shared_exclusive") or ()),
+        external=tuple(str(p) for p in manifest_cfg.get("external") or ()),
+        rebuild_scripts=rebuild_decls,
+    )
+
+
+def _node_writes(node: Mapping[str, Any]) -> tuple[str, ...]:
+    """节点声明的写路径 glob（claims 软预检登记面）。"""
+    writes = node.get("writes")
+    if not isinstance(writes, list):
+        return ()
+    return tuple(str(item) for item in writes if str(item))
+
+
 # 运行配置项键集：构造入参与驱动快照 options 共用，防两处键漂移
 RUNNER_OPTION_KEYS = (
     "runtime",
@@ -113,13 +170,16 @@ def pick_runner_options(src: Mapping[str, Any]) -> dict[str, Any]:
     return {k: src[k] for k in RUNNER_OPTION_KEYS if src.get(k) is not None}
 
 
-# 节点活动阶段：执行（bash 进程 / agent 成员）→ 子图读取 → 报告落盘 → 验收
+# 节点活动阶段：建区等待 → 执行（bash 进程 / agent 成员）→ 终态提交等待 →
+# 子图读取 → 报告落盘 → 验收 → 集成等待
+_PHASE_WORKSPACE = "workspace"
 _PHASE_EXEC_PROC = "exec_proc"
 _PHASE_SPAWN = "spawn"
 _PHASE_RUNNING = "running"
 _PHASE_CONTINUE = "continue"
 _PHASE_STOPPING = "stopping"
 _PHASE_PAUSED_WAIT = "paused_wait"
+_PHASE_TERMINAL = "terminal"
 _PHASE_SUB_READ = "sub_read"
 _PHASE_REPORT = "report"
 _PHASE_VERIFY_PROC = "verify_proc"
@@ -130,6 +190,7 @@ _PHASE_VERIFY_STOPPING = "verify_stopping"
 _PHASE_VERIFY_PAUSED_WAIT = "verify_paused_wait"
 _PHASE_VERDICT_SPAWN = "verdict_spawn"
 _PHASE_VERDICT_RUNNING = "verdict_running"
+_PHASE_INTEGRATION = "integration"
 
 _VERIFY_PHASES = frozenset(
     {
@@ -174,6 +235,12 @@ class NodeActivity:
     verify_tail: list[str] = field(default_factory=list)
     verify_kill_pending: bool = False
     restoring_missing: bool = False
+    # 节点作用域工作区映射：建区回执回填，executor/verifier 共用
+    workspace_path: str | None = None
+    workspace_scope_id: str | None = None
+    workspace_scope_epoch: int = 0
+    # 验收通过但集成未回执期间暂存的通过档案字段
+    pass_verify: dict[str, Any] | None = None
 
 
 def _resume_reconcile_target(
@@ -226,6 +293,11 @@ class GraphDriver:
         self._user_prompt_path = user_prompt_path
         self._applied_reopen_at = applied_reopen_at
         self._init_runner_options(options or {})
+        # 工作区隔离配置：未开启为 None，出生派发与目录注入据此分流
+        self._workspace_config = _workspace_tree_config(program.config, work_dir)
+        self._dag_needs_members = any(self._node_needs_member(n) for n in self._dag.nodes)
+        # 建区键序号：驱动生命周期内单调递增，保证不重号
+        self._workspace_seq = 0
         # 步进状态（runtime-only；恢复后由调度重建）
         self._nodes: dict[str, NodeActivity] = {}
         self._agents_ready = program.agents_dir is None
@@ -684,6 +756,18 @@ class GraphDriver:
             self._on_artifact(note, actions)
         elif isinstance(note, TimerFired):
             self._on_timer(note, actions)
+        elif isinstance(note, ScopeWorkspacePrepared):
+            self._on_workspace_prepared(note, actions)
+        elif isinstance(note, ScopeAbandoned):
+            self._on_workspace_abandoned(note, actions)
+        elif isinstance(note, ScopeTerminalCommitted):
+            self._on_scope_terminal_committed(note, actions)
+        elif isinstance(note, ScopeIntegrated):
+            self._on_scope_integrated(note, actions)
+        elif isinstance(note, ScopeIntegrationRejected):
+            self._on_scope_integration_rejected(note, actions)
+        elif isinstance(note, WorkspaceActionFailed):
+            self._on_workspace_failed(note, actions)
         elif isinstance(note, SessionControlApplied):
             self._on_member_control(note, world, actions)
 
@@ -1129,11 +1213,107 @@ class GraphDriver:
                 spec_override=SessionSpec(
                     name=f"graph:{act.node_id}",
                     prompt=continue_prompt,
-                    cwd=str(self._work_dir),
+                    cwd=self._node_workspace(act.node_id) or str(self._work_dir),
                 ),
                 context_override=self._restart_context(act),
             )
         )
+
+    def _on_workspace_prepared(
+        self, note: ScopeWorkspacePrepared, actions: list[RunAction]
+    ) -> None:
+        """建区回执：记录工作区映射（活动与节点档案），补发被挂起的执行出生。"""
+        act = self._activity_by_context(note.context)
+        if act is None or act.phase != _PHASE_WORKSPACE:
+            return
+        act.workspace_path = note.workspace_path
+        act.workspace_scope_id = note.scope_id
+        act.workspace_scope_epoch = note.scope_epoch
+        self._state.set_node_workspace(
+            act.node_id, note.scope_id, note.scope_epoch, note.workspace_path
+        )
+        node = self._dag_node(act.node_id)
+        if node is None:
+            self._drop_activity(act)
+            return
+        ctx = {
+            **self._program.variables,
+            "node_id": act.node_id,
+            "attempt": str(act.attempt),
+        }
+        member_node = node.get("task_type") == "agent" or (
+            node.get("task_type") == "generator" and node.get("generator_type", "agent") != "bash"
+        )
+        if member_node:
+            act.phase = _PHASE_SPAWN
+            self._spawn_member_node(node, act.node_id, ctx, act.attempt, actions)
+        else:
+            self._spawn_bash_node(node, act.node_id, ctx, act.attempt, actions)
+
+    def _on_workspace_abandoned(self, note: ScopeAbandoned, actions: list[RunAction]) -> None:
+        """废弃回执：清节点档案的旧作用域映射，补发建区（重试的新作用域）。"""
+        act = self._activity_by_context(note.context)
+        if act is None or act.phase != _PHASE_WORKSPACE:
+            return
+        self._state.clear_node_workspace(act.node_id)
+        node = self._dag_node(act.node_id) or {}
+        self._emit_prepare_scope(act, actions, writes=_node_writes(node))
+
+    def _on_scope_terminal_committed(
+        self, note: ScopeTerminalCommitted, actions: list[RunAction]
+    ) -> None:
+        """终态提交回执：执行态已静止落账，继续执行收尾后的推进。"""
+        act = self._activity_by_context(note.context)
+        if act is None or act.phase != _PHASE_TERMINAL:
+            return
+        node = self._dag_node(act.node_id)
+        if node is None:
+            self._drop_activity(act)
+            return
+        self._advance_after_executor(act, node, actions)
+
+    def _on_scope_integrated(self, note: ScopeIntegrated, actions: list[RunAction]) -> None:
+        """集成成功回执：节点此刻才落 passed，下游随调度解锁。"""
+        act = self._activity_by_context(note.context)
+        if act is None or act.phase != _PHASE_INTEGRATION:
+            return
+        verify = act.pass_verify
+        act.pass_verify = None
+        self._finish_node(act, "passed", actions, verify=verify)
+
+    def _on_scope_integration_rejected(
+        self, note: ScopeIntegrationRejected, actions: list[RunAction]
+    ) -> None:
+        """集成冲突回执：节点未通过，按验收失败路径处理（重试先废弃旧作用域）。"""
+        act = self._activity_by_context(note.context)
+        if act is None or act.phase != _PHASE_INTEGRATION:
+            return
+        paths = ", ".join(note.conflict_paths)
+        reason = f"集成冲突: {paths}" if paths else "集成冲突"
+        acc = (self._dag_node(act.node_id) or {}).get("acceptance") or {}
+        self._apply_verify_failure(
+            act, acc, self._verify_extra_fields(act, reason), reason, actions
+        )
+
+    def _on_workspace_failed(self, note: WorkspaceActionFailed, actions: list[RunAction]) -> None:
+        """工作区动作失败回执：按所处相位收尾，不降级共享目录继续跑。"""
+        act = self._activity_by_context(note.context)
+        if act is None:
+            return
+        if act.phase == _PHASE_WORKSPACE:
+            verb = "建立" if note.action == "PrepareScopeWorkspace" else "废弃"
+            act.executor_error = f"节点工作区{verb}失败: {note.error}"
+            self._after_executor(act, actions)
+            return
+        if act.phase == _PHASE_TERMINAL:
+            self._conclude_verify(act, False, f"节点终态提交失败: {note.error}", actions)
+            return
+        if act.phase == _PHASE_INTEGRATION:
+            reason = f"节点集成失败: {note.error}"
+            acc = (self._dag_node(act.node_id) or {}).get("acceptance") or {}
+            self._apply_verify_failure(
+                act, acc, self._verify_extra_fields(act, reason), reason, actions
+            )
 
     def _on_member_control(
         self,
@@ -1426,7 +1606,13 @@ class GraphDriver:
         ready = scheduler.select_ready_nodes(self._dag, self._state)
         if not ready:
             return actions
-        if not self._agents_ready and any(self._node_needs_member(n) for n in ready):
+        # 工作区隔离开启时软链必须先进基线（首个建区动作触发基线导入，
+        # 之后才落的软链不会出现在任何作用域工作区），故按全图是否含
+        # 成员节点把关，不限当轮就绪集
+        if not self._agents_ready and (
+            any(self._node_needs_member(n) for n in ready)
+            or (self._workspace_config is not None and self._dag_needs_members)
+        ):
             # agent 成员出生前先备好 cwd 下的 agents 软链（opencode 发现面）
             if not self._agents_prep_inflight:
                 self._agents_prep_inflight = True
@@ -1471,17 +1657,77 @@ class GraphDriver:
             if self._start_merged_generator(node, node_id, ctx, attempt, actions):
                 return actions
             if node.get("generator_type") == "bash":
+                if self._await_node_workspace(node, node_id, attempt, actions):
+                    return actions
                 return self._spawn_bash_node(node, node_id, ctx, attempt, actions)
 
         if task_type == "bash":
+            if self._await_node_workspace(node, node_id, attempt, actions):
+                return actions
             return self._spawn_bash_node(node, node_id, ctx, attempt, actions)
 
         # agent 成员（执行器或 generator 编排）
         reused = self._reuse_member_node(node, node_id, existing_sid, attempt, world, actions)
         if reused is not None:
             return reused
+        if self._await_node_workspace(node, node_id, attempt, actions):
+            return actions
         self._spawn_member_node(node, node_id, ctx, attempt, actions)
         return actions
+
+    def _await_node_workspace(
+        self,
+        node: dict[str, Any],
+        node_id: str,
+        attempt: int,
+        actions: list[RunAction],
+    ) -> bool:
+        """开启工作区隔离且本代无在用工作区时先补工作区动作。
+
+        节点档案残留旧作用域（重试/回滚重排）时先废弃再建新，避免旧
+        作用域留 ACTIVE 无人回收；无残留直接建区。回执到达后再出生执行。
+        """
+        if self._workspace_config is None:
+            return False
+        act = self._nodes.get(node_id)
+        if act is not None and act.workspace_path is not None:
+            return False
+        if act is None:
+            act = NodeActivity(node_id=node_id, phase=_PHASE_WORKSPACE, attempt=attempt)
+            self._nodes[node_id] = act
+        act.phase = _PHASE_WORKSPACE
+        stale = self._state.node_workspace(node_id)
+        if stale is not None:
+            self._workspace_seq += 1
+            actions.append(
+                AbandonScope(
+                    scope_id=stale[0],
+                    expected_scope_epoch=stale[1],
+                    # 操作号按作用域与代次定死：崩溃后重发的是同一请求，核心按它识别重放
+                    client_op_id=f"abandon-{stale[0]}-e{stale[1]}",
+                    context=f"node={node_id}",
+                )
+            )
+            return True
+        self._emit_prepare_scope(act, actions, writes=_node_writes(node))
+        return True
+
+    def _emit_prepare_scope(
+        self, act: NodeActivity, actions: list[RunAction], *, writes: tuple[str, ...] = ()
+    ) -> None:
+        """发建区动作：键序号驱动内单调递增，保证不重号。"""
+        self._workspace_seq += 1
+        actions.append(
+            PrepareScopeWorkspace(
+                config=self._workspace_config,
+                scope_key=f"{act.node_id}-w{self._workspace_seq}",
+                client_op_id=f"prepare-{self._workspace_seq}",
+                scope_kind=WorkspaceScopeKind.MAIN_WRITER,
+                owner_ref=act.node_id,
+                writes=writes,
+                context=f"node={act.node_id}",
+            )
+        )
 
     def _start_merged_generator(
         self,
@@ -1498,6 +1744,8 @@ class GraphDriver:
         ):
             return False
         act = NodeActivity(node_id=node_id, phase=_PHASE_SUB_READ, attempt=attempt)
+        # 已编排的 generator 沿用原作用域：执行与终态提交已在其中完成
+        self._backfill_workspace_mapping(act)
         self._nodes[node_id] = act
         if merged:
             self._enter_verify(act, actions)
@@ -1528,6 +1776,9 @@ class GraphDriver:
         self._nodes[node_id] = act
         if reuse_sid is None:
             return None
+        # 仅复用分支回填：全新执行的工作区由后续建区动作建立、回执再填映射，
+        # 提前回填会让建区判定误以为工作区已在位
+        self._backfill_workspace_mapping(act)
         act.max_continues = 0
         act.session_id = reuse_sid
         info = self._world_session(world, reuse_sid)
@@ -1582,15 +1833,21 @@ class GraphDriver:
         self, node: dict, node_id: str, ctx: dict, attempt: int, actions: list[RunAction]
     ) -> list[RunAction]:
         """bash 节点起进程（generator 与 task 两条派发入口共用）。"""
-        self._nodes[node_id] = NodeActivity(
-            node_id=node_id, phase=_PHASE_EXEC_PROC, attempt=attempt
-        )
+        act = self._nodes.get(node_id)
+        if act is None:
+            act = NodeActivity(node_id=node_id, phase=_PHASE_EXEC_PROC, attempt=attempt)
+            self._nodes[node_id] = act
+        act.phase = _PHASE_EXEC_PROC
+        workspace = self._node_workspace(node_id)
+        # bash 节点无会话出生回执：派进程即本代执行起点，running 档案事件
+        # 在此补发（外部超时检测的事实源；成员节点由激活回执路径发）
+        self._emit_node_history(actions, node_id, "running", attempt=attempt)
         actions.append(
             StartProcess(
                 cmd=render(node.get("command", "true"), ctx),
-                cwd=str(self._work_dir),
+                cwd=workspace or str(self._work_dir),
                 context=f"node={node_id}",
-                env=self._graph_env(),
+                env=self._graph_env(workspace),
             )
         )
         return actions
@@ -1639,7 +1896,7 @@ class GraphDriver:
         return actions
 
     def _after_executor(self, act: NodeActivity, actions: list[RunAction]) -> None:
-        """执行阶段收口：generator 先读子图，report 启用先落盘，再进验收。"""
+        """执行阶段收尾：隔离时先过闸门落终态执行态，再按节点形态推进。"""
         node = self._dag_node(act.node_id)
         if node is None:
             self._drop_activity(act)
@@ -1647,6 +1904,29 @@ class GraphDriver:
         if act.phase == _PHASE_SUB_READ:
             self._merge_or_verify(act, actions)
             return
+        if (
+            self._workspace_config is not None
+            and act.workspace_scope_id is not None
+            and act.executor_error is None
+        ):
+            # 执行态先静止落账（闸门内提交 + terminal 检查点），回执到达
+            # 才允许验收单元出生——否则验收可能读到仍在变化的文件
+            act.phase = _PHASE_TERMINAL
+            self._workspace_seq += 1
+            actions.append(
+                CommitScopeTerminal(
+                    scope_id=act.workspace_scope_id,
+                    client_op_id=f"terminal-{self._workspace_seq}",
+                    context=f"node={act.node_id}",
+                )
+            )
+            return
+        self._advance_after_executor(act, node, actions)
+
+    def _advance_after_executor(
+        self, act: NodeActivity, node: dict[str, Any], actions: list[RunAction]
+    ) -> None:
+        """执行收尾后的推进：generator 读子图、report 落盘或直接进验收。"""
         if node.get("task_type") == "generator" and not act.executor_error:
             act.phase = _PHASE_SUB_READ
             ctx = {
@@ -1667,7 +1947,7 @@ class GraphDriver:
             actions.append(
                 StartProcess(
                     cmd=self._report_command(act, node, ctx),
-                    cwd=str(self._work_dir),
+                    cwd=self._node_workspace(act.node_id) or str(self._work_dir),
                     context=f"node={act.node_id}/report",
                     stream=False,
                 )
@@ -1693,7 +1973,7 @@ class GraphDriver:
             return
         if not acc.get("enabled", False):
             self._merge_subgraph(act)
-            self._finish_node(act, "passed", actions)
+            self._pass_node(act, actions)
             return
         ctx = {
             **self._program.variables,
@@ -1728,12 +2008,13 @@ class GraphDriver:
         script = render(acc.get("script", "true"), ctx)
         act.verify = {"verify_type": "script", "script": script}
         self._arm_timer(act, _TIMER_VERIFY_SCRIPT, _VERIFY_SCRIPT_TIMEOUT_S, actions)
+        verify_workspace = self._node_workspace(act.node_id)
         actions.append(
             StartProcess(
                 cmd=script,
-                cwd=str(self._work_dir),
+                cwd=verify_workspace or str(self._work_dir),
                 context=f"node={act.node_id}/verify",
-                env=self._graph_env(),
+                env=self._graph_env(verify_workspace),
             )
         )
 
@@ -1793,18 +2074,40 @@ class GraphDriver:
         reason: str,
         actions: list[RunAction],
     ) -> None:
-        """验收结论落账：通过合并子图，失败按 retry/continue/rollback/fail 去向。"""
+        """验收结论落账：通过合并子图并走集成定序，失败按 retry/continue/rollback/fail 去向。"""
         node = self._dag_node(act.node_id)
         acc = node.get("acceptance") or {}
         verify_extra = self._verify_extra_fields(act, reason)
         self._state.clear_verify_session_id(act.node_id)
         if passed:
             self._merge_subgraph(act)
-            self._finish_node(act, "passed", actions, verify=verify_extra)
             self._last_verify_reason.pop(act.node_id, None)
+            self._pass_node(act, actions, verify=verify_extra)
             return
         # 验收失败：failure_reason 只记执行阶段的错误，验收失败原因归 verify_reason
         self._apply_verify_failure(act, acc, verify_extra, reason, actions)
+
+    def _pass_node(
+        self,
+        act: NodeActivity,
+        actions: list[RunAction],
+        verify: dict[str, Any] | None = None,
+    ) -> None:
+        """验收通过收尾：隔离时先进待集成相位发集成动作，回执到达才落 passed。"""
+        if self._workspace_config is not None and act.workspace_scope_id is not None:
+            act.phase = _PHASE_INTEGRATION
+            act.pass_verify = verify
+            self._workspace_seq += 1
+            actions.append(
+                IntegrateScope(
+                    scope_id=act.workspace_scope_id,
+                    client_op_id=f"integrate-{self._workspace_seq}",
+                    receipt=f"{act.node_id}/attempt-{act.attempt}/verify-passed",
+                    context=f"node={act.node_id}",
+                )
+            )
+            return
+        self._finish_node(act, "passed", actions, verify=verify)
 
     def _apply_verify_failure(
         self,
@@ -1961,13 +2264,31 @@ class GraphDriver:
         )
         self._state.set_subgraph_nodes(act.node_id, topology)
 
-    def _graph_env(self) -> dict[str, str]:
-        if self._user_prompt_path is None:
-            return {}
-        return {
-            "WORK_DIR": str(self._work_dir),
-            "USER_PROMPT": str(self._user_prompt_path),
-        }
+    def _graph_env(self, workspace: str | None = None) -> dict[str, str]:
+        """进程/成员的环境注入：写者工作区在位时工作目录变量指向其自身。"""
+        env: dict[str, str] = {}
+        if self._user_prompt_path is not None:
+            env["WORK_DIR"] = str(self._work_dir)
+            env["USER_PROMPT"] = str(self._user_prompt_path)
+        if workspace is not None:
+            env["WORKSPACE_DIR"] = workspace
+            env["WORK_DIR"] = workspace
+        return env
+
+    def _node_workspace(self, node_id: str) -> str | None:
+        """节点当前的作用域工作区路径：活动优先，回退节点档案（恢复后续跑）。"""
+        act = self._nodes.get(node_id)
+        if act is not None and act.workspace_path is not None:
+            return act.workspace_path
+        mapping = self._state.node_workspace(node_id)
+        return mapping[2] if mapping is not None else None
+
+    def _backfill_workspace_mapping(self, act: NodeActivity) -> None:
+        """把节点档案的作用域映射回填到重建的活动（缺了映射会跳过终态提交与集成）。"""
+        mapping = self._state.node_workspace(act.node_id)
+        if mapping is None:
+            return
+        act.workspace_scope_id, act.workspace_scope_epoch, act.workspace_path = mapping
 
     def _member_spec(
         self,
@@ -1995,14 +2316,15 @@ class GraphDriver:
         if self._cli_wrapper is not None:
             config_overrides["cli_wrapper"] = self._cli_wrapper or ""
         config_overrides["model_pinned"] = self._model_pinned
+        workspace = self._node_workspace(node_id)
         return SessionSpec(
             name=name,
             prompt=prompt,
-            cwd=str(self._work_dir),
+            cwd=workspace or str(self._work_dir),
             agent_name=agent_name,
             model=self._model,
             provider_index=self._provider_index,
-            env_overrides=self._graph_env(),
+            env_overrides=self._graph_env(workspace),
             loop=LoopConfig(max_iterations=int(loop_max_iter), evaluator=loop_evaluator),
             config_overrides=config_overrides,
             reviewer_profile=self._reviewer_profile_json(),
@@ -2121,7 +2443,7 @@ class GraphDriver:
         return None
 
     def _reuse_activity(self, node_id: str, session_id: str) -> NodeActivity:
-        """为 stopped 节点重建等待活动（组恢复/成员恢复的续跑面）。"""
+        """为 stopped 节点重建等待活动（组恢复/成员恢复的续跑面），带回档案里的作用域映射。"""
         act = self._nodes.get(node_id)
         if act is not None:
             return act
@@ -2135,6 +2457,7 @@ class GraphDriver:
             # 复用路径保持原超时语义：不续跑，超时即失败
             max_continues=0,
         )
+        self._backfill_workspace_mapping(act)
         self._nodes[node_id] = act
         return act
 
@@ -2142,7 +2465,7 @@ class GraphDriver:
         return SessionSpec(
             name=f"graph:{node_id}",
             prompt="",
-            cwd=str(self._work_dir),
+            cwd=self._node_workspace(node_id) or str(self._work_dir),
             model=self._model,
             provider_index=self._provider_index,
             config_overrides={
