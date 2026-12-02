@@ -120,6 +120,9 @@ async def test_delete_ignores_idle_session_references(tmp_path: Path) -> None:
             reviewer=SessionReviewerConfig(provider_index=0),
         ),
     )
+    # 真终态历史会话：不在激活/起始窗口（默认 loop_status="yes" 会被当作
+    # 待首轮 query 的 starting 会话而拦截删除）。
+    session.loop_status = "no"
     persisted: list[Session] = []
     pool = _pool([session], persisted)
     api = AuthAPI(SimpleNamespace(auth_rotator=rotator, pool=pool))
@@ -254,6 +257,7 @@ async def test_delete_allows_terminal_idle_without_pause_flag(tmp_path: Path) ->
     rotator = _rotator(tmp_path)
     session = Session(config=SessionConfig(name="done", provider_index=1))
     session.state = SessionState.IDLE
+    session.loop_status = "no"
     session.stop_reason = "completed"
     pool = _pool([session])
     api = AuthAPI(SimpleNamespace(auth_rotator=rotator, pool=pool))
@@ -378,6 +382,7 @@ async def test_delete_delegates_blocking_rotator_io_to_thread_pool(
     """
     rotator = _rotator(tmp_path)
     session = Session(config=SessionConfig(name="idle", provider_index=0))
+    session.loop_status = "no"
     pool = _pool([session])
     api = AuthAPI(SimpleNamespace(auth_rotator=rotator, pool=pool))
     seen: list[tuple[object, tuple[object, ...]]] = []
@@ -390,3 +395,41 @@ async def test_delete_delegates_blocking_rotator_io_to_thread_pool(
 
     assert await api.delete_provider(0)
     assert seen == [(rotator.delete_provider, (0,))]
+
+
+async def test_set_keys_validated_refuses_bound_slot_reorder(tmp_path: Path) -> None:
+    """POST /auth/keys 与 PUT /auth/settings 共用槽位保护：运行中会话绑定
+    被重排/替换的槽位时 409，避免首轮 query 按旧索引静默热错绑。"""
+    rotator = _rotator(tmp_path)
+    session = Session(config=SessionConfig(name="busy", provider_index=0))
+    session.state = SessionState.RUNNING
+    pool = _pool([session])
+    api = AuthAPI(SimpleNamespace(auth_rotator=rotator, pool=pool))
+
+    with pytest.raises(ProviderInUseError, match=session.id):
+        await api.set_keys_validated(
+            [
+                {
+                    "key": "sk-keep",
+                    "model": "keep",
+                    "base_url": "https://keep.test",
+                    "runtime": "claude_cli",
+                },
+                {"key": "sk-old", "model": "old", "base_url": "https://old.test"},
+            ]
+        )
+    assert [p.key for p in rotator.get_providers()] == ["sk-old", "sk-keep"]
+
+
+def test_invalid_provider_type_reports_settings_file_and_entry(tmp_path: Path) -> None:
+    """手工编辑 settings.conf 的非法 type 报出文件与条目，而非裸枚举 traceback。"""
+    GlobalSettings(
+        api_keys=[{"type": "chatgpt_subscripton", "model": "m", "runtime": "codex_cli"}]
+    ).save(tmp_path / "settings.conf")
+
+    with pytest.raises(ValueError) as excinfo:
+        AuthRotator(state_path=tmp_path / "auth_state.json", env_path=tmp_path / ".env")
+
+    message = str(excinfo.value)
+    assert str(tmp_path / "settings.conf") in message
+    assert "chatgpt_subscripton" in message

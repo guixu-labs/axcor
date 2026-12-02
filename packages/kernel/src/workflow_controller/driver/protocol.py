@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from workflow_controller.driver.provider_env_builder import DEFAULT_PROVIDER_ENV_BUILDER
@@ -47,6 +48,13 @@ READ_ONLY_BASE_DISALLOWED_TOOLS = [
 ]
 
 
+@dataclass(frozen=True)
+class SubscriptionBinding:
+    """Bind a driver query to the local subscription directory."""
+
+    home: Path
+
+
 class Driver(ABC):
     """Abstract driver for running an AI coding agent."""
 
@@ -54,6 +62,8 @@ class Driver(ABC):
     #: Claude 驱动覆写为各自默认模型，opencode 走其配置默认。
     evaluation_default_model: str = ""
     provider_env_builder = DEFAULT_PROVIDER_ENV_BUILDER
+
+    _supports_subscription_binding = False
 
     def __init__(self, *, permission_mode: str = "bypassPermissions") -> None:
         self._permission_mode = permission_mode
@@ -96,6 +106,7 @@ class Driver(ABC):
         disallowed_tools: list[str] | None = None,
         permission_mode: str = "",
         env: dict[str, str] | None = None,
+        provider_binding: SubscriptionBinding | None = None,
         hooks: DriverHooks | None = None,
         system_prompt: str = "",
         agent_name: str = "",
@@ -105,11 +116,17 @@ class Driver(ABC):
         ``hooks`` lets in-process runtimes (SDK/opencode) route tool-use / stop
         interception to the reviewer; the CLI runtime ignores it (it uses the
         HTTP hook server configured via .claude/settings.json).
+        Drivers must reject a subscription binding unless they support it.
         """
         ...
 
     def query_for_evaluation(
-        self, prompt: str, *, model: str | None, env: dict[str, str]
+        self,
+        prompt: str,
+        *,
+        model: str | None,
+        env: dict[str, str],
+        provider_binding: SubscriptionBinding | None = None,
     ) -> AsyncIterator[Event]:
         """Query once for a feedback evaluation with the evaluation tool restrictions.
 
@@ -123,10 +140,17 @@ class Driver(ABC):
             allowed_tools=[],
             disallowed_tools=[*READ_ONLY_BASE_DISALLOWED_TOOLS, "NotebookRead", "Read"],
             env=env,
+            **({"provider_binding": provider_binding} if provider_binding is not None else {}),
         )
 
     async def query_for_worker_probe(
-        self, prompt: str, *, model: str, cwd: str, env: dict[str, str]
+        self,
+        prompt: str,
+        *,
+        model: str,
+        cwd: str,
+        env: dict[str, str],
+        provider_binding: SubscriptionBinding | None = None,
     ) -> AsyncIterator[Event]:
         """Run a restricted probe through its first successful response."""
         from workflow_controller.session.events import EventType
@@ -140,6 +164,7 @@ class Driver(ABC):
             disallowed_tools=list(READ_ONLY_BASE_DISALLOWED_TOOLS),
             permission_mode="",
             env=env,
+            **({"provider_binding": provider_binding} if provider_binding is not None else {}),
         ):
             yield event
             if event.event_type == EventType.ASSISTANT_MESSAGE or (
@@ -181,3 +206,14 @@ class Driver(ABC):
         hook_server_port: int,
     ) -> None:
         """Prepare runtime-local hook configuration before activation."""
+
+    async def validate_session_hooks(
+        self,
+        project_dir: Path,
+        *,
+        provider_binding: SubscriptionBinding,
+        env: dict[str, str],
+        hooks: DriverHooks,
+    ) -> None:
+        """Validate project hooks before activating a subscription session."""
+        raise ValueError("Driver does not support subscription hook validation")

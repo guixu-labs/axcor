@@ -22,7 +22,7 @@ from collections import deque
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -44,6 +44,7 @@ from workflow_controller.driver.hooks import (
     DriverHooks,
     SubagentProgressBridge,
 )
+from workflow_controller.driver.protocol import SubscriptionBinding
 from workflow_controller.session.events import EventType
 
 _QUERY_ENV = {
@@ -578,6 +579,7 @@ class TestCodexProcEnv:
         [
             ("authentication failed", "auth_error"),
             ("HTTP 429: too many requests", "rejected"),
+            ("You’ve hit your usage limit. Try again later.", "rejected"),
         ],
     )
     def test_turn_failed_error_text_becomes_limit_signal(self, message, kind):
@@ -611,9 +613,18 @@ class TestCodexProcEnv:
             "HTTP 429: too many requests. Try again at 18:30",
             now=now,
         )
+        hinted_meridiem = _resolve_codex_reset_at(
+            "You’ve hit your usage limit. Try again at 6:30 PM.",
+            now=now,
+        )
+        hinted_date = _resolve_codex_reset_at(
+            "You’ve hit your usage limit. Try again at Nov 30th, 2026 6:30 PM.",
+            now=now,
+        )
         fallback = _resolve_codex_reset_at("HTTP 429: too many requests", now=now)
 
-        assert hinted == now.replace(hour=18, minute=30)
+        assert hinted == hinted_meridiem == now.replace(hour=18, minute=30)
+        assert hinted_date == datetime(2026, 11, 30, 18, 30, tzinfo=UTC)
         assert fallback == now + timedelta(hours=5)
 
 
@@ -1004,7 +1015,17 @@ async def test_query_rejects_system_prompt():
 
 
 @pytest.mark.asyncio
-async def test_query_missing_provider_api_key_rejects_before_spawn(monkeypatch):
+@pytest.mark.parametrize(
+    "env",
+    [
+        None,
+        {
+            "WORKFLOW_CONTROLLER_CODEX_AUTH_MODE": "chatgpt_subscription",
+            "WORKFLOW_CONTROLLER_CODEX_HOME": "/tmp/host-codex-home",
+        },
+    ],
+)
+async def test_query_missing_provider_api_key_rejects_before_spawn(monkeypatch, env):
     def fake_spawn(*args, **kwargs):
         raise AssertionError("codex must not spawn without provider credentials")
 
@@ -1013,7 +1034,7 @@ async def test_query_missing_provider_api_key_rejects_before_spawn(monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "host-openai-secret")
     monkeypatch.setenv("CODEX_HOME", "/tmp/host-codex-home")
     driver = CodexCLIDriver()
-    events = [event async for event in driver.query("hi", model="gpt-test")]
+    events = [event async for event in driver.query("hi", model="gpt-test", env=env)]
 
     assert [event.event_type for event in events] == [
         EventType.USER_MESSAGE,
@@ -1242,6 +1263,250 @@ class _FakeCodexProc:
 
     async def wait(self) -> int:
         return self.returncode
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "trust_status", ["trusted", "untrusted", "modified", "missing", "disabled"]
+)
+async def test_subscription_activation_checks_hooks_with_same_sanitized_home_as_query(
+    monkeypatch, tmp_path, trust_status
+):
+    """A subscription Worker runs only with enabled and trusted project hooks."""
+    home = tmp_path / "codex-subscription"
+    for key in ("OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN"):
+        monkeypatch.setenv(key, "ambient")
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "unrelated-home"))
+    app_server = AsyncMock()
+    app_server.returncode = 0
+    app_server.stdin = Mock()
+    app_server.stdin.drain = AsyncMock()
+    app_server.stdout = asyncio.StreamReader()
+    project = tmp_path.resolve()
+    listed_hooks = [
+        {
+            "sourcePath": str(project / ".codex" / "hooks.json"),
+            "eventName": event[0].lower() + event[1:],
+            "handlerType": "command",
+            "command": groups[0]["hooks"][0]["command"],
+            "enabled": event != "Stop" or trust_status != "disabled",
+            "trustStatus": trust_status
+            if event == "Stop" and trust_status != "disabled"
+            else "trusted",
+        }
+        for event, groups in CodexHookConfigWriter.build_config()["hooks"].items()
+        if event != "Stop" or trust_status != "missing"
+    ]
+    for response in (
+        {"id": 0, "result": {}},
+        {"method": "notification"},
+        {"id": 1, "result": {"data": [{"cwd": str(project), "errors": [], "hooks": listed_hooks}]}},
+    ):
+        app_server.stdout.feed_data((json.dumps(response) + "\n").encode())
+    app_server.stdout.feed_eof()
+    execution = _FakeCodexProc(0, [b'{"type":"turn.completed","usage":{}}\n'], [])
+    spawn = AsyncMock(side_effect=[app_server, execution])
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+
+    driver = CodexCLIDriver(codex_bin="codex-test")
+    binding = SubscriptionBinding(home)
+    hooks = DriverHooks(
+        session_id="session-1",
+        runtime_hook_config_valid=lambda: True,
+        hook_server_base_url="http://127.0.0.1:18765",
+    )
+    if trust_status == "trusted":
+        await driver.validate_session_hooks(tmp_path, provider_binding=binding, env={}, hooks=hooks)
+    else:
+        with pytest.raises(ValueError, match="Could not verify Codex project hook trust"):
+            await driver.validate_session_hooks(
+                tmp_path, provider_binding=binding, env={}, hooks=hooks
+            )
+
+    inspect_hooks = spawn.call_args
+    assert inspect_hooks.args == ("codex-test", "app-server", "--listen", "stdio://")
+    request = json.loads(app_server.stdin.write.call_args.args[0])
+    assert request["method"] == "hooks/list"
+    assert request["params"]["cwds"] == [str(project)]
+    if trust_status != "trusted":
+        assert spawn.await_count == 1
+        return
+
+    events = [
+        event
+        async for event in driver.query(
+            "hi",
+            cwd=str(tmp_path),
+            provider_binding=binding,
+            model="gpt-test",
+            hooks=hooks,
+        )
+    ]
+
+    assert spawn.await_count == 2
+    run = spawn.call_args
+    assert run.args[:3] == ("codex-test", "exec", "--json")
+    assert 'model_provider="openai"' in run.args
+    assert 'forced_login_method="chatgpt"' in run.args
+    assert "--dangerously-bypass-hook-trust" not in run.args
+    assert inspect_hooks.kwargs["env"] == run.kwargs["env"]
+    env = run.kwargs["env"]
+    assert env["CODEX_HOME"] == str(home)
+    assert (
+        not {
+            "OPENAI_API_KEY",
+            "OPENAI_BASE_URL",
+            "CODEX_API_KEY",
+            "CODEX_ACCESS_TOKEN",
+            "WORKFLOW_CONTROLLER_CODEX_AUTH_MODE",
+            "WORKFLOW_CONTROLLER_CODEX_HOME",
+            "WORKFLOW_CONTROLLER_CODEX_API_KEY",
+        }
+        & env.keys()
+    )
+    assert home.is_dir()
+    assert EventType.STEP_FINISH in [event.event_type for event in events]
+
+
+@pytest.mark.asyncio
+async def test_subscription_hook_check_reports_missing_codex_binary(monkeypatch, tmp_path):
+    """codex 二进制缺失时提示安装/检查 PATH，而非误导为 hook 未信任。"""
+    spawn = AsyncMock(side_effect=FileNotFoundError("codex"))
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    hooks = DriverHooks(
+        session_id="session-1",
+        runtime_hook_config_valid=lambda: True,
+        hook_server_base_url="http://127.0.0.1:18765",
+    )
+    driver = CodexCLIDriver(codex_bin="codex-missing")
+
+    with pytest.raises(ValueError, match="Install the Codex CLI"):
+        await driver.validate_session_hooks(
+            tmp_path,
+            provider_binding=SubscriptionBinding(tmp_path / "codex-subscription"),
+            env={},
+            hooks=hooks,
+        )
+
+    assert spawn.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_subscription_hook_check_reports_unsupported_codex_cli(monkeypatch, tmp_path):
+    """app-server 不支持实验性 hooks/list（无结果）时提示升级 Codex CLI。"""
+    app_server = AsyncMock()
+    app_server.returncode = 0
+    app_server.stdin = Mock()
+    app_server.stdin.drain = AsyncMock()
+    app_server.stdout = asyncio.StreamReader()
+    app_server.stdout.feed_eof()
+    spawn = AsyncMock(return_value=app_server)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    hooks = DriverHooks(
+        session_id="session-1",
+        runtime_hook_config_valid=lambda: True,
+        hook_server_base_url="http://127.0.0.1:18765",
+    )
+    driver = CodexCLIDriver(codex_bin="codex-old")
+
+    with pytest.raises(ValueError, match="does not support the experimental hooks/list API"):
+        await driver.validate_session_hooks(
+            tmp_path,
+            provider_binding=SubscriptionBinding(tmp_path / "codex-subscription"),
+            env={},
+            hooks=hooks,
+        )
+
+    assert spawn.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_subscription_hook_check_reports_timeout_as_retryable(monkeypatch, tmp_path):
+    """探测超时不归入「CLI 不支持」，提示缓慢启动/瞬时挂起并建议重试激活。"""
+    from workflow_controller.driver import codex_cli
+
+    monkeypatch.setattr(codex_cli, "_HOOK_TRUST_TIMEOUT", 0.05)
+    app_server = AsyncMock()
+    app_server.returncode = 0
+    app_server.stdin = Mock()
+    app_server.stdin.drain = AsyncMock()
+    app_server.stdout = asyncio.StreamReader()  # 无响应也无 EOF → readline 挂起
+    app_server.stderr = asyncio.StreamReader()
+    app_server.stderr.feed_eof()
+    spawn = AsyncMock(return_value=app_server)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    hooks = DriverHooks(
+        session_id="session-1",
+        runtime_hook_config_valid=lambda: True,
+        hook_server_base_url="http://127.0.0.1:18765",
+    )
+    driver = CodexCLIDriver(codex_bin="codex-slow")
+
+    with pytest.raises(ValueError, match=r"did not respond within 0\.05 seconds"):
+        await driver.validate_session_hooks(
+            tmp_path,
+            provider_binding=SubscriptionBinding(tmp_path / "codex-subscription"),
+            env={},
+            hooks=hooks,
+        )
+
+    assert spawn.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_subscription_hook_check_drain_timeout_does_not_hang(monkeypatch, tmp_path):
+    """stderr 读端被外部持有而挂死时，收尾有防御性超时，不无限阻塞激活。"""
+    from workflow_controller.driver import codex_cli
+
+    monkeypatch.setattr(codex_cli, "_HOOK_TRUST_DRAIN_TIMEOUT", 0.05)
+    app_server = AsyncMock()
+    app_server.returncode = 0
+    app_server.stdin = Mock()
+    app_server.stdin.drain = AsyncMock()
+    app_server.stdout = asyncio.StreamReader()
+    app_server.stdout.feed_eof()  # 主路径：hooks/list 无结果 → UNSUPPORTED
+    app_server.stderr = asyncio.StreamReader()  # 永不 EOF → drain 挂死，靠防御性超时收尾
+    spawn = AsyncMock(return_value=app_server)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    hooks = DriverHooks(
+        session_id="session-1",
+        runtime_hook_config_valid=lambda: True,
+        hook_server_base_url="http://127.0.0.1:18765",
+    )
+    driver = CodexCLIDriver(codex_bin="codex-old")
+
+    with pytest.raises(ValueError, match="does not support the experimental hooks/list API"):
+        await driver.validate_session_hooks(
+            tmp_path,
+            provider_binding=SubscriptionBinding(tmp_path / "codex-subscription"),
+            env={},
+            hooks=hooks,
+        )
+
+    assert spawn.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_subscription_reports_exec_error_without_login_preflight(monkeypatch, tmp_path):
+    """The only subprocess is inference, and its error reaches the caller."""
+    execution = _FakeCodexProc(1, [], [b"Error: ChatGPT login is required.\n"])
+    spawn = AsyncMock(return_value=execution)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+
+    events = [
+        event
+        async for event in CodexCLIDriver().query(
+            "hi",
+            cwd=str(tmp_path),
+            provider_binding=SubscriptionBinding(tmp_path / "codex-subscription"),
+            model="gpt-test",
+        )
+    ]
+
+    assert spawn.call_count == 1
+    assert spawn.call_args.args[:3] == ("codex", "exec", "--json")
+    assert events[-2].event_type == EventType.ERROR
+    assert "ChatGPT login is required." in events[-2].data["error"]
 
 
 @pytest.mark.asyncio

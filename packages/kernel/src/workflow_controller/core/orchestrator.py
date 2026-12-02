@@ -113,6 +113,7 @@ if TYPE_CHECKING:
 
     from workflow_controller.core.auth_rotator import AuthRotator
     from workflow_controller.core.evaluator import Evaluator
+    from workflow_controller.driver.protocol import Driver, SubscriptionBinding
     from workflow_controller.session.session import Session
 
 logger = logging.getLogger(__name__)
@@ -951,11 +952,7 @@ class Orchestrator:
         try:
             await self.stop_session(session_id)
 
-            async def reset_session() -> None:
-                session.reset()
-                await self.pool.persist(session)
-
-            await self._activate_session(session, prepare=reset_session)
+            await self._activate_session(session, fresh=True)
         finally:
             self._restarting_sessions.discard(session_id)
             # 窗口内的终态事件被收尾判定短路；窗口关闭补发一次状态事件，
@@ -1132,16 +1129,18 @@ class Orchestrator:
         )
         generator.write_settings((project_dir or Path.cwd()).resolve())
 
-    def _refresh_runtime_hooks(self, runtime: str | None, project_dir: Path) -> None:
+    def _refresh_runtime_hooks(self, runtime: str | None, project_dir: Path) -> Driver:
         """让具体 driver 准备自己的本地 hook 配置。"""
         from workflow_controller.driver.factory import create_driver
 
-        create_driver(runtime or self.config.runtime).refresh_hooks(
+        driver = create_driver(runtime or self.config.runtime)
+        driver.refresh_hooks(
             project_dir,
             hook_server_active=self.hook_server_active,
             hook_server_host=self.config.hook_server.host,
             hook_server_port=self.effective_hook_server_port,
         )
+        return driver
 
     async def _restart_hook_server(self) -> None:
         """重载后重启 hook server：端口占用最多重试 3 次（间隔 0.3s）。"""
@@ -1228,6 +1227,7 @@ class Orchestrator:
         session: Session,
         *,
         prepare: Callable[[], Awaitable[None]] | None = None,
+        fresh: bool = False,
     ) -> None:
         """Create and start the runtime bound to ``session``.
 
@@ -1237,9 +1237,11 @@ class Orchestrator:
         """
         # Materialize configuration defaults before the runtime starts so
         # global provider/reviewer changes cannot affect this session later.
-        await self._ensure_session_snapshots(session)
-        await self._validate_session_provider_bindings(session)
-        self._refresh_runtime_hooks(session.config.runtime, Path(session.config.cwd))
+        await self._ensure_session_snapshots(session, fresh=fresh)
+        binding = await self._validate_session_provider_bindings(session, fresh=fresh)
+        subscription_home = str(binding.home) if binding is not None else None
+        project_dir = Path(session.config.cwd)
+        driver = self._refresh_runtime_hooks(session.config.runtime, project_dir)
         # 状态迁移事件接线：钩子随激活安装，session 终身有效（去激活后仍可发射）
         session.set_state_change_hook(self._schedule_session_state_event)
         session.set_outcome_emitter(self._emit_session_outcome_event)
@@ -1247,7 +1249,8 @@ class Orchestrator:
         # Set up session
         if self.auth_rotator is not None:
             session.set_auth_rotator(self.auth_rotator)
-        session.set_driver_hooks(self.make_driver_hooks(session.id))
+        driver_hooks = self.make_driver_hooks(session.id)
+        session.set_driver_hooks(driver_hooks)
         session.set_provider_change_callback(
             lambda provider_index, model: self._persist_session_provider(
                 session,
@@ -1256,12 +1259,30 @@ class Orchestrator:
             ),
         )
 
+        # 订阅 hook 信任校验在全局运行时锁外执行：codex app-server 探测
+        # 挂死时只阻塞本会话激活，不会卡住其他所有会话（锁内最多 5s 全场的
+        # 旧行为）。校验不依赖锁内状态（binding/driver/hooks 均已在锁前就绪）。
+        if binding is not None:
+            await driver.validate_session_hooks(
+                project_dir,
+                provider_binding=binding,
+                env=session.config.env_overrides or {},
+                hooks=driver_hooks,
+            )
+
         async with self._runtime_lock:
             existing = self._loop_tasks.get(session.id)
             if existing is not None and not existing.done():
                 return
             if prepare is not None:
                 await prepare()
+            if fresh:
+                session.reset()
+            if fresh or session.config.codex_subscription_home != subscription_home:
+                session.config.codex_subscription_home = subscription_home
+                if subscription_home:
+                    session.config.runtime = "codex_cli"
+                await self.pool.persist(session)
             await self._ensure_session_reviewer(session)
             loop = self._new_loop(session.id)
             evaluator = self._resolve_evaluator(session.config)
@@ -1387,11 +1408,13 @@ class Orchestrator:
         session.config.model = model
         await self.pool.persist(session)
 
-    async def _ensure_session_snapshots(self, session: Session) -> None:
+    async def _ensure_session_snapshots(self, session: Session, *, fresh: bool = False) -> None:
         from workflow_controller.driver.factory import resolve_runtime
 
         changed = False
         runtime = resolve_runtime(session.config.runtime or self.config.runtime)
+        if not fresh and session.config.codex_subscription_home and runtime != "codex_cli":
+            raise ValueError("Codex subscription session requires the Codex CLI runtime")
         if (
             session.config.provider_index is None
             and self.auth_rotator is not None
@@ -1439,7 +1462,10 @@ class Orchestrator:
         if changed:
             await self.pool.persist(session)
 
-    async def _validate_session_provider_bindings(self, session: Session) -> None:
+    async def _validate_session_provider_bindings(
+        self, session: Session, *, fresh: bool = False
+    ) -> SubscriptionBinding | None:
+        """Validate the provider bindings and return the selected subscription."""
         from workflow_controller.driver.factory import resolve_runtime
 
         runtime = resolve_runtime(session.config.runtime or self.config.runtime)
@@ -1447,11 +1473,31 @@ class Orchestrator:
             raise ValueError(f"worker runtime {runtime} requires a provider")
         rotator = self.auth_rotator
         if rotator is None:
-            return
+            if not fresh and session.config.codex_subscription_home:
+                raise ValueError("Codex subscription requires an auth rotator")
+            return None
+        binding = None
         if session.config.provider_index is None:
             if rotator.get_provider_count() > 0:
                 raise ValueError(f"no provider matches worker runtime {runtime}")
         else:
+            if runtime == "codex_cli":
+                if not 0 <= session.config.provider_index < rotator.get_provider_count():
+                    raise ValueError(
+                        f"invalid Codex provider index: {session.config.provider_index}"
+                    )
+                binding = rotator.resolve_provider_binding(session.config.provider_index)
+                subscription_home = str(binding.home) if binding is not None else None
+                if (
+                    not fresh
+                    and (session.native_session_id or session.config.codex_subscription_home)
+                    and session.config.codex_subscription_home != subscription_home
+                ):
+                    raise ValueError(
+                        "Codex session belongs to a different authentication configuration"
+                    )
+                if subscription_home and session.config.cli_wrapper:
+                    raise ValueError("Codex ChatGPT subscription does not support CLI wrappers")
             await rotator.ensure_provider_capability(
                 session.config.provider_index,
                 "worker",
@@ -1465,6 +1511,7 @@ class Orchestrator:
                 "reviewer",
                 cwd=session.config.cwd or None,
             )
+        return binding
 
     def _unattached_run_id(self, session: Session) -> str | None:
         """失败回执的直补 run 戳：显式 run 激活前未挂靠（缓存无条目），
@@ -1564,16 +1611,34 @@ class Orchestrator:
             return False
         scope, reset_at, error_source = self._limit_rotation_args(event)
         rotator = self.auth_rotator
-        replacement = rotator.rotate_bound_provider(
-            session.config.provider_index,
-            scope=scope,
-            reset_at=reset_at,
-            runtime=session.config.runtime,
-            error=error_source,
+        binding = rotator.resolve_provider_binding(session.config.provider_index)
+        binding_changed = (str(binding.home) if binding is not None else None) != (
+            session.config.codex_subscription_home
         )
-        replacement = await self._ensure_replacement_provider(rotator, session, replacement)
+        replacement = None
+        if not binding_changed:
+            replacement = rotator.rotate_bound_provider(
+                session.config.provider_index,
+                scope=scope,
+                reset_at=reset_at,
+                runtime=session.config.runtime,
+                error=error_source,
+            )
+            replacement = await self._ensure_replacement_provider(rotator, session, replacement)
         if replacement is None:
             error = "No available provider after rate limit"
+            if binding_changed:
+                error = "Codex session belongs to a different authentication configuration"
+            elif session.config.codex_subscription_home:
+                raw_error = event.data.get("raw")
+                if isinstance(raw_error, str) and raw_error:
+                    error = raw_error
+                else:
+                    error = (
+                        "Run codex login for the configured ChatGPT subscription"
+                        if scope == "auth_error"
+                        else "ChatGPT subscription usage limit reached"
+                    )
             await session.stop(reason="auth_error")
             if session.id in self._loops:
                 await self.deactivate_session(session, pause=False)

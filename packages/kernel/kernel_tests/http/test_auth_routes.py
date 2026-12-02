@@ -24,6 +24,7 @@ from fastapi.testclient import TestClient
 
 from workflow_controller.api.auth_api import AuthAPI
 from workflow_controller.api.http.routes import auth_routes
+from workflow_controller.core.auth_rotator import AuthRotator
 from workflow_controller.session.session import SessionState
 
 
@@ -34,6 +35,8 @@ class _RotatorStub:
         self._provider_count = provider_count
         self.model_catalog_path = None
         self.candidate_args = None
+        self.candidate_type = None
+        self.saved_keys = None
         self.saved = None
 
     @staticmethod
@@ -49,10 +52,10 @@ class _RotatorStub:
     def get_api_keys_for_ui():
         return [{"label": "k1"}]
 
-    @staticmethod
-    async def set_keys_validated(keys):
+    async def set_keys_validated(self, keys):
         if keys == ["bad"]:
             raise ValueError("invalid key entry")
+        self.saved_keys = keys
 
     @staticmethod
     def activate_provider(index):
@@ -69,6 +72,10 @@ class _RotatorStub:
     def get_global_settings_dict():
         return {"auto_switch": True}
 
+    @staticmethod
+    def find_changed_provider_slots(keys):
+        return []
+
     def get_provider_count(self):
         return self._provider_count
 
@@ -84,9 +91,11 @@ class _RotatorStub:
         *,
         force,
         model_catalog_path=None,
+        provider_type=None,
     ):
         self.model_catalog_path = model_catalog_path
         self.candidate_args = (key, model, base_url, runtime, force)
+        self.candidate_type = provider_type
         return {"success": True, "runtime": runtime, "provider_kind": None}
 
     def set_global_settings(self, **kwargs):
@@ -103,14 +112,14 @@ def _request(rotator, sessions=None) -> SimpleNamespace:
     return SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(api=api)))
 
 
-def _auth_app(rotator) -> FastAPI:
+def _auth_app(rotator, sessions=()) -> FastAPI:
     """生产装配的 auth 路由挂到真实 FastAPI 应用上，走框架序列化层。"""
     app = FastAPI()
     app.state.api = SimpleNamespace(
         auth=AuthAPI(
             SimpleNamespace(
                 auth_rotator=rotator,
-                pool=SimpleNamespace(list_sessions=lambda: []),
+                pool=SimpleNamespace(list_sessions=lambda: sessions),
             )
         )
     )
@@ -174,11 +183,13 @@ async def test_delete_key_returns_conflict_for_running_session() -> None:
     assert conflict.value.status_code == 409
 
 
-async def test_delete_key_returns_conflict_for_running_session_index_shift() -> None:
-    """活跃会话引用更高索引：删除低位使其下移，同样 409。"""
+@pytest.mark.parametrize("state", [SessionState.RUNNING, SessionState.IDLE])
+async def test_delete_key_returns_conflict_for_active_session_index_shift(state) -> None:
+    """运行中或等待首轮查询的会话都会保护已绑定的索引。"""
     session = SimpleNamespace(
         id="s1",
-        state=SessionState.RUNNING,
+        state=state,
+        loop_status="yes",
         config=SimpleNamespace(provider_index=1, reviewer=None),
     )
     with pytest.raises(HTTPException) as conflict:
@@ -287,7 +298,100 @@ async def test_test_key_delegates_candidate_without_persisting() -> None:
         "provider_kind": None,
     }
     assert rotator.candidate_args == ("k", "m", "b", "opencode", True)
+    assert rotator.candidate_type == "api_key"
     assert rotator.model_catalog_path == "~/m.json"
+
+
+def test_subscription_can_be_tested_and_saved_over_http_without_a_key() -> None:
+    """订阅类型经过真实 HTTP 请求传递到 provider 探测与保存。"""
+    rotator = _RotatorStub()
+    client = TestClient(_auth_app(rotator))
+    subscription = {"type": "chatgpt_subscription", "runtime": "codex_cli", "model": "m"}
+
+    tested = client.post("/api/v1/auth/test-key", json=subscription)
+    assert tested.status_code == 200
+    assert tested.json()["success"] is True
+    assert rotator.candidate_args == ("", "m", "", "codex_cli", True)
+    assert rotator.candidate_type == "chatgpt_subscription"
+    assert rotator.saved_keys is None
+
+    api_provider = {"type": "api_key", "key": "api-key", "runtime": "claude_sdk"}
+    entries = [api_provider, subscription]
+    saved = client.post("/api/v1/auth/keys", json={"keys": entries})
+    assert saved.status_code == 200
+    assert rotator.saved_keys == entries
+
+
+def test_settings_reject_duplicate_subscription_before_saving(tmp_path) -> None:
+    """Keep the current provider configuration when a settings update is invalid."""
+    rotator = AuthRotator(
+        state_path=tmp_path / "auth_state.json",
+        env_path=tmp_path / ".env",
+    )
+    client = TestClient(_auth_app(rotator))
+    subscription = {"type": "chatgpt_subscription", "runtime": "codex_cli", "model": "m"}
+    endpoint = "/api/v1/auth/settings"
+    assert client.put(endpoint, json={"api_keys": [subscription]}).status_code == 200
+    settings_file = tmp_path / "settings.conf"
+    before = settings_file.read_text()
+
+    response = client.put(endpoint, json={"api_keys": [subscription, subscription]})
+
+    assert response.status_code == 400
+    assert "only one chatgpt_subscription" in response.json()["detail"]
+    assert settings_file.read_text() == before
+    assert rotator.get_provider_count() == 1
+
+
+@pytest.mark.parametrize("binding", ["running", "paused_reviewer", "starting"])
+def test_settings_reject_reordering_bound_providers(tmp_path, binding) -> None:
+    """Starting or active Workers and paused Reviewers protect their slots."""
+    rotator = AuthRotator(state_path=tmp_path / "auth_state.json", env_path=tmp_path / ".env")
+    keys = [{"key": "test-first", "model": "m"}, {"key": "test-second", "model": "m"}]
+    rotator.set_keys(keys)
+    reviewer = binding == "paused_reviewer"
+    session = SimpleNamespace(
+        id="bound-session",
+        state=SessionState.RUNNING if binding == "running" else SessionState.IDLE,
+        pause_requested=reviewer,
+        loop_status="yes" if binding == "starting" else "no",
+        config=SimpleNamespace(
+            provider_index=None if reviewer else 0,
+            reviewer=SimpleNamespace(provider_index=0) if reviewer else None,
+        ),
+    )
+    client = TestClient(_auth_app(rotator, [session]))
+    endpoint = "/api/v1/auth/settings"
+
+    response = client.put(endpoint, json={"api_keys": keys[::-1]})
+
+    assert response.status_code == 409
+    assert "bound-session" in response.json()["detail"]
+    assert rotator.get_provider(0).key == "test-first"
+    assert (
+        client.put(endpoint, json={"api_keys": [*keys, {"key": "test-third"}]}).status_code == 200
+    )
+
+
+def test_keys_route_rejects_reordering_bound_providers(tmp_path) -> None:
+    """POST /auth/keys 与 PUT /auth/settings 共用槽位 409 保护。"""
+    rotator = AuthRotator(state_path=tmp_path / "auth_state.json", env_path=tmp_path / ".env")
+    keys = [{"key": "test-first", "model": "m"}, {"key": "test-second", "model": "m"}]
+    rotator.set_keys(keys)
+    session = SimpleNamespace(
+        id="bound-session",
+        state=SessionState.RUNNING,
+        pause_requested=False,
+        loop_status="yes",
+        config=SimpleNamespace(provider_index=0, reviewer=None),
+    )
+    client = TestClient(_auth_app(rotator, [session]))
+
+    response = client.post("/api/v1/auth/keys", json={"keys": keys[::-1]})
+
+    assert response.status_code == 409
+    assert "bound-session" in response.json()["detail"]
+    assert rotator.get_provider(0).key == "test-first"
 
 
 async def test_settings_roundtrip() -> None:
@@ -312,6 +416,7 @@ class _FullPayloadRotatorStub(_RotatorStub):
         *,
         force,
         model_catalog_path=None,
+        provider_type=None,
     ):
         return {
             "success": True,
@@ -351,6 +456,7 @@ class _SchemaDriftRotatorStub(_RotatorStub):
         *,
         force,
         model_catalog_path=None,
+        provider_type=None,
     ):
         return {"success": True, "runtime": runtime, "worker": {"status": "unexpected"}}
 

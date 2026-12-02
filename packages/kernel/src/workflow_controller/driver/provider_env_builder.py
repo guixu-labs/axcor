@@ -40,6 +40,7 @@ class ProviderSettings:
     model_catalog_path: str | None = None
     provider_kind: str | None = None
     provider_kind_url: str | None = None
+    is_subscription: bool = False
 
 
 class ProviderEnvBuilder:

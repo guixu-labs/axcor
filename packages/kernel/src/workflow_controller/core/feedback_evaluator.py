@@ -329,9 +329,19 @@ class FeedbackEvaluator:
         )
 
         driver = create_driver()
+        binding = (
+            self._auth_rotator.resolve_provider_binding(self._provider_index)
+            if self._auth_rotator is not None and self._provider_index is not None
+            else None
+        )
         parts: list[str] = []
         try:
-            async for event in driver.query_for_evaluation(prompt, model=self._model, env=sdk_env):
+            async for event in driver.query_for_evaluation(
+                prompt,
+                model=self._model,
+                env=sdk_env,
+                **({"provider_binding": binding} if binding is not None else {}),
+            ):
                 if event.event_type == EventType.STEP_FINISH:
                     _warn_step_error(event)
                     break

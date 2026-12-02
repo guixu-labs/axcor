@@ -336,9 +336,9 @@ def _opencode_entry(**overrides) -> dict:
 class TestKindConfigRoundTrip:
     @staticmethod
     def test_normalize_keys_preserves_provider_kind():
-        from workflow_controller.core.auth_rotator.settings import _normalize_keys
+        from workflow_controller.core.auth_rotator.settings import normalize_keys
 
-        keys = _normalize_keys(
+        keys = normalize_keys(
             [
                 {
                     "key": "sk",

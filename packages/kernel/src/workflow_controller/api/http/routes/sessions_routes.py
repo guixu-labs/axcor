@@ -188,7 +188,12 @@ async def pause_session(session_id: str, request: Request) -> dict[str, Any]:
 @router.post("/sessions/{session_id}/play")
 @_session_op
 async def play_session(session_id: str, request: Request) -> dict[str, Any]:
-    await get_core_api(request).session.play(session_id)
+    try:
+        await get_core_api(request).session.play(session_id)
+    except WorkflowSessionOperationError:
+        raise
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"ok": True}
 
 
@@ -197,7 +202,9 @@ async def play_session(session_id: str, request: Request) -> dict[str, Any]:
 async def resume_session(session_id: str, request: Request) -> dict[str, Any]:
     try:
         await get_core_api(request).session.resume(session_id)
-    except RuntimeError as exc:
+    except WorkflowSessionOperationError:
+        raise
+    except (RuntimeError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"ok": True}
 

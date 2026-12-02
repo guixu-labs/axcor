@@ -29,6 +29,7 @@ from workflow_controller.config.settings import (
 from workflow_controller.core.loop import SingleLoopEngine
 from workflow_controller.core.orchestrator import Orchestrator
 from workflow_controller.core.subagent_tracker import SubagentTracker
+from workflow_controller.driver.protocol import SubscriptionBinding
 from workflow_controller.session.events import Event, EventType
 from workflow_controller.session.session import Session, SessionState
 
@@ -69,10 +70,10 @@ class _BlockingLoop:
         self._stop_event.set()
 
 
-def _blocking_loop_orchestrator(tmp_path, monkeypatch) -> Orchestrator:
+def _blocking_loop_orchestrator(tmp_path, monkeypatch, *, auth_rotator=None) -> Orchestrator:
     """建 _BlockingLoop 化的 orchestrator（reviewer 关闭，loop 永不自行结束）。"""
     config = AppConfig(project_dir=str(tmp_path), reviewer=ReviewerConfig(enabled=False))
-    orchestrator = Orchestrator(config, default_project_dir=tmp_path)
+    orchestrator = Orchestrator(config, default_project_dir=tmp_path, auth_rotator=auth_rotator)
     monkeypatch.setattr(orchestrator, "_new_loop", lambda _sid: _BlockingLoop())
     return orchestrator
 
@@ -503,18 +504,19 @@ async def test_auth_switch_does_not_resurrect_concurrently_stopped_session() -> 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("binding_changed", [False, True])
 async def test_provider_exhaustion_drains_runtime_and_persists_failed(
     tmp_path,
     monkeypatch,
+    binding_changed,
 ) -> None:
-    config = AppConfig(project_dir=str(tmp_path), reviewer=ReviewerConfig(enabled=False))
     rotator = MagicMock()
     rotator.get_active_provider_index.return_value = 0
     rotator.get_default_provider_index.return_value = None
     rotator.ensure_provider_capability = AsyncMock()
     rotator.rotate_bound_provider.return_value = None
-    orchestrator = Orchestrator(config, default_project_dir=tmp_path, auth_rotator=rotator)
-    monkeypatch.setattr(orchestrator, "_new_loop", lambda _sid: _BlockingLoop())
+    rotator.resolve_provider_binding.return_value = None
+    orchestrator = _blocking_loop_orchestrator(tmp_path, monkeypatch, auth_rotator=rotator)
     session = await orchestrator.start_session_with_config(
         SessionConfig(
             name="worker",
@@ -526,6 +528,10 @@ async def test_provider_exhaustion_drains_runtime_and_persists_failed(
         )
     )
 
+    if binding_changed:
+        rotator.resolve_provider_binding.return_value = SubscriptionBinding(
+            tmp_path / "subscription"
+        )
     handled = await getattr(orchestrator, "_handle_session_limit")(
         Event.create(
             session_id=session.id,
@@ -539,7 +545,15 @@ async def test_provider_exhaustion_drains_runtime_and_persists_failed(
     assert session.state is SessionState.FAILED
     assert session.loop_status == "no"
     assert session.stop_reason == "error"
-    assert session.last_error == "No available provider after rate limit"
+    if binding_changed:
+        rotator.rotate_bound_provider.assert_not_called()
+        assert (
+            session.last_error
+            == "Codex session belongs to a different authentication configuration"
+        )
+    else:
+        rotator.rotate_bound_provider.assert_called_once()
+        assert session.last_error == "No available provider after rate limit"
     assert session.id not in getattr(orchestrator, "_loops")
     assert session.id not in getattr(orchestrator, "_loop_tasks")
 
@@ -632,6 +646,147 @@ async def test_codex_session_requires_explicit_provider_even_when_default_availa
     rotator.ensure_provider_capability.assert_not_awaited()
 
 
+async def test_codex_subscription_activation_pins_home_for_resume(tmp_path, monkeypatch) -> None:
+    """A restarted worker must still use its original subscription directory."""
+    home = tmp_path / "codex-subscription"
+    rotator = MagicMock()
+    rotator.get_provider_count.return_value = 1
+    rotator.get_default_provider_index.return_value = None
+    rotator.resolve_provider_binding.return_value = SubscriptionBinding(home)
+    rotator.ensure_provider_capability = AsyncMock()
+    orchestrator = _blocking_loop_orchestrator(tmp_path, monkeypatch, auth_rotator=rotator)
+    driver = MagicMock(validate_session_hooks=AsyncMock())
+    monkeypatch.setattr(orchestrator, "_refresh_runtime_hooks", MagicMock(return_value=driver))
+    session = await orchestrator.start_session_with_config(
+        SessionConfig(
+            name="worker",
+            cwd=str(tmp_path),
+            runtime="codex_cli",
+            provider_index=0,
+            reviewer=SessionReviewerConfig(enabled=False),
+        )
+    )
+
+    assert session.config.codex_subscription_home == str(home)
+    driver.validate_session_hooks.assert_awaited_once()
+    assert driver.validate_session_hooks.await_args.kwargs["provider_binding"] == (
+        SubscriptionBinding(home)
+    )
+    await orchestrator.stop_session(session.id)
+    await orchestrator.resume_session(session.id)
+    assert driver.validate_session_hooks.await_count == 2
+    await orchestrator.stop_session(session.id)
+    driver.validate_session_hooks.side_effect = ValueError("hook trust required")
+    with pytest.raises(ValueError, match="hook trust required"):
+        await orchestrator.resume_session(session.id)
+    assert session.state is SessionState.STOPPED
+    assert session.id not in getattr(orchestrator, "_loops")
+
+    rotator.resolve_provider_binding.return_value = None
+    with pytest.raises(ValueError, match="different authentication configuration"):
+        await orchestrator.resume_session(session.id)
+
+
+@pytest.mark.asyncio
+async def test_subscription_hook_validation_runs_outside_global_runtime_lock(
+    tmp_path, monkeypatch
+) -> None:
+    """Hook 信任探测在全局运行时锁外执行：codex app-server 卡死只阻塞本会话。
+
+    回归：validate_session_hooks 原先位于 _runtime_lock 临界区内，探测挂死
+    时最长 5 秒阻塞其他所有会话激活。校验必须在取锁前完成。
+    """
+    events: list[str] = []
+
+    class _RecordingLock:
+        """记录进入顺序的 asyncio.Lock 替身。"""
+
+        def __init__(self) -> None:
+            self._lock = asyncio.Lock()
+
+        async def __aenter__(self):
+            events.append("lock")
+            await self._lock.acquire()
+            return self
+
+        async def __aexit__(self, *_exc):
+            self._lock.release()
+
+    async def record_validate(*_args, **_kwargs):
+        events.append("validate")
+
+    home = tmp_path / "codex-subscription"
+    rotator = MagicMock()
+    rotator.get_provider_count.return_value = 1
+    rotator.get_default_provider_index.return_value = None
+    rotator.resolve_provider_binding.return_value = SubscriptionBinding(home)
+    rotator.ensure_provider_capability = AsyncMock()
+    orchestrator = _blocking_loop_orchestrator(tmp_path, monkeypatch, auth_rotator=rotator)
+    orchestrator._runtime_lock = _RecordingLock()
+    driver = MagicMock(validate_session_hooks=record_validate)
+    monkeypatch.setattr(orchestrator, "_refresh_runtime_hooks", MagicMock(return_value=driver))
+
+    session = await orchestrator.start_session_with_config(
+        SessionConfig(
+            name="worker",
+            cwd=str(tmp_path),
+            runtime="codex_cli",
+            provider_index=0,
+            reviewer=SessionReviewerConfig(enabled=False),
+        )
+    )
+
+    assert events[:2] == ["validate", "lock"]
+    await orchestrator.stop_session(session.id)
+
+
+@pytest.mark.parametrize("starts_with_subscription", [False, True])
+async def test_codex_fresh_restart_rebinds_subscription_home(
+    tmp_path, monkeypatch, starts_with_subscription
+) -> None:
+    """A fresh run may change authentication after validation clears the old thread."""
+    home = tmp_path / "codex-subscription"
+    rotator = MagicMock()
+    rotator.get_provider_count.return_value = 2
+    rotator.get_default_provider_index.return_value = None
+    rotator.resolve_provider_binding.side_effect = lambda index: (
+        SubscriptionBinding(home) if index == 1 else None
+    )
+    rotator.ensure_provider_capability = AsyncMock()
+    orchestrator = _blocking_loop_orchestrator(tmp_path, monkeypatch, auth_rotator=rotator)
+    driver = MagicMock(validate_session_hooks=AsyncMock())
+    monkeypatch.setattr(orchestrator, "_refresh_runtime_hooks", MagicMock(return_value=driver))
+    original_index = int(starts_with_subscription)
+    session = await orchestrator.start_session_with_config(
+        SessionConfig(
+            name="worker",
+            cwd=str(tmp_path),
+            runtime="codex_cli",
+            provider_index=original_index,
+            reviewer=SessionReviewerConfig(enabled=False),
+        )
+    )
+    session.native_session_id = "old-codex-thread"
+    await orchestrator.apply_session_overrides(session.id, {"provider_index": 1 - original_index})
+
+    rotator.ensure_provider_capability.side_effect = ValueError("new provider failed validation")
+    with pytest.raises(ValueError, match="new provider failed validation"):
+        await orchestrator.restart_session(session.id)
+    assert session.native_session_id == "old-codex-thread"
+    assert session.config.codex_subscription_home == (
+        str(home) if starts_with_subscription else None
+    )
+
+    rotator.ensure_provider_capability.side_effect = None
+    await orchestrator.restart_session(session.id)
+
+    assert session.native_session_id is None
+    assert session.config.codex_subscription_home == (
+        None if starts_with_subscription else str(home)
+    )
+    await orchestrator.stop_session(session.id)
+
+
 @pytest.mark.asyncio
 async def test_auth_error_switch_clears_native_session_before_next_driver(
     tmp_path,
@@ -650,6 +805,7 @@ async def test_auth_error_switch_clears_native_session_before_next_driver(
     rotator.get_default_provider_index.return_value = None
     rotator.ensure_provider_capability = AsyncMock()
     rotator.rotate_bound_provider.return_value = 1
+    rotator.resolve_provider_binding.return_value = None
     rotator.get_provider.return_value = replacement_provider
     orchestrator = Orchestrator(config, default_project_dir=tmp_path, auth_rotator=rotator)
     monkeypatch.setattr(orchestrator, "_new_loop", lambda _sid: loop)

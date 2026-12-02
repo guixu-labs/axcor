@@ -28,6 +28,7 @@ logger = logging.getLogger(__name__)
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from workflow_controller.driver.protocol import SubscriptionBinding
     from workflow_controller.session.session import Session
 
 
@@ -127,6 +128,7 @@ class ContextTracker:
         config: Any,
         model: str,
         carry: list[ContextResult | None],
+        binding: SubscriptionBinding | None,
     ) -> None:
         """消费探测 driver 的事件流，最新有效读数经 ``carry`` 即时回填。
 
@@ -136,13 +138,17 @@ class ContextTracker:
         # context_usage 不带窗口，先到先记，收尾的 step_finish 自带
         # modelUsage 会覆盖，与 loop 边界同分母。
         window_hint: int | None = None
-        async for event in driver.query(
-            prompt="hi",
-            max_turns=1,
-            env=driver_env,
-            cwd=config.cwd,
-            model=model,
-        ):
+        # 订阅或 codex 运行时一律走 Codex 兼容探测入口（read-only sandbox，
+        # 不带 max_turns，Codex 可正常收尾）；其余运行时保留原 max_turns=1 探测。
+        if binding is not None or config.runtime == "codex_cli":
+            events = driver.query_for_worker_probe(
+                "hi", model=model, cwd=config.cwd, env=driver_env, provider_binding=binding
+            )
+        else:
+            events = driver.query(
+                prompt="hi", max_turns=1, env=driver_env, cwd=config.cwd, model=model
+            )
+        async for event in events:
             if event.event_type in (EventType.CONTEXT_USAGE, EventType.STEP_FINISH):
                 window_hint = window_hint or self._model_usage_window(event.data)
                 result = self._from_data(event.data, "context_command", window_hint)
@@ -164,6 +170,7 @@ class ContextTracker:
 
         config = self.session.config
         try:
+            binding = self.session.resolve_query_binding()
             driver = self.driver_factory(
                 config.runtime,
                 permission_mode="bypassPermissions",
@@ -181,7 +188,7 @@ class ContextTracker:
         try:
             model, driver_env = self.session.prepare_model_and_env(driver)
             async with asyncio.timeout(15):
-                await self._probe_latest_result(driver, driver_env, config, model, carry)
+                await self._probe_latest_result(driver, driver_env, config, model, carry, binding)
         except Exception:
             logger.warning("Context probe failed for session %s", self.session.id, exc_info=True)
         finally:

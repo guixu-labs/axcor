@@ -27,6 +27,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import workflow_controller.api.http.routes as kernel_route_modules
+from workflow_controller.api.auth_api import ProviderInUseError
 from workflow_controller.api.http.app import create_app
 from workflow_controller.api.http.mounting import KERNEL_OPENAPI_TAGS
 from workflow_controller.api.run_api import RunApiNotFoundError
@@ -127,6 +128,7 @@ def _fake_core_api() -> SimpleNamespace:
     auth = SimpleNamespace(
         set_keys_validated=AsyncMock(return_value={}),
         validate_candidate=AsyncMock(return_value={}),
+        set_global_settings=MagicMock(return_value={}),
     )
     return SimpleNamespace(run=run, session=session, config=config, auth=auth)
 
@@ -243,6 +245,11 @@ _STATUS_CASES: dict[
         None,
         _reject("session", "pause", WorkflowSessionOperationError("s1", "r9")),
     ),
+    ("POST", "/api/v1/sessions/{session_id}/play", 400): (
+        "/api/v1/sessions/s1/play",
+        None,
+        _reject("session", "play", ValueError("hook trust required")),
+    ),
     ("POST", "/api/v1/sessions/{session_id}/play", 409): (
         "/api/v1/sessions/s1/play",
         None,
@@ -313,10 +320,25 @@ _STATUS_CASES: dict[
         {},
         _reject("auth", "set_keys_validated", ValueError("empty key")),
     ),
+    ("POST", "/api/v1/auth/keys", 409): (
+        "/api/v1/auth/keys",
+        {},
+        _reject("auth", "set_keys_validated", ProviderInUseError("provider in use")),
+    ),
     ("POST", "/api/v1/auth/test-key", 400): (
         "/api/v1/auth/test-key",
         {},
         _reject("auth", "validate_candidate", ValueError("bad key")),
+    ),
+    ("PUT", "/api/v1/auth/settings", 400): (
+        "/api/v1/auth/settings",
+        {"api_keys": []},
+        _reject("auth", "set_global_settings", ValueError("invalid provider entries")),
+    ),
+    ("PUT", "/api/v1/auth/settings", 409): (
+        "/api/v1/auth/settings",
+        {"api_keys": []},
+        _reject("auth", "set_global_settings", ProviderInUseError("provider in use")),
     ),
 }
 

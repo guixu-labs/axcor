@@ -294,7 +294,7 @@ async def test_switching_session_emits_stopped_outcome_for_old_one():
 async def _fail_activation(orchestrator: Orchestrator, monkeypatch) -> None:
     """让下一个 session 的激活前段失败（provider 校验不过）。"""
 
-    async def _reject(session) -> None:
+    async def _reject(session, *, fresh=False) -> None:
         raise ValueError("provider validation failed")
 
     monkeypatch.setattr(orchestrator, "_validate_session_provider_bindings", _reject)

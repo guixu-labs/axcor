@@ -39,6 +39,11 @@ class ProviderInUseError(ValueError):
 
 def _provider_shift_block_ids(pool: Any, provider_index: int, provider_count: int) -> list[str]:
     """引用被删 provider 移位区间的活跃/暂停会话 id 列表（删除拦截面）。"""
+    return _find_blocking_session_ids(pool, set(range(provider_index, provider_count)))
+
+
+def _find_blocking_session_ids(pool: Any, changed_slots: set[int]) -> list[str]:
+    """Find starting, active or paused sessions bound to changed provider slots."""
     from workflow_controller.session.session import SessionState
 
     active_states = {
@@ -65,7 +70,11 @@ def _provider_shift_block_ids(pool: Any, provider_index: int, provider_count: in
         # PAUSED 状态只在 wait_if_paused 竞态窗口短暂出现。必须按
         # pause_requested 判定，否则暂停会话被当历史会话跳过；恢复后
         # play() 置 RUNNING，下一次 query 用旧索引解析即热错绑。
-        if not getattr(session, "pause_requested", False) and session.state not in active_states:
+        if (
+            session.state not in active_states
+            and not getattr(session, "pause_requested", False)
+            and getattr(session, "loop_status", None) != "yes"
+        ):
             continue
         config = session.config
         reviewer_index = config.reviewer.provider_index if config.reviewer is not None else None
@@ -76,7 +85,7 @@ def _provider_shift_block_ids(pool: Any, provider_index: int, provider_count: in
         shifted = [
             index
             for index in (config.provider_index, reviewer_index)
-            if isinstance(index, int) and provider_index <= index < provider_count
+            if isinstance(index, int) and index in changed_slots
         ]
         if shifted:
             blocked_ids.append(session.id)
@@ -145,10 +154,21 @@ class AuthAPI:
         return {"keys": rotator.get_api_keys_for_ui()}
 
     async def set_keys_validated(self, keys: list[dict[str, str]]) -> dict[str, Any]:
-        """批量写入已验证 key；非法输入抛 ValueError 由路由映射 400。"""
+        """批量写入已验证 key；非法输入抛 ValueError 由路由映射 400。
+
+        与 PUT /auth/settings 共用槽位保护：运行中会话绑定被重排或替换的
+        槽位时抛 ProviderInUseError（路由映射 409），避免首轮 query 按旧
+        索引静默热绑定到同槽位的另一个 key/model。
+        """
         rotator = self._rotator()
         if rotator is None:
             return {"error": "auth rotator not available"}
+        changed = set(rotator.find_changed_provider_slots(keys))
+        blocked = _find_blocking_session_ids(self._orch.pool, changed) if changed else []
+        if blocked:
+            raise ProviderInUseError(
+                f"以下会话正在使用变更的供应商：{', '.join(blocked)}。请先停止后再修改。"
+            )
         await rotator.set_keys_validated(keys)
         return {"ok": True}
 
@@ -231,6 +251,8 @@ class AuthAPI:
         base_url: str,
         runtime: str | None,
         model_catalog_path: str = "",
+        *,
+        provider_type: str = "api_key",
     ) -> dict[str, Any]:
         """试测 key/model/base_url/runtime 组合，不写入 provider 列表。
 
@@ -240,7 +262,7 @@ class AuthAPI:
         rotator = self._rotator()
         if rotator is None:
             return {"error": "auth rotator not available"}
-        if not key:
+        if provider_type == "api_key" and not key:
             return {"success": False, "error": "Key is required"}
         if not runtime:
             raise ValueError("runtime is required")
@@ -250,6 +272,7 @@ class AuthAPI:
             base_url,
             runtime,
             model_catalog_path=model_catalog_path,
+            provider_type=provider_type,
             force=True,
         )
 
@@ -265,6 +288,14 @@ class AuthAPI:
         rotator = self._rotator()
         if rotator is None:
             return {"error": "auth rotator not available"}
+        keys = settings.get("api_keys")
+        if keys is not None:
+            changed = set(rotator.find_changed_provider_slots(keys))
+            blocked = _find_blocking_session_ids(self._orch.pool, changed) if changed else []
+            if blocked:
+                raise ProviderInUseError(
+                    f"以下会话正在使用变更的供应商：{', '.join(blocked)}。请先停止后再修改。"
+                )
         rotator.set_global_settings(**settings)
         return {"ok": True}
 

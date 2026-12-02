@@ -35,6 +35,31 @@ class _QueryDriver(Driver):
         """Stop the fake driver."""
 
 
+async def test_codex_query_refuses_authentication_change_on_resume(monkeypatch, tmp_path):
+    """A stored subscription session cannot continue under an API provider."""
+    from workflow_controller.session.events import EventType
+
+    session = Session(
+        name="test",
+        config=SessionConfig(
+            name="test",
+            runtime="codex_cli",
+            codex_subscription_home=str(tmp_path / "codex-subscription"),
+        ),
+    )
+    session.native_session_id = "thread-1"
+
+    def unexpected_driver(*args, **kwargs):
+        pytest.fail("authentication mismatch must stop before creating the driver")
+
+    monkeypatch.setattr("workflow_controller.driver.factory.create_driver", unexpected_driver)
+
+    events = [event async for event in session.query("resume", iteration=2)]
+
+    assert [event.event_type for event in events] == [EventType.ERROR, EventType.ITERATION_END]
+    assert "different authentication configuration" in events[0].data["error"]
+
+
 class TestSession:
     @staticmethod
     def test_initial_state():
@@ -124,6 +149,70 @@ class TestSession:
         assert session.stop_reason == "gate_failed"
         assert session.last_error == "no port"
         assert outcomes == ["failed"]
+
+    @pytest.mark.parametrize("user_action", ["pause", "stop"])
+    async def test_codex_subscription_proc_exit_keeps_user_pause_or_stop(
+        self, monkeypatch, user_action
+    ):
+        """用户主动暂停/停止后，订阅会话尾部 proc_exit 不得改写成 failed。
+
+        回归：_process_query_event 在 proc_exit 且本轮出现过 ERROR 时把
+        reason 改写为 error；若用户在尾部已请求暂停/停止，改写会覆盖
+        idle/user_pause，暂停会话将无法按暂停恢复。
+        """
+        from workflow_controller.session.events import Event, EventType
+
+        outcomes: list[str] = []
+
+        async def emit_outcome(_session, kind):
+            outcomes.append(kind)
+
+        class FakeDriver(_QueryDriver):
+            async def kill(self):
+                """No-op kill for the fake driver."""
+
+            async def query(self, *args, **kwargs):
+                yield Event.create(
+                    session_id=session.id,
+                    iteration=1,
+                    event_type=EventType.ERROR,
+                    data={"error": "non-fatal stream error"},
+                )
+                yield Event.create(
+                    session_id=session.id,
+                    iteration=1,
+                    event_type=EventType.ITERATION_END,
+                    data={"reason": "proc_exit"},
+                )
+
+        session = Session(
+            config=SessionConfig(
+                name="worker",
+                runtime="codex_cli",
+                codex_subscription_home="/subscription",
+            )
+        )
+        session.set_outcome_emitter(emit_outcome)
+        monkeypatch.setattr(session, "resolve_query_binding", lambda: None)
+        monkeypatch.setattr(
+            "workflow_controller.driver.factory.create_driver",
+            lambda *args, **kwargs: FakeDriver(),
+        )
+
+        async for event in session.query("work"):
+            if event.event_type == EventType.ERROR:
+                if user_action == "pause":
+                    await session.pause()
+                else:
+                    await session.stop()
+
+        assert "failed" not in outcomes
+        assert session.loop_status == "no"
+        assert session.stop_reason == "user_pause"
+        if user_action == "pause":
+            assert session.state is SessionState.IDLE
+        else:
+            assert session.state is SessionState.STOPPED
 
     @staticmethod
     def _model_rotation_session(runtime: str, pinned: bool) -> Session:
@@ -379,6 +468,10 @@ class TestSession:
             def provider_settings(provider_index=None):
                 return ProviderSettings(model="new-model")
 
+            @staticmethod
+            def resolve_provider_binding(index):
+                return None
+
         session.set_auth_rotator(_Rotator())  # type: ignore[arg-type]
         captured = {}
 
@@ -429,6 +522,10 @@ class TestSession:
             @staticmethod
             def provider_settings(provider_index=None):
                 return ProviderSettings(key="test-key")
+
+            @staticmethod
+            def resolve_provider_binding(index):
+                return None
 
         session.set_auth_rotator(_Rotator())  # type: ignore[arg-type]
         captured = {}
@@ -524,6 +621,10 @@ class TestSession:
             @staticmethod
             def provider_settings(provider_index=None):
                 return ProviderSettings(key="test-key", model="gpt-test")
+
+            @staticmethod
+            def resolve_provider_binding(index):
+                return None
 
         session.set_auth_rotator(_Rotator())  # type: ignore[arg-type]
 

@@ -33,7 +33,7 @@ if TYPE_CHECKING:
     from workflow_controller.core.auth_rotator import AuthRotator
     from workflow_controller.core.loop import LoopStatus
     from workflow_controller.driver.hooks import DriverHooks
-    from workflow_controller.driver.protocol import Driver
+    from workflow_controller.driver.protocol import Driver, SubscriptionBinding
 
 logger = logging.getLogger(__name__)
 
@@ -262,13 +262,13 @@ class Session:
         self.last_activity = datetime.now(tz=UTC)
         self.current_prompt = prompt
 
-        await self._apply_resolved_provider()
-        driver = self._create_driver_for_query(iteration)
-        model, driver_env = self.prepare_model_and_env(driver)
-        self._resume_next = False
-        self._driver = driver
-
         try:
+            await self._apply_resolved_provider()
+            binding = self.resolve_query_binding()
+            driver = self._create_driver_for_query(iteration)
+            model, driver_env = self.prepare_model_and_env(driver)
+            self._resume_next = False
+            self._driver = driver
             driver_error = ""
             async for event in driver.query(
                 prompt,
@@ -282,6 +282,7 @@ class Session:
                 hooks=self._driver_hooks,
                 system_prompt=self.config.system_prompt,
                 agent_name=getattr(self.config, "agent_name", "") or "",
+                **({"provider_binding": binding} if binding is not None else {}),
             ):
                 driver_error = await self._process_query_event(event, driver_error)
                 yield event
@@ -474,14 +475,28 @@ class Session:
         self.last_activity = datetime.now(tz=UTC)
         if event.event_type == EventType.ERROR:
             driver_error = str(event.data.get("error", ""))
-        if (
-            event.event_type == EventType.ITERATION_END
-            and event.data.get("reason") == "gate_failed"
+        elif (
+            self.config.codex_subscription_home
+            and event.event_type == EventType.STEP_FINISH
+            and not event.data.get("is_error")
         ):
-            self.state = SessionState.IDLE
+            driver_error = ""
+        reason = event.data.get("reason")
+        # 用户主动暂停/停止已拥有结局：被它杀掉的 driver 尾部残留的
+        # proc_exit 不得再改写成 failed（否则暂停会话无法按 paused 恢复）。
+        if (
+            reason == "proc_exit"
+            and driver_error
+            and self.config.codex_subscription_home
+            and not self.pause_requested
+            and not self.stop_requested
+        ):
+            reason = "error"
+        if event.event_type == EventType.ITERATION_END and reason in ("gate_failed", "error"):
+            self.state = SessionState.IDLE if reason == "gate_failed" else SessionState.FAILED
             self.loop_status = "no"
-            self.stop_reason = "gate_failed"
-            self.last_error = driver_error or "gate failed"
+            self.stop_reason = reason
+            self.last_error = driver_error or reason.replace("_", " ")
             await self.emit_outcome("failed")
         return driver_error
 
@@ -526,6 +541,18 @@ class Session:
             host_env=dict(os.environ),
             env_overrides=self.config.env_overrides,
         )
+
+    def resolve_query_binding(self) -> SubscriptionBinding | None:
+        """Resolve and verify the typed provider binding for this session."""
+        binding = (
+            self._auth_rotator.resolve_provider_binding(self.config.provider_index)
+            if self._auth_rotator is not None and self.config.provider_index is not None
+            else None
+        )
+        home = str(binding.home) if binding is not None else None
+        if home != self.config.codex_subscription_home:
+            raise ValueError("Codex session belongs to a different authentication configuration")
+        return binding
 
     async def _emit_query_error(self, e: Exception, iteration: int) -> AsyncIterator[Event]:
         """driver 异常收尾：置 IDLE、发 failed 结局、补 ERROR + ITERATION_END。"""

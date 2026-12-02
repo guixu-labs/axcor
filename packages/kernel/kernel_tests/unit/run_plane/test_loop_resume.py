@@ -331,3 +331,53 @@ async def test_reprompt_flag_not_sticky(monkeypatch) -> None:
     monkeypatch.setattr(session, "_resume_next", True)
     await getattr(engine, "_run_iteration")(session)
     assert prompts[2] == "请继续你之前的工作。"
+
+
+async def test_headless_sees_subscription_failure_after_loop_exit(monkeypatch) -> None:
+    """The full worker loop leaves a terminal failure for the Headless poller."""
+    from workflow_controller.config.settings import AppConfig
+    from workflow_controller.headless import HeadlessRunner
+    from workflow_controller.session.session import Session
+
+    class FailingDriver:
+        def prepare_model_and_env(self, requested_model, **kwargs):
+            return requested_model, {}
+
+        async def query(self, prompt, *, session_id, iteration, **kwargs):
+            yield Event.create(
+                session_id=session_id,
+                iteration=iteration,
+                event_type=EventType.ERROR,
+                data={"error": "subscription unavailable"},
+            )
+            yield Event.create(
+                session_id=session_id,
+                iteration=iteration,
+                event_type=EventType.ITERATION_END,
+                data={"reason": "proc_exit"},
+            )
+
+    monkeypatch.setattr(
+        "workflow_controller.driver.factory.create_driver", lambda *args, **kwargs: FailingDriver()
+    )
+    session = Session(config=SessionConfig(name="worker", runtime="codex_cli"))
+    session.config.codex_subscription_home = "/subscription"
+    monkeypatch.setattr(session, "resolve_query_binding", lambda: None)
+    engine = SingleLoopEngine(FakeRouter(), FakeBus())
+    await engine.take_over(session)
+    await asyncio.wait_for(engine.run(), timeout=1)
+
+    info = SimpleNamespace(
+        id=session.id,
+        state=session.state.value,
+        current_iteration=session.current_iteration,
+        progress=0,
+        elapsed_seconds=0,
+    )
+    api = SimpleNamespace(session=SimpleNamespace(list_sessions=lambda: [info]))
+
+    _, done = HeadlessRunner(AppConfig())._emit_sessions_snapshot(api, {})
+    assert done
+    assert session.state.value == "failed"
+    assert session.stop_reason == "error"
+    assert session.last_error == "subscription unavailable"

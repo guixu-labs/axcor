@@ -40,10 +40,18 @@ async def auth_get_keys(request: Request) -> dict[str, Any]:
     return get_core_api(request).auth.keys_for_ui()
 
 
-@router.post("/auth/keys")
+@router.post(
+    "/auth/keys",
+    responses={
+        400: {"description": "Invalid provider entries"},
+        409: {"description": "Provider is in use"},
+    },
+)
 async def auth_set_keys(body: dict[str, Any], request: Request) -> dict[str, Any]:
     try:
         return await get_core_api(request).auth.set_keys_validated(body.get("keys", []))
+    except ProviderInUseError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -91,14 +99,22 @@ class AuthTestKeyRequest(BaseModel):
                     "model": "claude-opus-5-5",
                     "base_url": "https://provider.example.com/anthropic",
                     "runtime": "claude_cli",
-                }
+                },
+                {
+                    "type": "chatgpt_subscription",
+                    "model": "gpt-5.3-codex",
+                    "runtime": "codex_cli",
+                },
             ]
         }
     )
 
-    key: str = Field("", description="供应商 API 密钥，执行探测时必须提供。")
+    type: Literal["api_key", "chatgpt_subscription"] = Field(
+        "api_key", description="供应商认证类型。"
+    )
+    key: str = Field("", description="供应商 API 密钥，仅 API 类型使用。")
     model: str = Field("", description="供应商模型 ID。")
-    base_url: str = Field("", description="供应商 API 基础地址，Codex CLI 必须显式填写。")
+    base_url: str = Field("", description="供应商 API 基础地址，Codex CLI API 类型必须显式填写。")
     runtime: str | None = Field(
         None, description="Worker 运行时，例如 claude_cli。探测时必须提供。"
     )
@@ -171,7 +187,7 @@ class AuthTestKeyResponse(BaseModel):
     },
 )
 async def auth_test_key(body: AuthTestKeyRequest, request: Request) -> AuthTestKeyResponse:
-    """试测 key/model/base_url 组合，不写入 provider 列表。"""
+    """试测 provider 认证与模型配置，不写入 provider 列表。"""
     try:
         result = await get_core_api(request).auth.validate_candidate(
             body.key.strip(),
@@ -179,6 +195,7 @@ async def auth_test_key(body: AuthTestKeyRequest, request: Request) -> AuthTestK
             body.base_url.strip(),
             (body.runtime or "").strip() or None,
             model_catalog_path=(body.model_catalog_path or "").strip(),
+            provider_type=body.type,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -197,6 +214,17 @@ async def auth_get_settings(request: Request) -> dict[str, Any]:
     return get_core_api(request).auth.global_settings()
 
 
-@router.put("/auth/settings")
+@router.put(
+    "/auth/settings",
+    responses={
+        400: {"description": "Invalid provider entries"},
+        409: {"description": "Provider is in use"},
+    },
+)
 async def auth_set_settings(body: dict[str, Any], request: Request) -> dict[str, Any]:
-    return get_core_api(request).auth.set_global_settings(body)
+    try:
+        return get_core_api(request).auth.set_global_settings(body)
+    except ProviderInUseError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc

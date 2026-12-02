@@ -243,11 +243,14 @@ def _rollout_main_mtime(path: Path, session_id: str) -> int | None:
     return modified_at
 
 
-def _find_codex_rollout(session_id: str, cwd: str) -> Path:
-    """Find the newest main Codex rollout in the workspace-local Codex home."""
+def _find_codex_rollout(session_id: str, cwd: str, codex_home: str | None) -> Path:
+    """Find the newest main Codex rollout in the recorded home."""
     if not _is_safe_session_id(session_id):
         raise ValueError(f"Invalid Codex session id: {session_id}")
-    sessions = Path(cwd).expanduser().resolve() / ".codex" / "sessions"
+    home = Path(codex_home) if codex_home else Path(cwd).expanduser().resolve() / ".codex"
+    if not home.is_absolute():
+        raise ValueError("Codex home must be absolute")
+    sessions = home / "sessions"
     matches: list[tuple[Path, int]] = []
     try:
         for path in sessions.rglob("rollout-*.jsonl"):
@@ -272,6 +275,7 @@ def resolve_transcript_source(
     cwd: str = ".",
     env: Mapping[str, str] | None = None,
     scan_user_homes: bool = False,
+    codex_subscription_home: str | None = None,
 ) -> TranscriptSource | None:
     """按 runtime 定位转录源；runtime 不明或无 sdk 会话 id 返回 None。
 
@@ -310,7 +314,7 @@ def resolve_transcript_source(
         return TranscriptSource(
             "codex",
             "codex-jsonl",
-            _find_codex_rollout(native_session_id, cwd),
+            _find_codex_rollout(native_session_id, cwd, codex_subscription_home),
         )
     return None
 
@@ -334,4 +338,5 @@ def resolve_roster_source(
         cwd=str(cfg.get("cwd") or "."),
         env=cfg.get("env_overrides") or None,
         scan_user_homes=scan_user_homes,
+        codex_subscription_home=cfg.get("codex_subscription_home"),
     )

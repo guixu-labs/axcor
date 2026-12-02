@@ -325,14 +325,20 @@ class SingleLoopEngine:
         logger.info("SingleLoopEngine: main loop stopped")
 
     async def _stop_watching_session(self, session: Session) -> None:
-        """run() 主循环停止监视当前 session 时的清理（状态置 IDLE 后解除引用）。"""
+        """停止监视当前会话并保留认证失败终态。
+
+        FAILED 对所有 runtime 都是终态：订阅配额/认证失败与既有 API-key 认证耗尽
+        都停在这里，不再被循环收尾覆写回 IDLE（headless 据此终止，GET /sessions
+        保留 failed 可观测状态）。
+        """
         logger.info(
             "SingleLoopEngine: %s loop_status=%s (stop_reason=%s), stopping watch",
             session.id,
             session.loop_status,
             session.stop_reason,
         )
-        session.state = SessionState.IDLE
+        if session.state is not SessionState.FAILED:
+            session.state = SessionState.IDLE
         self._current_session = None
 
     async def _drain_waiting_retry_hold(self, session: Session) -> None:

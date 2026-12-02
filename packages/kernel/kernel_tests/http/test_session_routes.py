@@ -154,6 +154,21 @@ async def test_workflow_session_rejection_maps_409(route_fn, method) -> None:
     assert "/api/v1/runs/r9/sessions/s1" in ei.value.detail
 
 
+@pytest.mark.parametrize("action", ["play", "resume"])
+async def test_subscription_hook_trust_error_maps_400(action) -> None:
+    hook_error = "Could not verify Codex project hook trust"
+    session = SimpleNamespace(**{action: AsyncMock(side_effect=ValueError(hook_error))})
+    request = SimpleNamespace(
+        app=SimpleNamespace(state=SimpleNamespace(api=SimpleNamespace(session=session))),
+    )
+
+    with pytest.raises(HTTPException) as exc:
+        await getattr(sessions_routes, f"{action}_session")("s1", request)
+
+    assert exc.value.status_code == 400
+    assert exc.value.detail == hook_error
+
+
 async def test_send_restores_evicted_session_before_inject_and_resume() -> None:
     session = SimpleNamespace(state=SimpleNamespace(value="idle"))
     current = [None]
