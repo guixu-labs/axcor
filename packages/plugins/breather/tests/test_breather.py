@@ -1923,7 +1923,7 @@ async def test_context_probe_uses_worker_probe_for_subscription(tmp_path, monkey
 
 
 async def test_context_probe_uses_worker_probe_for_api_key_codex(tmp_path):
-    """API-key 的 Codex 会话没有 binding，也走 worker probe，避免探测恒为 unknown。"""
+    """使用 API Key 的 Codex 会话通过 Worker 探测读取上下文用量。"""
     session = _make_session(cwd=str(tmp_path))
     session.config.runtime = "codex_cli"
     # API-key codex 会话的 resolve_query_binding 返回 None
