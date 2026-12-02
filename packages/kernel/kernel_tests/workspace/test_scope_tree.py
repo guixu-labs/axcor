@@ -21,6 +21,7 @@ import pytest
 from workflow_controller.core.workspace import (
     ScopeGateState,
     ScopeKind,
+    ScopeRecord,
     ScopeState,
     ScopeTree,
     ScopeTreeError,
@@ -446,3 +447,73 @@ async def test_gate_state_cycle_enforced() -> None:
     await tree.set_gate_state("node-a", ScopeGateState.QUIESCING)
     quiesced = await tree.set_gate_state("node-a", ScopeGateState.RUNNING)
     assert quiesced.gate_state is ScopeGateState.RUNNING
+
+
+def _row(scope_id: str, parent_scope_id: str | None, kind: ScopeKind) -> ScopeRecord:
+    """一行可直接装载的作用域记录（缺省代次 1、活动态）。"""
+    return ScopeRecord(
+        scope_id=scope_id,
+        parent_scope_id=parent_scope_id,
+        scope_kind=kind,
+        owner_ref=None,
+        workspace_ref=None,
+        scope_base_commit=None,
+        integration_base_commit=None,
+        scope_epoch=1,
+        root_epoch=1,
+        gate_state=ScopeGateState.RUNNING,
+        state=ScopeState.ACTIVE,
+        created_at="2026-12-02T00:00:00+00:00",
+    )
+
+
+async def test_load_records_rebuilds_tree_from_rows() -> None:
+    """整账装载重建父子索引：根起深度优先列出全部行，行内容原样保留。"""
+    rows = [
+        _row("run-root", None, ScopeKind.ROOT),
+        _row("node-a", "run-root", ScopeKind.MAIN_WRITER),
+        _row("agent-1", "node-a", ScopeKind.SUBAGENT),
+    ]
+    tree = ScopeTree()
+
+    await tree.load_records(rows)
+
+    assert [item.scope_id for item in await tree.list_all_scopes()] == [
+        "run-root",
+        "node-a",
+        "agent-1",
+    ]
+    assert await tree.get_scope("node-a") == rows[1]
+
+
+async def test_load_records_rejects_cycle() -> None:
+    """父子引用闭合的环（A 的父是 B、B 的父是 A）不自根可达：装载拒绝、树保持空。"""
+    rows = [
+        _row("run-root", None, ScopeKind.ROOT),
+        _row("node-a", "run-root", ScopeKind.MAIN_WRITER),
+        _row("agent-1", "agent-2", ScopeKind.SUBAGENT),
+        _row("agent-2", "agent-1", ScopeKind.SUBAGENT),
+    ]
+    tree = ScopeTree()
+
+    with pytest.raises(ScopeTreeError, match="根不可达"):
+        await tree.load_records(rows)
+
+    assert tree.root_scope_id is None
+    assert await tree.get_scope("node-a") is None
+
+
+async def test_load_records_rejects_disconnected_subtree() -> None:
+    """挂在环上的游离子树同样不可达：装载拒绝（否则遍历静默漏行）。"""
+    rows = [
+        _row("run-root", None, ScopeKind.ROOT),
+        _row("agent-1", "agent-2", ScopeKind.SUBAGENT),
+        _row("agent-2", "agent-1", ScopeKind.SUBAGENT),
+        _row("agent-3", "agent-1", ScopeKind.SUBAGENT),
+    ]
+    tree = ScopeTree()
+
+    with pytest.raises(ScopeTreeError, match="根不可达"):
+        await tree.load_records(rows)
+
+    assert tree.root_scope_id is None

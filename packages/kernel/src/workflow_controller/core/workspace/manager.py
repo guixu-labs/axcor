@@ -363,12 +363,14 @@ class WorkspaceManager:
         线与根检出不动、root epoch 不推进。逐目标过全部校验条件（在册、
         根直接写者、已集成/已释放、提交在当前线上、是当前集成头的严格祖
         先、区间不含自建路径变更、根检出干净；空集成目标免线位置与区间
-        校验），任一不满足即拒绝——根头、根工作树、根代次与记录零变化。
-        失效集 = 目标集 ∪ 基线谱系含任一目标集成提交的写者（含基于失效基
-        线的活动写者）；保留者中最晚一条集成提交晚于回退点的按原集成序重
-        放（preserved 只列被重放者，空集成与回退点之前的保留者不在内）；
-        重放链先在对象库内构造、记新头后再推进引用与根检出，根代次只随
-        线动、失效作用域废弃随后落账、操作日志落定。
+        校验），任一不满足即拒绝——根头、根工作树、根代次与记录零变化；
+        根检出干净在闸门排空后复核，受理后到达的写入不被 reset 丢弃、
+        同样须先经集成落账。失效集 = 目标集 ∪ 基线谱系含任一目标集成提交
+        的写者（含基于失效基线的活动写者）；保留者中最晚一条集成提交晚于
+        回退点的按原集成序重放（preserved 只列被重放者，空集成与回退点之
+        前的保留者不在内）；重放链先在对象库内构造、记新头后再推进引用与
+        根检出（落点取根记录的检出引用），根代次只随线动、失效作用域废
+        弃随后落账、操作日志落定。
         """
         root_id = self._tree.root_scope_id
         if root_id is None:
@@ -395,8 +397,10 @@ class WorkspaceManager:
         order_pairs = await self._coordinator.line_integration_order(current_head)
         line_chain = await self._coordinator.first_parent_commits(current_head)
         line_integrated_scopes = {scope_id for scope_id, _commit in order_pairs}
+        root = await self._require_scope(root_id)
+        root_checkout = self._target_for(root).path
         if not await self._coordinator.root_status_clean(
-            self._manifest.git_line_commit_exclude_specs()
+            root_checkout, self._manifest.git_line_commit_exclude_specs()
         ):
             raise WorkspaceManagerError("根检出存在未提交变化，先经集成落账再回退")
         for target in targets:
@@ -413,12 +417,18 @@ class WorkspaceManager:
                 raise WorkspaceManagerError("撤回目标不在当前集成线上，无法定回退点")
             retract_commit = earliest
         plan = await self._plan_retraction(scope_ids, order_pairs, retract_commit)
-        root = await self._require_scope(root_id)
         async with self._quiesced(root_id):
             # 闸门内复核：头与根代次仍与校验时一致，否则按分叉拒绝
             if await self._repository.resolve_ref(ROOT_INTEGRATION_REF) != current_head:
                 raise WorkspaceManagerError("集成头在受理后发生变化，回退拒绝（分叉）")
             await self._tree.require_root_epoch(expected_root_epoch)
+            # 根检出干净在排空后复核：排空只等后台写者到达可暂停点，其已
+            # 写内容留在盘上，reset 会直接丢弃——受理与进闸之间到达的写
+            # 入同样须先经集成落账
+            if not await self._coordinator.root_status_clean(
+                root_checkout, self._manifest.git_line_commit_exclude_specs()
+            ):
+                raise WorkspaceManagerError("根检出存在未提交变化，先经集成落账再回退")
             await self._oplog.begin(
                 client_op_id=client_op_id,
                 op_kind="retract_integration_line",
@@ -445,7 +455,7 @@ class WorkspaceManager:
                 await self._oplog.abandon(client_op_id)
                 raise
             await self._oplog.record_new_head(client_op_id, new_head)
-            await self._coordinator.advance_root_checkout(new_head)
+            await self._coordinator.advance_root_checkout(root_checkout, new_head)
             # 根代次只随线动：线未动（目标集全为空集成）时不推进，
             # 活动写者基线仍属当前代次、集成不被旧代次拒绝
             if new_head != current_head:
@@ -795,16 +805,27 @@ class WorkspaceManager:
         await self._tree.set_state(scope_id, ScopeState.INTEGRATED)
 
     async def complete_retraction_ledger(self, operation: SagaOperation) -> None:
-        """集成线回退的崩溃补账：根代次推进与失效废弃按已生效事实补齐。
+        """集成线回退的崩溃补账：根检出重同步、根代次推进与失效废弃按已生效事实补齐。
 
         只在引用推进确认后调用（操作处于已写阶段）；各步幂等——根代
         次已推进到目标值或失效作用域已废弃时跳过，收尾结果按操作账
-        重建。
+        重建。引用推进与根检出同步是两步，崩溃可能停在「引用已新、
+        检出仍旧」的中间态：补账先把检出幂等重同步到已生效新头再补
+        账，否则下一次根侧状态提交会把旧线内容当未提交变化落回线上，
+        静默撤销回退。
         """
         if operation.op_kind != "retract_integration_line":
             raise WorkspaceManagerError(f"非集成线回退操作：{operation.client_op_id}")
+        new_head = operation.actual_new_head
+        if new_head is None:
+            raise WorkspaceManagerError(f"回退操作未记实际新头：{operation.client_op_id}")
+        root_id = self._tree.root_scope_id
+        if root_id is None:
+            raise WorkspaceManagerError(f"作用域树尚未建立根作用域：{operation.client_op_id}")
+        root_checkout = self._target_for(await self._require_scope(root_id)).path
+        await self._coordinator.advance_root_checkout(root_checkout, new_head)
         # 线未动（已记新头即旧头）的回退不推进根代次；根行已是推进后的代次即已补账
-        line_moved = operation.actual_new_head != operation.expected_old_head
+        line_moved = new_head != operation.expected_old_head
         if line_moved:
             current = self._tree.current_root_epoch
             if current == operation.root_epoch:
@@ -828,7 +849,7 @@ class WorkspaceManager:
         await self._oplog.commit(
             operation.client_op_id,
             result={
-                "new_root_head": operation.actual_new_head,
+                "new_root_head": new_head,
                 "new_root_epoch": operation.root_epoch + 1 if line_moved else operation.root_epoch,
                 "target_commit": operation.metadata.get("target_commit"),
                 "invalidated": abandoned,
@@ -854,7 +875,7 @@ class WorkspaceManager:
         client_op_id: str,
         workspace_dir: Path | None = None,
     ) -> ScopeWorkspace:
-        """建区失败即清理半成品工作区并放弃操作意图，异常原样上抛。"""
+        """建区失败即清理半成品工作区与本次创建的分支并放弃操作意图，异常原样上抛。"""
         try:
             return await self._repository.create_scope_workspace(
                 workspace_scope_key,
@@ -872,6 +893,10 @@ class WorkspaceManager:
             if candidate.exists():
                 with suppress(Exception):
                     await self._coordinator.release_worktree(candidate)
+            # worktree remove 不删分支：留下即让同键重试撞「分支已存在」。
+            # 只删本次这一条，旧代次分支是回退重放的事实源
+            with suppress(Exception):
+                await self._repository.delete_scope_branch(workspace_scope_key)
             await self._oplog.abandon(client_op_id)
             raise
 

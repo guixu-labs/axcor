@@ -280,6 +280,12 @@ class WorkspaceRepository:
         except WorkspaceRepositoryError:
             return None
 
+    async def delete_scope_branch(self, scope_key: str) -> None:
+        """删除作用域键对应的那一条分支；旧代次分支是回退重放的事实源，不在删除面。"""
+        branch = self.scope_branch_for(scope_key)
+        if await self.resolve_ref(f"refs/heads/{branch}") is not None:
+            await self._run_repo_git(["branch", "-D", branch])
+
     async def prune_scope_residue(self, workspace_dir: Path, scope_key: str) -> None:
         """清理无账的半成品建区残留：工作树与同名分支（含代次后缀）一并移除。"""
         if workspace_dir.exists():

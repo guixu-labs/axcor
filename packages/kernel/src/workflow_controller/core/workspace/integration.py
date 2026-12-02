@@ -292,9 +292,15 @@ class IntegrationCoordinator:
                 pairs.append((commit, subject))
         return pairs
 
-    async def root_status_clean(self, exclude_pathspecs: Sequence[str]) -> bool:
-        """根检出在集成线路径面上是否存在未提交变化（自建产物不在此面）。"""
-        target = WorkspaceTarget(path=self._repository.root_dir, separated_env=True)
+    async def root_status_clean(
+        self, root_checkout: Path, exclude_pathspecs: Sequence[str]
+    ) -> bool:
+        """根检出在集成线路径面上是否存在未提交变化（自建产物不在此面）。
+
+        root_checkout 须取根记录的检出落点：分离环境共用私有仓共享索引，
+        落点错位时读出的状态不代表根检出现场。
+        """
+        target = WorkspaceTarget(path=root_checkout, separated_env=True)
         restriction = [".", *_ROOT_RESERVED_EXCLUDES, *exclude_pathspecs]
         status = await self._run_target_git(target, ["status", "--porcelain", "--", *restriction])
         return not status.strip()
@@ -339,17 +345,22 @@ class IntegrationCoordinator:
             ).strip()
         return new_head
 
-    async def advance_root_checkout(self, new_head: str) -> None:
-        """把集成线引用与根检出推进到指定提交（reset 落地步，幂等）。"""
+    async def advance_root_checkout(self, root_checkout: Path, new_head: str) -> None:
+        """把集成线引用与根检出推进到指定提交（reset 落地步，幂等）。
+
+        root_checkout 须取根记录的检出落点：检出同步写私有仓共享索引，
+        落到别处会覆盖根检出的索引状态。
+        """
         await self._run_repo_git(["update-ref", ROOT_INTEGRATION_REF, new_head])
-        target = WorkspaceTarget(path=self._repository.root_dir, separated_env=True)
+        target = WorkspaceTarget(path=root_checkout, separated_env=True)
         await self._run_target_git(target, ["read-tree", "-u", "--reset", new_head])
 
     async def populate_checkout(self, work_tree: Path, commit: str) -> None:
-        """把指定提交检出到独立工作目录（分离环境，目录内不留 git 元数据）。
+        """把提交检出到根检出落点（分离环境，目录内不留 git 元数据）。
 
         单会话树的内部集成线检出用：原目录保持基线不动，线状态落在
-        树目录里的内部目录上。
+        树目录里的内部目录上。work_tree 须取根记录的检出落点——本
+        操作写私有仓共享索引，检到别处会覆盖根检出的索引状态。
         """
         work_tree.mkdir(parents=True, exist_ok=True)
         target = WorkspaceTarget(path=work_tree, separated_env=True)

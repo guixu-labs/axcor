@@ -29,6 +29,7 @@ from workflow_controller.core.workspace.actions import (
 )
 from workflow_controller.core.workspace.manifest import RebuildScript, WorkspaceManifest
 from workflow_controller.core.workspace.oplog import OPLOG_FILENAME
+from workflow_controller.core.workspace.repository import WorkspaceRepositoryError
 from workflow_controller.core.workspace.scope_tree import ScopeKind, ScopeState, ScopeTreeError
 
 from ._support import FakeOrchestrator, build_workspace, run_git
@@ -321,3 +322,35 @@ async def test_release_after_integration_prunes_worktree_keeps_branch(tmp_path: 
     phases = {operation["phase"] for operation in oplog_payload["operations"]}
     assert phases == {"committed"}
     assert integrated.new_parent_head == await manager.current_integration_head()
+
+
+async def test_prepare_failure_cleans_created_branch_for_same_key_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """建区中途失败：半成品工作树与本次创建的分支一并清理，同键重试可行。"""
+
+    async def fail_on_state_commit(workspace_path: Path, message: str) -> str:
+        raise WorkspaceRepositoryError("注入：建区状态提交失败")
+
+    root, repository, manager = build_workspace(tmp_path)
+    orchestrator = FakeOrchestrator(manager)
+    await orchestrator.bootstrap_root()
+    monkeypatch.setattr(repository, "commit_workspace_state", fail_on_state_commit)
+
+    with pytest.raises(WorkspaceRepositoryError, match="建区状态提交失败"):
+        await orchestrator.prepare("node-a")
+    monkeypatch.undo()
+
+    # worktree remove 不删分支：失败清理须显式删掉本次创建的那一条，否则同键重试撞「分支已存在」
+    assert not (repository.workspaces_dir / "node-a").exists()
+    assert await manager.get_scope("node-a") is None
+    branches = run_git(
+        ["for-each-ref", "--format=%(refname:short)", "refs/heads/"],
+        repository.repo_dir,
+    )
+    assert "scope/node-a" not in branches.split()
+
+    prepared = await orchestrator.prepare("node-a")
+    (Path(prepared.workspace_path) / "design" / "a.md").write_text("from-a\n", encoding="utf-8")
+    assert isinstance(await orchestrator.integrate("node-a"), ScopeIntegrated)
+    assert (root / "design" / "a.md").read_text(encoding="utf-8") == "from-a\n"

@@ -247,7 +247,7 @@ Graph 映射（住在 graph 插件内）：executor 出生 → `PrepareScopeWork
 | 项 | 规则 |
 |---|---|
 | 私有仓 | `<root>/.workflow-controller/scopes/<run_id 或 session_id>/repo.git`：独立对象库与 refs；`core.hooksPath` 置空 |
-| 根检出 | **不用 worktree**：以 `GIT_DIR=<repo.git> GIT_WORK_TREE=<root>` 分离环境操作；根目录不出现任何 OpsBot git 元数据 |
+| 根检出 | **不用 worktree**：以 `GIT_DIR=<repo.git> GIT_WORK_TREE=<根检出落点>` 分离环境操作，落点一律取根记录的 `workspace_ref`（Graph 为根目录；单会话为树内 `root/`，D5 原目录运行期保持基线）；检出目录不出现任何 OpsBot git 元数据。分离环境共用私有仓共享索引，索引状态与该落点绑定——对别的目录做根检出操作（状态复核、检出重置）会踩掉根检出的索引现场 |
 | 子作用域工作区 | 标准 `git worktree add`（`.git` 指针在托管目录树内） |
 | 基线提交 | 全量导入工作树实际状态：脏文件 + 未跟踪文件 + 用户内部 git 状态（`.git` → `.workflow-controller-inner-git/` 保留路径镜像，独立趟、不受 ignore 约束）；排除私有仓/工作区/快照目录自身 |
 | 用户仓 | 完全不被修改（分支、HEAD、index、stash、hooks） |
@@ -582,6 +582,7 @@ sequenceDiagram
 PREPARED(expected_root_head, expected_root_epoch)
 → [闸门] 暂停所有活动写者
 → 复核当前 root_integration_head / root_epoch 与 PREPARED 一致；不一致 → 停止并报告分叉
+→ 复核根检出排空后仍干净（闸门外校验与静止之间到达的写入会被 reset 丢弃，不得静默吞掉）；脏 → 停止，先经集成落账再回退
 → 校验 reset 目标（目标 scope_start 检查点记录的 integration_commit）：
   ① 已在宿主登记；② 属于当前集成线；③ 是当前 root_integration_head 的祖先；
   ④ 树内不含 writer_local 路径变更。任一不满足 → 停止报告分叉，绝不 reset
@@ -815,15 +816,15 @@ PREPARED(expected_old_head)          # 意图落盘：精确旧头、两层 epoc
 | 实测状态 | 恢复动作 |
 |---|---|
 | HEAD == expected parent head | 操作未生效：可安全重试或放弃 |
-| HEAD == GIT_WRITTEN 记录的 actual new head | 只补账，不再执行 Git 写 |
+| HEAD == GIT_WRITTEN 记录的 actual new head | 只补账，不再重放操作本身（引用推进已是事实；例外：集成线回退的根检出幂等重同步，见各操作要点） |
 | 崩溃在 commit 后、GIT_WRITTEN 前 | 核对预期 ref 上的提交：`parent == expected_old_head` 且 message 中 `client_op_id` **唯一匹配** → 补记新头继续落账；不能唯一确认 → 停止报告分叉 |
 | 其他任意值（含 HEAD 已前进到后续合法提交） | **停止自动恢复并报告分叉**——回退会删除后续合法成果，禁止 |
 
-各操作的步骤链与恢复要点：建区（有意图无 scope → 清理半成品）；检查点（==new head → 补行；未记 new head → 判据核验；否则检查点不存在）；集成（同三态判据）；集成线回退（须同时精确匹配 root head 与 epoch 且目标通过 §9.2 校验才补账）；会话替换（绑定匹配 → 补齐，否则废弃该 session）。操作 id = `client_op_id`，全链路透传。
+各操作的步骤链与恢复要点：建区（有意图无 scope → 清理半成品——工作树与本次创建的分支，旧代次分支保留）；检查点（==new head → 补行；未记 new head → 判据核验；否则检查点不存在）；集成（同三态判据）；集成线回退（须同时精确匹配 root head 与 epoch 且目标通过 §9.2 校验才补账；补账先把根检出幂等重同步到已生效新头——引用推进与检出同步是两步，停在中间态时不重同步会让下一次根侧状态提交把旧线内容当未提交变化落回线上）；会话替换（绑定匹配 → 补齐，否则废弃该 session）。操作 id = `client_op_id`，全链路透传。
 
 **作用域记录核对**（工作区树运行时不在位时的重建）：
 
-1. **读表**：从 `scopes` 表读出该树的全部行（§7）装入作用域记录——状态、两层代次、工作区引用、双基线与属主取自行，根代次取自根行；闸门状态归 `running`。
+1. **读表**：从 `scopes` 表读出该树的全部行（§7）装入作用域记录——状态、两层代次、工作区引用、双基线与属主取自行，根代次取自根行；闸门状态归 `running`。装载校验恰好一个根、父子引用闭合且全部行自根可达——环或根外游离行会让遍历静默漏行甚至挂死，显式失败、不装载。
 2. **对操作日志**：挂起操作按上表三态在其所在的引用上核对（建区的新头在新作用域分支、集成在父作用域引用、恢复在作用域自己的分支、集成线回退在集成线），分叉即停。核对通过（操作已生效）后把操作的记录变更补到行上，再完成操作收尾：
 
    | 操作 | 记录变更 |
@@ -831,7 +832,7 @@ PREPARED(expected_old_head)          # 意图落盘：精确旧头、两层 epoc
    | 建区 | 只做操作收尾，不补行：半成品作用域不进作用域记录，由编排层重发建区 |
    | 集成 | 该作用域转 `integrated` |
    | 组检查点恢复 | 目标作用域代次 +1 并保持 `active`，其后代各自废弃换代 |
-   | 集成线回退 | 根代次 +1（线未动则不推进），失效作用域各自废弃换代 |
+   | 集成线回退 | 根检出幂等重同步到已生效新头，根代次 +1（线未动则不推进），失效作用域各自废弃换代 |
 
    意图未生效的操作直接放弃，行不动。补账幂等：行已是后果形态时跳过。
 3. **对盘上事实**：`active` 与 `awaiting_integration` 的作用域，工作区目录与分支必须在，不在即作用域损坏，显式失败、不做推断回落；`integrated`、`released`、`discarded`、`conflicted` 的行，工作区在不在盘都不改状态，其中 `released` 与 `discarded` 的行若工作区仍在盘（记录已落表、工作区移除未完成的崩溃窗口），按账移除工作区、分支保留。

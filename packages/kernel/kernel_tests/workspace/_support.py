@@ -31,7 +31,7 @@ from workflow_controller.core.workspace.integration import (
     ConflictPolicy,
     IntegrationCoordinator,
 )
-from workflow_controller.core.workspace.manager import WorkspaceManager
+from workflow_controller.core.workspace.manager import BackgroundDrainHook, WorkspaceManager
 from workflow_controller.core.workspace.manifest import WorkspaceManifest
 from workflow_controller.core.workspace.oplog import SagaOplog
 from workflow_controller.core.workspace.repository import WorkspaceRepository
@@ -88,6 +88,7 @@ def build_workspace(
     tree_id: str = "run-1",
     claims_enforce: bool = False,
     scope_tree: ScopeTree | None = None,
+    drain_background_writers: BackgroundDrainHook | None = None,
 ) -> tuple[Path, WorkspaceRepository, WorkspaceManager]:
     """装配根目录、私有仓与工作区管理器，不初始化根作用域；记录缺省只在内存维护。"""
     root = tmp_path / "root"
@@ -100,6 +101,7 @@ def build_workspace(
         oplog=SagaOplog(repository.tree_dir),
         manifest=manifest if manifest is not None else WorkspaceManifest(),
         integration_coordinator=IntegrationCoordinator(repository, conflict_policy=conflict_policy),
+        drain_background_writers=drain_background_writers,
         claims_enforce=claims_enforce,
     )
     return root, repository, manager

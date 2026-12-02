@@ -210,8 +210,9 @@ class ScopeTree:
     async def load_records(self, records: Sequence[ScopeRecord]) -> None:
         """崩溃恢复的整账装载：替换全部行并重建父子索引。
 
-        只接受恰好一个根作用域的行集；父子引用须闭合（父在集合内或
-        为根），否则对不上账、显式失败。装载不落表。
+        只接受恰好一个根作用域、父子引用闭合且全部行自根可达的行集
+        ——环或根外游离行会让遍历静默漏行甚至挂死，对不上账即显式
+        失败。装载不落表。
         """
         if self._root_scope_id is not None or self._scopes:
             raise ScopeTreeError("记录非空，不能整账装载")
@@ -224,13 +225,27 @@ class ScopeTree:
         known = {r.scope_id for r in records}
         children: dict[str, list[str]] = {}
         for record in records:
-            self._scopes[record.scope_id] = record
             if record.scope_id == root.scope_id:
                 continue
             parent_id = record.parent_scope_id
             if not parent_id or parent_id not in known:
                 raise ScopeTreeError(f"作用域的父引用不在集合内：{record.scope_id}（{parent_id}）")
             children.setdefault(parent_id, []).append(record.scope_id)
+        # 自根可达性核对：父子引用闭合不排除环与根外游离，任一漏行都不许进树
+        reachable = {root.scope_id}
+        pending = [root.scope_id]
+        while pending:
+            for child_id in children.get(pending.pop(), ()):
+                if child_id not in reachable:
+                    reachable.add(child_id)
+                    pending.append(child_id)
+        unreachable = known - reachable
+        if unreachable:
+            raise ScopeTreeError(
+                f"记录集含根不可达的作用域行（环或游离）：{sorted(unreachable)[:5]}"
+            )
+        for record in records:
+            self._scopes[record.scope_id] = record
         self._children = children
         self._root_scope_id = root.scope_id
 

@@ -29,9 +29,16 @@ from typing import TYPE_CHECKING
 import pytest
 
 from workflow_controller.core.workspace.actions import ScopeIntegrated
-from workflow_controller.core.workspace.integration import IntegrationCoordinatorError
-from workflow_controller.core.workspace.manager import RetractTarget, WorkspaceManagerError
-from workflow_controller.core.workspace.oplog import OPLOG_FILENAME
+from workflow_controller.core.workspace.integration import (
+    IntegrationCoordinator,
+    IntegrationCoordinatorError,
+)
+from workflow_controller.core.workspace.manager import (
+    BackgroundDrainHook,
+    RetractTarget,
+    WorkspaceManagerError,
+)
+from workflow_controller.core.workspace.oplog import OPLOG_FILENAME, OperationPhase, SagaOplog
 from workflow_controller.core.workspace.repository import ROOT_INTEGRATION_REF
 from workflow_controller.core.workspace.scope_tree import ScopeState, ScopeTreeError
 
@@ -41,12 +48,26 @@ if TYPE_CHECKING:
     from workflow_controller.core.workspace.actions import IntegrationLineRetracted
 
 
+class _LateRootWrite:
+    """排空钩子：armed 时向根检出写入未提交文件（模拟后台写者的落盘残留）。"""
+
+    def __init__(self) -> None:
+        self.root: Path | None = None
+        self.armed = False
+
+    async def __call__(self, scope_id: str) -> None:
+        if self.armed and self.root is not None:
+            (self.root / "design" / "late.md").write_text("late\n", encoding="utf-8")
+
+
 class _LineageSite:
     """谱系现场：同基线兄弟 a/b、下游 d、基线干净的活动写者 e、失效活动写者 f。"""
 
-    def __init__(self, tmp_path: Path) -> None:
+    def __init__(self, tmp_path: Path, *, drain_hook: BackgroundDrainHook | None = None) -> None:
         """装配根目录、私有仓与管理器，并记下各作用域的建区基线。"""
-        self.root, self.repository, self.manager = build_workspace(tmp_path)
+        self.root, self.repository, self.manager = build_workspace(
+            tmp_path, drain_background_writers=drain_hook
+        )
         self.orchestrator = FakeOrchestrator(self.manager)
         self.bases: dict[str, str] = {}
 
@@ -655,3 +676,113 @@ async def test_retraction_replay_conflict_rejects_with_zero_change_and_frees_int
     assert {scope for scope, _epoch in result.invalidated} == {"node-a", "node-b"}
     assert result.preserved == ("node-z",)
     assert (site.root / "design" / "f.md").read_text(encoding="utf-8") == "baz\n"
+
+
+async def test_retraction_rechecks_root_cleanliness_after_drain(tmp_path: Path) -> None:
+    """闸门外校验到进闸之间到达的根检出写入：闸门内复核拒绝，写入原样留在盘上。"""
+    late = _LateRootWrite()
+    site = _LineageSite(tmp_path, drain_hook=late)
+    late.root = site.root
+    await site.build()
+    head_before, tree_before, ledger_before = await _zero_change_facts(site)
+
+    late.armed = True
+    with pytest.raises(WorkspaceManagerError, match="未提交变化"):
+        await site.retract_a(client_op_id="retract-late-write")
+    late.armed = False
+
+    # 到达的写入不被回退丢弃（留在盘上按未提交状态处理）；线、代次与记录零改动
+    assert (site.root / "design" / "late.md").read_text(encoding="utf-8") == "late\n"
+    head_after, tree_after, ledger_after = await _zero_change_facts(site)
+    assert head_after == head_before
+    assert tree_after == {**tree_before, "design/late.md": b"late\n"}
+    assert ledger_after == ledger_before
+
+    # 收拾未提交写入后同号重试照常回退：意图未登记，无悬挂
+    (site.root / "design" / "late.md").unlink()
+    result = await site.retract_a(client_op_id="retract-late-write")
+    assert result.new_root_epoch == 2
+
+
+async def test_ledger_completion_resyncs_root_checkout_after_midstep_crash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """引用已推进、根检出未同步的中间态崩溃：补账先重同步检出再补代次与失效废弃。
+
+    不重同步时，下一次根侧状态提交会把旧线内容当未提交变化 add+commit
+    落回线上，回退被静默撤销而账已收尾。
+    """
+    site = _LineageSite(tmp_path)
+    await site.build()
+
+    async def crash_after_ref_advance(self, root_checkout: Path, new_head: str) -> None:
+        run_git(["update-ref", ROOT_INTEGRATION_REF, new_head], site.repository.repo_dir)
+        raise IntegrationCoordinatorError("注入：引用推进后、检出同步前崩溃")
+
+    monkeypatch.setattr(IntegrationCoordinator, "advance_root_checkout", crash_after_ref_advance)
+    with pytest.raises(IntegrationCoordinatorError, match="注入"):
+        await site.retract_a(client_op_id="retract-crash")
+    monkeypatch.undo()
+
+    # 中间态：引用已是已记新头，根检出仍停旧线内容
+    oplog = SagaOplog(site.repository.tree_dir)
+    operation = await oplog.get("retract-crash")
+    assert operation is not None
+    assert operation.phase is OperationPhase.GIT_WRITTEN
+    assert await site.manager.current_integration_head() == operation.actual_new_head
+    assert (site.root / "design" / "a.md").exists()
+
+    await site.manager.complete_retraction_ledger(operation)
+
+    # 检出收敛到已生效新头：目标与谱系失效者的产物撤回、保留者 b 的产出在位
+    assert not (site.root / "design" / "a.md").exists()
+    assert (site.root / "design" / "b.md").read_text(encoding="utf-8") == "from-b\n"
+    for key in ("node-a", "node-d", "node-f"):
+        record = await site.manager.get_scope(key)
+        assert record is not None
+        assert record.state is ScopeState.DISCARDED
+    b_scope = await site.manager.get_scope("node-b")
+    assert b_scope is not None
+    assert b_scope.state is ScopeState.INTEGRATED
+    assert _oplog_phase(site, "retract-crash") == "committed"
+    status = run_git(
+        ["status", "--porcelain", "--", "design"],
+        site.repository.repo_dir,
+        env=dict(
+            os.environ,
+            GIT_DIR=str(site.repository.repo_dir),
+            GIT_WORK_TREE=str(site.root),
+        ),
+    )
+    assert status.strip() == ""
+
+
+async def test_retraction_syncs_root_record_checkout_location(tmp_path: Path) -> None:
+    """根检出落点取根记录引用：单会话形态的内部目录被同步，原目录保持基线。"""
+    root, repository, manager = build_workspace(tmp_path)
+    internal = repository.tree_dir / "line"
+    await manager.initialize_root(scope_id="sess-root", root_workspace_dir=internal)
+    line_head = await manager.current_integration_head()
+    assert line_head is not None
+    await IntegrationCoordinator(repository).populate_checkout(internal, line_head)
+    orchestrator = FakeOrchestrator(manager, root_scope_id="sess-root")
+
+    prepared = await orchestrator.prepare("node-a")
+    (Path(prepared.workspace_path) / "design" / "a.md").write_text("from-a\n", encoding="utf-8")
+    assert isinstance(await orchestrator.integrate("node-a"), ScopeIntegrated)
+    assert (internal / "design" / "a.md").read_text(encoding="utf-8") == "from-a\n"
+    assert not (root / "design" / "a.md").exists()
+
+    result = await manager.retract_integration_line(
+        targets=(RetractTarget(scope_id="node-a", base_commit=prepared.integration_base_commit),),
+        expected_root_epoch=1,
+        client_op_id="retract-internal",
+    )
+    assert result.new_root_epoch == 2
+    # reset 落在根记录的检出落点：内部目录撤回 a 的产出、保留基线
+    assert not (internal / "design" / "a.md").exists()
+    assert (internal / "design" / "base.md").read_text(encoding="utf-8") == "base\n"
+    # 原目录全程保持基线：集成与回退都不触碰
+    assert (root / "design" / "base.md").read_text(encoding="utf-8") == "base\n"
+    assert (root / "run.log").read_text(encoding="utf-8") == "root-log\n"
+    assert not (root / "design" / "a.md").exists()
