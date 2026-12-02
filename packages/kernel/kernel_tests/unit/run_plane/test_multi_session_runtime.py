@@ -508,14 +508,13 @@ async def test_provider_exhaustion_drains_runtime_and_persists_failed(
     monkeypatch,
 ) -> None:
     config = AppConfig(project_dir=str(tmp_path), reviewer=ReviewerConfig(enabled=False))
-    orchestrator = Orchestrator(config, default_project_dir=tmp_path)
-    monkeypatch.setattr(orchestrator, "_new_loop", lambda _sid: _BlockingLoop())
     rotator = MagicMock()
     rotator.get_active_provider_index.return_value = 0
     rotator.get_default_provider_index.return_value = None
     rotator.ensure_provider_capability = AsyncMock()
     rotator.rotate_bound_provider.return_value = None
-    orchestrator.auth_rotator = rotator
+    orchestrator = Orchestrator(config, default_project_dir=tmp_path, auth_rotator=rotator)
+    monkeypatch.setattr(orchestrator, "_new_loop", lambda _sid: _BlockingLoop())
     session = await orchestrator.start_session_with_config(
         SessionConfig(
             name="worker",
@@ -551,13 +550,12 @@ async def test_session_start_fails_when_no_provider_matches_runtime(
     monkeypatch,
 ) -> None:
     config = AppConfig(project_dir=str(tmp_path), reviewer=ReviewerConfig(enabled=False))
-    orchestrator = Orchestrator(config, default_project_dir=tmp_path)
-    monkeypatch.setattr(orchestrator, "_new_loop", lambda _sid: _BlockingLoop())
     rotator = MagicMock()
     rotator.get_default_provider_index.return_value = None
     rotator.get_provider_count.return_value = 1
     rotator.ensure_provider_capability = AsyncMock()
-    orchestrator.auth_rotator = rotator
+    orchestrator = Orchestrator(config, default_project_dir=tmp_path, auth_rotator=rotator)
+    monkeypatch.setattr(orchestrator, "_new_loop", lambda _sid: _BlockingLoop())
 
     with pytest.raises(ValueError, match="no provider matches worker runtime opencode"):
         await orchestrator.start_session_with_config(
@@ -581,13 +579,12 @@ async def test_session_start_allows_env_only_runtime_without_providers(
     monkeypatch,
 ) -> None:
     config = AppConfig(project_dir=str(tmp_path), reviewer=ReviewerConfig(enabled=False))
-    orchestrator = Orchestrator(config, default_project_dir=tmp_path)
-    monkeypatch.setattr(orchestrator, "_new_loop", lambda _sid: _BlockingLoop())
     rotator = MagicMock()
     rotator.get_default_provider_index.return_value = None
     rotator.get_provider_count.return_value = 0
     rotator.ensure_provider_capability = AsyncMock()
-    orchestrator.auth_rotator = rotator
+    orchestrator = Orchestrator(config, default_project_dir=tmp_path, auth_rotator=rotator)
+    monkeypatch.setattr(orchestrator, "_new_loop", lambda _sid: _BlockingLoop())
 
     session = await orchestrator.start_session_with_config(
         SessionConfig(
@@ -611,14 +608,13 @@ async def test_codex_session_requires_explicit_provider_even_when_default_availa
     monkeypatch,
 ) -> None:
     config = AppConfig(project_dir=str(tmp_path), reviewer=ReviewerConfig(enabled=False))
-    orchestrator = Orchestrator(config, default_project_dir=tmp_path)
-    monkeypatch.setattr(orchestrator, "_new_loop", lambda _sid: _BlockingLoop())
     rotator = MagicMock()
     rotator.get_default_provider_index.return_value = 0
     rotator.get_provider_count.return_value = 1
     rotator.get_provider.return_value = MagicMock(model="codex-model")
     rotator.ensure_provider_capability = AsyncMock()
-    orchestrator.auth_rotator = rotator
+    orchestrator = Orchestrator(config, default_project_dir=tmp_path, auth_rotator=rotator)
+    monkeypatch.setattr(orchestrator, "_new_loop", lambda _sid: _BlockingLoop())
 
     with pytest.raises(ValueError, match="worker runtime codex_cli requires a provider"):
         await orchestrator.start_session_with_config(
@@ -642,7 +638,6 @@ async def test_auth_error_switch_clears_native_session_before_next_driver(
     monkeypatch,
 ) -> None:
     config = AppConfig(project_dir=str(tmp_path), reviewer=ReviewerConfig(enabled=False))
-    orchestrator = Orchestrator(config, default_project_dir=tmp_path)
     loop = _BlockingLoop()
     monkeypatch.setattr(
         loop,
@@ -650,14 +645,14 @@ async def test_auth_error_switch_clears_native_session_before_next_driver(
         MagicMock(),  # type: ignore[attr-defined]
         raising=False,
     )
-    monkeypatch.setattr(orchestrator, "_new_loop", lambda _sid: loop)
     replacement_provider = MagicMock(model="replacement-model")
     rotator = MagicMock()
     rotator.get_default_provider_index.return_value = None
     rotator.ensure_provider_capability = AsyncMock()
     rotator.rotate_bound_provider.return_value = 1
     rotator.get_provider.return_value = replacement_provider
-    orchestrator.auth_rotator = rotator
+    orchestrator = Orchestrator(config, default_project_dir=tmp_path, auth_rotator=rotator)
+    monkeypatch.setattr(orchestrator, "_new_loop", lambda _sid: loop)
     session = await orchestrator.start_session_with_config(
         SessionConfig(
             name="worker",

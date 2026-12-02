@@ -26,7 +26,6 @@ __all__ = [
     "KeyStatus",
     "ProviderValidation",
     "ValidationStatus",
-    "build_default_rotator",
     "default_config_dir",
 ]
 
@@ -2252,10 +2251,3 @@ def default_config_dir() -> Path:
     from platformdirs import user_config_dir
 
     return Path(user_config_dir("workflow-controller", appauthor=False))
-
-
-def build_default_rotator() -> AuthRotator:
-    cfg = default_config_dir()
-    rotator = AuthRotator(state_path=cfg / "auth_state.json", env_path=cfg / ".env")
-    rotator.sync_providers_from_config()
-    return rotator

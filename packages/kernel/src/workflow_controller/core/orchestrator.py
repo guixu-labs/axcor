@@ -31,7 +31,6 @@ from workflow_controller.config.settings import (
     SessionReviewerConfig,
 )
 from workflow_controller.core._subagent import summarize_subagent_transcript
-from workflow_controller.core.auth_rotator import AuthRotator, build_default_rotator
 from workflow_controller.core.auth_rotator.detector import LimitDetector
 from workflow_controller.core.context_reader import (
     read_main_context,
@@ -112,6 +111,7 @@ from workflow_controller.watchdog.core import WatchdogCore
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping
 
+    from workflow_controller.core.auth_rotator import AuthRotator
     from workflow_controller.core.evaluator import Evaluator
     from workflow_controller.session.session import Session
 
@@ -150,6 +150,8 @@ class Orchestrator:
         config: AppConfig,
         default_project_dir: Path | None = None,
         hook_server_port_override: int | None = None,
+        *,
+        auth_rotator: AuthRotator | None = None,
     ) -> None:
         self.config = config
         self._hook_server_port_override = hook_server_port_override
@@ -169,7 +171,7 @@ class Orchestrator:
         # 激活后挂靠钩子：显式归属在 _runtime_lock 临界区内落账的唯一通道
         self._post_attach_hook: Callable[[Session], Awaitable[None]] | None = None
         self.register_post_attach_hook(self._attach_on_activate)
-        self.auth_rotator: AuthRotator | None = None
+        self.auth_rotator = auth_rotator
         self._limit_detector: LimitDetector | None = None
         self._reviewer_runner: DriverReviewerRunner | None = None
 
@@ -281,28 +283,6 @@ class Orchestrator:
     list_project_agent_types = staticmethod(_list_project_agent_types)
     _limit_rotation_args = staticmethod(_limit_rotation_args)
     _preset_resume_session = staticmethod(_preset_resume_session)
-
-    @classmethod
-    def create_default(
-        cls,
-        config: AppConfig | None = None,
-        config_dir: Path | None = None,
-    ) -> Orchestrator:
-        """Convenience constructor that attaches a default AuthRotator.
-
-        If ``config_dir`` is given, rotator state goes under that directory;
-        otherwise uses the platformdirs default (~/.config/workflow-controller/ etc.).
-        """
-        cfg = config or AppConfig()
-        orch = cls(config=cfg)
-        if config_dir is not None:
-            orch.auth_rotator = AuthRotator(
-                state_path=config_dir / "auth_state.json",
-                env_path=config_dir / ".env",
-            )
-        else:
-            orch.auth_rotator = build_default_rotator()
-        return orch
 
     def register_evaluator(self, name: str, evaluator: Evaluator) -> None:
         self._evaluators[name] = evaluator

@@ -97,20 +97,14 @@ def test_sdk_hooks_omits_unset_callbacks():
 # ── orchestrator wiring: make_driver_hooks routes to the reviewer core ──
 
 
-def test_make_driver_hooks_routes_to_decide(tmp_path):
-    from workflow_controller.core.orchestrator import Orchestrator
-
-    orch = Orchestrator.create_default(config_dir=tmp_path)
+def test_make_driver_hooks_routes_to_decide(orch):
     dh = orch.make_driver_hooks("mig-9")
     assert dh.session_id == "mig-9"
     assert dh.on_pre_tool_use is not None and dh.on_stop is not None
 
 
 @pytest.mark.asyncio
-async def test_make_driver_hooks_pre_tool_routes(tmp_path, monkeypatch):
-    from workflow_controller.core.orchestrator import Orchestrator
-
-    orch = Orchestrator.create_default(config_dir=tmp_path)
+async def test_make_driver_hooks_pre_tool_routes(orch, monkeypatch):
     seen: dict = {}
 
     async def fake_decide_pre(mig_id, data):
@@ -125,10 +119,7 @@ async def test_make_driver_hooks_pre_tool_routes(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_make_driver_hooks_stop_passes_final_text(tmp_path, monkeypatch):
-    from workflow_controller.core.orchestrator import Orchestrator
-
-    orch = Orchestrator.create_default(config_dir=tmp_path)
+async def test_make_driver_hooks_stop_passes_final_text(orch, monkeypatch):
     seen: dict = {}
 
     async def fake_decide_stop(mig_id, final_text, *, block_key, background_tasks):
@@ -233,10 +224,7 @@ def test_sdk_omits_subagent_hooks_when_unset():
 
 
 @pytest.mark.asyncio
-async def test_orchestrator_tracks_in_flight_subagents(tmp_path):
-    from workflow_controller.core.orchestrator import Orchestrator
-
-    orch = Orchestrator.create_default(config_dir=tmp_path)
+async def test_orchestrator_tracks_in_flight_subagents(orch):
     dh = orch.make_driver_hooks("mig-9")
     assert dh.on_subagent_start is not None and dh.on_subagent_stop is not None
 
@@ -368,13 +356,11 @@ def test_loop_wake_retry_sets_event():
 
 
 @pytest.mark.asyncio
-async def test_subagent_stop_wakes_waiting_retry(tmp_path, monkeypatch):
+async def test_subagent_stop_wakes_waiting_retry(orch, monkeypatch):
     from unittest.mock import MagicMock
 
-    from workflow_controller.core.orchestrator import Orchestrator
     from workflow_controller.session.session import SessionState
 
-    orch = Orchestrator.create_default(config_dir=tmp_path)
     getattr(getattr(orch, "_subagents"), "_status")["mig-9"] = {"a1": {"agent_type": "analyzer"}}
     sess = MagicMock(state=SessionState.WAITING_RETRY)
     monkeypatch.setattr(orch.pool, "get", lambda sid: sess)
@@ -387,13 +373,11 @@ async def test_subagent_stop_wakes_waiting_retry(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_subagent_stop_no_wake_when_in_flight_remain(tmp_path, monkeypatch):
+async def test_subagent_stop_no_wake_when_in_flight_remain(orch, monkeypatch):
     from unittest.mock import MagicMock
 
-    from workflow_controller.core.orchestrator import Orchestrator
     from workflow_controller.session.session import SessionState
 
-    orch = Orchestrator.create_default(config_dir=tmp_path)
     getattr(getattr(orch, "_subagents"), "_status")["mig-9"] = {
         "a1": {"agent_type": "x"},
         "a2": {"agent_type": "y"},
@@ -406,14 +390,12 @@ async def test_subagent_stop_no_wake_when_in_flight_remain(tmp_path, monkeypatch
     engine.wake_retry.assert_not_called()
 
 
-def test_schedule_retry_sets_loop_hold_for_loop_wait(tmp_path, monkeypatch):
+def test_schedule_retry_sets_loop_hold_for_loop_wait(orch, monkeypatch):
     """schedule_retry 同时置 state 与 loop_hold——loop 等待分支与 SubagentTracker 唤醒条件一致。"""
     from types import SimpleNamespace
 
-    from workflow_controller.core.orchestrator import Orchestrator
     from workflow_controller.session.session import SessionState
 
-    orch = Orchestrator.create_default(config_dir=tmp_path)
     session = SimpleNamespace(state=None, loop_hold=None, retry_scheduled_at=None, retry_count=0)
     monkeypatch.setattr(orch.pool, "get", lambda sid: session)
 
@@ -480,15 +462,12 @@ def test_truncate_subagent_content():
 
 
 @pytest.mark.asyncio
-async def test_subagent_stop_request_normalizes_transcript(tmp_path):
+async def test_subagent_stop_request_normalizes_transcript(orch, tmp_path):
     """CLI boundary: _handle_subagent_stop_request reads the cc hook body's
     agent_transcript_path, summarizes it (tokens + truncated content), and
     fills content/total_tokens so SubagentTracker.on_stop sees the normalized shape.
     on_stop itself no longer reads transcript paths.
     """
-    from workflow_controller.core.orchestrator import Orchestrator
-
-    orch = Orchestrator.create_default(config_dir=tmp_path)
     getattr(orch, "_cli_to_workflow_controller_session")["cli-uuid"] = "mig-9"
     getattr(getattr(orch, "_subagents"), "_status")["mig-9"] = {"a1": {"agent_type": "analyzer"}}
     captured: dict = {}
@@ -515,15 +494,12 @@ async def test_subagent_stop_request_normalizes_transcript(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_subagent_stop_uses_inline_content(tmp_path):
+async def test_subagent_stop_uses_inline_content(orch):
     """opencode has the subagent's return text inline (no transcript file), so
     the driver passes ``content`` directly. The orchestrator surfaces it and the
     driver-supplied ``total_tokens`` without reading any path. cc keeps using
     ``agent_transcript_path`` (covered by test_subagent_stop_request_normalizes_transcript).
     """
-    from workflow_controller.core.orchestrator import Orchestrator
-
-    orch = Orchestrator.create_default(config_dir=tmp_path)
     captured: dict = {}
 
     async def fake_submit(event):
@@ -548,14 +524,11 @@ async def test_subagent_stop_uses_inline_content(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_subagent_stop_passes_content_through(tmp_path):
+async def test_subagent_stop_passes_content_through(orch):
     """SubagentTracker.on_stop is a pure consumer: it surfaces the boundary-supplied
     content verbatim. Truncation now lives at each driver/hook boundary
     (opencode _dispatch_hook / cc summarize_subagent_transcript), not here.
     """
-    from workflow_controller.core.orchestrator import Orchestrator
-
-    orch = Orchestrator.create_default(config_dir=tmp_path)
     captured: dict = {}
 
     async def fake_submit(event):
@@ -572,10 +545,7 @@ async def test_subagent_stop_passes_content_through(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_subagent_start_emits_event(tmp_path):
-    from workflow_controller.core.orchestrator import Orchestrator
-
-    orch = Orchestrator.create_default(config_dir=tmp_path)
+async def test_subagent_start_emits_event(orch):
     captured: dict = {}
 
     async def fake_submit(event):
@@ -594,13 +564,10 @@ async def test_subagent_start_emits_event(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_subagent_start_passes_parent_agent_id(tmp_path):
+async def test_subagent_start_passes_parent_agent_id(orch):
     """opencode 轮询器提供的 parent_agent_id 原样透传进 SUBAGENT_START——
     前端拓扑据此把孙 agent 挂到派发者之下。
     """
-    from workflow_controller.core.orchestrator import Orchestrator
-
-    orch = Orchestrator.create_default(config_dir=tmp_path)
     captured: dict = {}
 
     async def fake_submit(event):
@@ -619,15 +586,13 @@ async def test_subagent_start_passes_parent_agent_id(tmp_path):
 # ── CLI hook server: end-to-end orchestrator integration ──
 
 
-async def _cli_hook_capture_env(tmp_path, cli_uuid: str) -> tuple:
+async def _cli_hook_capture_env(orch, cli_uuid: str) -> tuple:
     """起一个映射了 cli 会话的 orchestrator 与 HookServer，并捕获 bus 事件。
 
-    返回 (orch, captured, server)；调用方负责 server.stop_server()。
+    返回 (captured, server)；调用方负责 server.stop_server()。
     """
-    from workflow_controller.core.orchestrator import Orchestrator
     from workflow_controller.hooks.server import HookServer
 
-    orch = Orchestrator.create_default(config_dir=tmp_path)
     getattr(orch, "_cli_to_workflow_controller_session")[cli_uuid] = "mig-9"
     captured: dict = {}
 
@@ -642,14 +607,14 @@ async def _cli_hook_capture_env(tmp_path, cli_uuid: str) -> tuple:
         on_subagent_stop_request=getattr(orch, "_handle_subagent_stop_request"),
     )
     await server.start()
-    return orch, captured, server
+    return captured, server
 
 
 @pytest.mark.asyncio
-async def test_cli_hook_to_orchestrator_subagent_start(tmp_path):
+async def test_cli_hook_to_orchestrator_subagent_start(orch):
     from aiohttp.test_utils import TestClient, TestServer
 
-    orch, captured, server = await _cli_hook_capture_env(tmp_path, "cli-uuid-aa")
+    captured, server = await _cli_hook_capture_env(orch, "cli-uuid-aa")
 
     async with TestClient(TestServer(server.app)) as client:
         resp = await client.post(
@@ -672,10 +637,10 @@ async def test_cli_hook_to_orchestrator_subagent_start(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_cli_hook_to_orchestrator_subagent_stop(tmp_path):
+async def test_cli_hook_to_orchestrator_subagent_stop(orch, tmp_path):
     from aiohttp.test_utils import TestClient, TestServer
 
-    orch, captured, server = await _cli_hook_capture_env(tmp_path, "cli-uuid-bb")
+    captured, server = await _cli_hook_capture_env(orch, "cli-uuid-bb")
     getattr(getattr(orch, "_subagents"), "_status")["mig-9"] = {"a1": {"agent_type": "analyzer"}}
 
     tr = tmp_path / "tr.jsonl"
@@ -707,13 +672,10 @@ async def test_cli_hook_to_orchestrator_subagent_stop(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_cli_hook_unknown_session_noop(tmp_path):
+async def test_cli_hook_unknown_session_noop(orch):
     from aiohttp.test_utils import TestClient, TestServer
 
-    from workflow_controller.core.orchestrator import Orchestrator
     from workflow_controller.hooks.server import HookServer
-
-    orch = Orchestrator.create_default(config_dir=tmp_path)
 
     server = HookServer(
         port=0,
@@ -743,10 +705,7 @@ async def test_cli_hook_unknown_session_noop(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_subagent_event_stored_and_retrieved(tmp_path):
-    from workflow_controller.core.orchestrator import Orchestrator
-
-    orch = Orchestrator.create_default(config_dir=tmp_path)
+async def test_subagent_event_stored_and_retrieved(orch, tmp_path):
     orch.bus.start()
     max_ts, _ = orch.event_router.get_events_since("")
     await asyncio.sleep(0.05)

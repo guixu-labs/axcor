@@ -28,15 +28,14 @@ async def boot(
     # 所有 create_driver(None) 调用点都遵守 workflow-controller.yaml（默认 claude_sdk，GLM/第三方 claude_cli）
     set_config_runtime(config.runtime)
 
-    db_path = Path(config.project_dir) / ".workflow-controller" / "events.db"
-    orch = Orchestrator(config, db_path)
-    orch.config_path = config_path
     cfg_dir = settings_dir or default_config_dir()
-    orch.auth_rotator = AuthRotator(
+    auth_rotator = AuthRotator(
         state_path=cfg_dir / "auth_state.json",
         env_path=cfg_dir / ".env",
         runtime=config.runtime,
     )
+    orch = Orchestrator(config, default_project_dir=Path.cwd(), auth_rotator=auth_rotator)
+    orch.config_path = config_path
     await orch.start()
     # 归属恢复 → run 平面装配 → run 恢复链 → 关停步骤登记（组合根单处排序）
     await orch.affiliation.recover_at_boot(orch.pool)
@@ -62,6 +61,8 @@ async def boot(
 > `boot()` 的生产调用点由架构门禁固定（`tests/architecture/test_boot_call_sites.py`）：本仓两处（内核 HTTP 应用与 Headless），控制台 Web 组合根住控制台发行包并保留自己的调用。
 >
 > Headless 的 `run()` 与 `shutdown()` 必须在同一事件循环内顺序执行（同一协程内 try/finally）：runtime task、aiohttp HookServer 与事件总线都绑定在创建它们的循环上，跨 `asyncio.run` 清理会抛「Event loop is closed」并掩盖原退出码；shutdown 自身异常只留痕，不改变退出码。
+
+`boot()` 使用显式传入的设置目录或 `default_config_dir()` 返回的用户配置目录构造 `AuthRotator`，再通过 `auth_rotator` 参数传给 `Orchestrator` 的构造函数。接线和 hook 测试通过 fixture 传入使用临时配置目录的 `AuthRotator`。只测试编排逻辑的调用方可以省略该参数。
 
 ## 内核与控制台边界
 

@@ -120,6 +120,12 @@ async def boot(
 
     set_config_runtime(config.runtime)
 
+    cfg_dir = settings_dir or default_config_dir()
+    auth_rotator = AuthRotator(
+        state_path=cfg_dir / "auth_state.json",
+        env_path=cfg_dir / ".env",
+        runtime=config.runtime,
+    )
     # 存储目录解耦：sessions.json / 默认 events.db 绑定到启动期 cwd，不再随
     # 可变的 config.project_dir 漂移。切项目后 yaml 指针变了，但运行期存储位置
     # 不动，重启也从同一固定位置加载，根治「重启后 session 闪现/丢失」。
@@ -128,18 +134,13 @@ async def boot(
         config,
         default_project_dir=Path.cwd(),
         hook_server_port_override=hook_port,
+        auth_rotator=auth_rotator,
     )
     orch.config_path = config_path  # type: ignore[attr-defined]
-    cfg_dir = settings_dir or default_config_dir()
     orch.cfg_dir = cfg_dir  # type: ignore[attr-defined]  # recent_dirs.json 等主机本地状态存此（与 auth_state.json 同目录）
     # 插件用户覆盖配置与主机本地状态同根；kernel 侧 registry 不 import core，
     # 由组合根在此重定向（settings-dir 覆盖随之生效）
     orch.plugin_registry.user_config_dir = cfg_dir / "plugins"
-    orch.auth_rotator = AuthRotator(
-        state_path=cfg_dir / "auth_state.json",
-        env_path=cfg_dir / ".env",
-        runtime=config.runtime,
-    )
     try:
         await orch.start()
     except HookServerStartupError as exc:

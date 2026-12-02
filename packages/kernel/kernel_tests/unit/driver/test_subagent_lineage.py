@@ -16,7 +16,6 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from workflow_controller.core.orchestrator import Orchestrator
 from workflow_controller.core.subagent_tracker import SubagentTracker
 
 
@@ -40,9 +39,8 @@ async def test_late_parent_is_kept() -> None:
 
 
 @pytest.mark.asyncio
-async def test_codex_nested_thread_uses_parent_route(tmp_path, monkeypatch) -> None:
+async def test_codex_nested_thread_uses_parent_route(orchestrator, monkeypatch) -> None:
     """Codex 嵌套线程的 start 和 stop 都路由到原会话。"""
-    orchestrator = Orchestrator.create_default(config_dir=tmp_path)
     emitted = []
 
     async def capture(event) -> None:

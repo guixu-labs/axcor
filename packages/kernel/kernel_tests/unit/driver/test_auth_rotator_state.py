@@ -290,14 +290,3 @@ def test_default_config_dir_returns_path() -> None:
     p = default_config_dir()
     assert isinstance(p, Path)
     assert "workflow-controller" in str(p).lower()
-
-
-def test_build_default_rotator_creates_rotator(tmp_path: Path, monkeypatch) -> None:
-    from workflow_controller.core.auth_rotator import build_default_rotator
-
-    def _fake_dir() -> Path:
-        return tmp_path
-
-    monkeypatch.setattr("workflow_controller.core.auth_rotator.default_config_dir", _fake_dir)
-    (tmp_path / ".env").write_text("ANTHROPIC_API_KEY=sk-test\n")
-    assert build_default_rotator().get_mode() is not None
