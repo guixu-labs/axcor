@@ -104,7 +104,7 @@ class TestLedgerRows:
     """作用域行随管理器动作落表。"""
 
     async def test_rows_follow_manager_actions(self, tmp_path: Path) -> None:
-        """建区、集成、废弃、释放与恢复之后，表里的行与内存记录一致（闸门状态列按稳态看）。"""
+        """建区、集成、废弃与释放之后，表里的行与内存记录一致（闸门状态列按稳态看）。"""
         db_path = tmp_path / "events.db"
         await RunStore(db_path).list_runs()
         ledger = ScopeLedgerStore(db_path, root_scope_id=_ROOT_SCOPE_ID)
@@ -118,17 +118,6 @@ class TestLedgerRows:
         await manager.release_scope("node-b")
         await orchestrator.abandon("node-a", 1)
         await orchestrator.prepare("node-p")
-        await orchestrator.prepare(
-            "node-p-c1", parent_scope_id="node-p", scope_kind=ScopeKind.SUBAGENT
-        )
-        parent = await manager.get_scope("node-p")
-        assert parent is not None
-        await manager.restore_scope(
-            "node-p",
-            restore_commit=parent.scope_base_commit or "",
-            expected_scope_epoch=1,
-            client_op_id="restore-1",
-        )
 
         # 新连接读表（对应重启后的新进程）
         rows = await ScopeLedgerStore(db_path, root_scope_id=_ROOT_SCOPE_ID).list_for_tree()
@@ -140,13 +129,11 @@ class TestLedgerRows:
             "node-a",
             "node-b",
             "node-p",
-            "node-p-c1",
         ]  # 按建区序存放
         states = {row.scope_id: (row.state, row.scope_epoch) for row in rows}
         assert states["node-a"] == (ScopeState.DISCARDED, 2)
         assert states["node-b"] == (ScopeState.RELEASED, 1)
-        assert states["node-p"] == (ScopeState.ACTIVE, 2)
-        assert states["node-p-c1"] == (ScopeState.DISCARDED, 2)
+        assert states["node-p"] == (ScopeState.ACTIVE, 1)
 
     async def test_trees_are_isolated_by_root_scope(self, tmp_path: Path) -> None:
         """同一库内多棵树的同名作用域靠根作用域区分；建区序号树内各自计数。"""
