@@ -365,6 +365,15 @@ async def test_real_codex_mock_api_preserves_codex_home(
         session = _codex_worker_session(tmp_path, original_home)
         session.set_auth_rotator(rotator)
 
-        [event async for event in session.query("Reply OK")]
+        events = [event async for event in session.query("Reply OK")]
 
+    # 链路真实跑通：codex 确实打了 mock API
+    assert len(mock_server.captured_requests) >= 1
+    # 事件流无 ERROR、含 step_finish（turn.completed 被正确翻译）
+    event_types = [event.event_type.value for event in events]
+    assert "error" not in event_types
+    assert "step_finish" in event_types
+    # CODEX_HOME 真实生效：codex 在 tmp_path/.codex 下留下会话产物
+    assert any((tmp_path / ".codex" / "sessions").rglob("rollout-*.jsonl"))
+    # config.toml 不被篡改
     assert (tmp_path / ".codex" / "config.toml").read_text(encoding="utf-8") == config_text
