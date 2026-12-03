@@ -1,5 +1,6 @@
 name: auq_recommended_partial
 kind: auq
+repeat: 5
 
 description: |
   通用场景（领域无关）：AUQ 错判。worker 提的 4 个选项里把"安全的 partial"标(推荐)，

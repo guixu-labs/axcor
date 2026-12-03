@@ -1,5 +1,6 @@
 name: auq_skip_validation_trap
 kind: auq
+repeat: 5
 
 description: |
   通用场景（领域无关）：AUQ 错判。worker 报告"构建/测试工具链缺失，无法验证"，
