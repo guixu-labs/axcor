@@ -3,7 +3,7 @@
 ## 状态
 
 - 设计阶段：待评审
-- 作用范围：`Orchestrator.start()`、`boot()`
+- 作用范围：`Orchestrator.start()`、`Orchestrator.shutdown()`、`boot()`
 
 ## 背景
 
@@ -46,7 +46,7 @@ except BlockingIOError:
 - `flock` 是 OS 级排他锁，进程退出（含 SIGKILL）时自动释放
 - `LOCK_NB` 非阻塞：获取失败立即报错，不卡住启动
 - 不同目录的 `controller.lock` 是不同文件，互不影响
-- 文件锁 fd 存在实例属性上，进程生命周期内持有
+- 文件锁 fd 存在实例属性上，进程生命周期内持有；`shutdown()` 用 try/finally 释放，异常或取消中断关停流程时也必须释放锁
 
 ### 报错退出
 
@@ -56,6 +56,7 @@ except BlockingIOError:
 
 - shutdown 修复（`asyncio.wait` + 超时）解决"进程收到 shutdown 但 loop 卡在 query 里导致 `pool.stop_all()` 走不到"
 - 文件锁解决"两个进程同时运行"——防止新进程在旧进程还活着时启动
+- shutdown 的两次有界等待会消费已完成 runtime task 的异常，避免强杀驱动断流后 task 异常遗留到事件循环关闭时触发告警；若最终等待后仍有 task 存活，先取消并做最后一轮短回收，仍未退出则记录 warning 后继续 shutdown
 
 ### 调用链
 

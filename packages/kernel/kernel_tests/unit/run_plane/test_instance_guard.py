@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from workflow_controller.config.settings import AppConfig, ReviewerConfig, SessionConfig
+from workflow_controller.core import orchestrator as orchestrator_module
 from workflow_controller.core.orchestrator import InstanceAlreadyRunningError, Orchestrator
 
 if TYPE_CHECKING:
@@ -68,6 +69,50 @@ class _BlockingLoop:
 
     def request_stop(self) -> None:
         self._stop_event.set()
+
+
+class _FailingLoop:
+    """request_stop 后抛出异常或阻塞，模拟驱动断流与不可中断形态。"""
+
+    def __init__(self, release_delay_s: float | None) -> None:
+        self._stop_event = asyncio.Event()
+        self._current_session = None
+        self._running = False
+        self.evaluator = None
+        self._release_delay_s = release_delay_s
+
+    async def take_over(self, session) -> None:
+        self._current_session = session
+        session.loop_status = "yes"
+
+    def configure_for_session(self, session, evaluator) -> None:
+        self.evaluator = evaluator
+
+    async def run(self) -> None:
+        self._running = True
+        await self._stop_event.wait()
+        if self._release_delay_s is None:
+            await asyncio.Event().wait()
+        raise RuntimeError("driver stream disconnected")
+
+    def is_current(self, session) -> bool:
+        return self._current_session is session
+
+    def current_session_brief(self):
+        session = self._current_session
+        if session is None:
+            return None
+        return {"id": session.id, "name": session.name}
+
+    async def pause_current(self) -> None:
+        self._current_session.loop_status = "no"
+
+    def request_stop(self) -> None:
+        """立即或延迟释放等待，覆盖两个 shutdown 等待分支。"""
+        if self._release_delay_s == 0:
+            self._stop_event.set()
+        elif self._release_delay_s is not None:
+            asyncio.get_running_loop().call_later(self._release_delay_s, self._stop_event.set)
 
 
 @pytest.fixture
@@ -169,5 +214,97 @@ async def test_lock_released_after_shutdown(tmp_path: Path, _sync_to_thread) -> 
 
     # 旧实例已 shutdown，锁已释放，新实例应可正常启动
     orch_b = Orchestrator(config, default_project_dir=tmp_path)
+    await orch_b.start()
+    await orch_b.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_shutdown_consumes_exceptions_from_failing_runtime_tasks(
+    tmp_path: Path,
+    monkeypatch,
+    caplog,
+    _sync_to_thread,
+) -> None:
+    """回归：shutdown 消费已完成 task 异常，并取消最终仍存活的 task。"""
+    orch = Orchestrator(_make_config(tmp_path), default_project_dir=tmp_path)
+    loops = [_FailingLoop(0), _FailingLoop(None)]
+    monkeypatch.setattr(
+        orch,
+        "_new_loop",
+        lambda _session_id: loops.pop(0),
+    )
+    monkeypatch.setattr(orchestrator_module, "RUNTIME_GRACEFUL_DRAIN_S", 0.01)
+    monkeypatch.setattr(orchestrator_module, "SESSION_DRAIN_TIMEOUT_S", 0.02)
+    monkeypatch.setattr(orchestrator_module, "RUNTIME_CANCEL_DRAIN_S", 0.01)
+    await orch.start()
+    await orch.start_session_with_config(
+        SessionConfig(
+            name="immediate-worker",
+            role="worker",
+            cwd=str(tmp_path),
+            initial_prompt="test",
+        )
+    )
+    await orch.start_session_with_config(
+        SessionConfig(
+            name="stuck-worker",
+            role="worker",
+            cwd=str(tmp_path),
+            initial_prompt="test",
+        )
+    )
+    await asyncio.sleep(0)
+    tasks = list(orch._loop_tasks.values())
+
+    await orch.shutdown()
+
+    assert str(tasks[0].exception()) == "driver stream disconnected"
+    assert tasks[1].cancelled()
+    assert "1 runtime task(s) remained after 0.02s drain; cancelling" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_lock_released_when_shutdown_step_raises(
+    tmp_path: Path,
+    monkeypatch,
+    _sync_to_thread,
+) -> None:
+    """回归：shutdown 中途抛异常时仍释放单实例锁。"""
+    orch = Orchestrator(_make_config(tmp_path), default_project_dir=tmp_path)
+    await orch.start()
+
+    async def raise_shutdown_error() -> None:
+        raise RuntimeError("shutdown failed")
+
+    monkeypatch.setattr(orch.bus, "stop", lambda: raise_shutdown_error())
+    with pytest.raises(RuntimeError, match="shutdown failed"):
+        await orch.shutdown()
+
+    orch_b = Orchestrator(_make_config(tmp_path), default_project_dir=tmp_path)
+    await orch_b.start()
+    await orch_b.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_lock_released_when_shutdown_cancelled(
+    tmp_path: Path,
+    monkeypatch,
+    _sync_to_thread,
+) -> None:
+    """回归：shutdown 被取消时仍释放单实例锁。"""
+    orch = Orchestrator(_make_config(tmp_path), default_project_dir=tmp_path)
+    await orch.start()
+
+    async def wait_for_cancel() -> None:
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(orch.bus, "stop", lambda: wait_for_cancel())
+    task = asyncio.create_task(orch.shutdown())
+    await asyncio.sleep(0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    orch_b = Orchestrator(_make_config(tmp_path), default_project_dir=tmp_path)
     await orch_b.start()
     await orch_b.shutdown()
