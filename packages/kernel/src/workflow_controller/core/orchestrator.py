@@ -121,7 +121,11 @@ logger = logging.getLogger(__name__)
 SESSION_DRAIN_TIMEOUT_S = 5.0  # 成员 runtime 任务停后的排空上限（D-state 等卡死形态的兜底等待）
 
 # shutdown 时等 loop 正常退出的超时：超时后 fallback 强制停止驱动子进程，
-# 不再死等 query 结束（长 query 会卡住整个 shutdown 链路）
+# 不再死等 query 结束（长 query 会卡住整个 shutdown 链路）。
+# 与 SESSION_DRAIN_TIMEOUT_S 不同：后者是 deactivate_session 对单个 session
+# runtime task 的兜底等待（wait_for+shield，5s）；前者是 shutdown 对全部
+# runtime task 并发等待的正常退出窗口（给长 query 体面退出的机会，10s），
+# 超时后 pool.stop_all() 杀驱动断流，再用 SESSION_DRAIN_TIMEOUT_S 做最终回收。
 RUNTIME_GRACEFUL_DRAIN_S = 10.0
 
 # 等待重试的固定等待窗；可配化属后续任务，不随初版实现
