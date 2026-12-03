@@ -66,7 +66,11 @@ class _StuckLoop:
 
     def request_stop(self) -> None:
         self.stop_called = True
-        # 不解锁 run()——模拟 loop 卡在 query 里检查不到 _stop_event
+        # 不解锁 run()——模拟 loop 卡在 query 里检查不到 _stop_event。
+        # 与真实 SingleLoopEngine.request_stop 的差异：真实引擎还会 cancel
+        # _current_task，但 cancel 只在 query 返回后才送达（底层阻塞在
+        # executor/to_thread 读上）；此处故意不 cancel，否则 Event().wait()
+        # 会立即响应 cancel，测不到超时 fallback 路径。
 
 
 class _ResponsiveLoop:

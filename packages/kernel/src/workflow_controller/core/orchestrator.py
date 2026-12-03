@@ -1123,7 +1123,7 @@ class Orchestrator:
         #    超时 fallback 时强制停止驱动子进程 → query 流断裂 → loop 随即退出。
         #    pool.stop_all 必须执行到，否则 sessions 表残留 state=running。
         await self.pool.stop_all()
-        # 5. Unload plugins + stop services
+        # 4. Unload plugins + stop services
         self._plugin_registry.unload_all()
         if self._reviewer:
             await self._reviewer.stop()
