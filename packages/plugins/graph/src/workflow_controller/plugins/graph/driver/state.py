@@ -59,6 +59,8 @@ def default_node() -> dict[str, Any]:
         "workspace_scope_id": None,
         "workspace_scope_epoch": 0,
         "workspace_path": None,
+        # 本代 scope_start 检查点对应的文件态提交（私有仓对象，运行中事件对外引用）
+        "workspace_scope_commit": None,
     }
 
 
@@ -225,7 +227,12 @@ class GraphState:
         self._set_node_field(node_id, "verify_session_id", None)
 
     def set_node_workspace(
-        self, node_id: str, scope_id: str, scope_epoch: int, workspace_path: str
+        self,
+        node_id: str,
+        scope_id: str,
+        scope_epoch: int,
+        workspace_path: str,
+        scope_commit: str | None = None,
     ) -> None:
         """登记节点的作用域工作区映射（建区回执到达时写入）。"""
         with self._lock:
@@ -233,6 +240,7 @@ class GraphState:
             info["workspace_scope_id"] = scope_id
             info["workspace_scope_epoch"] = scope_epoch
             info["workspace_path"] = workspace_path
+            info["workspace_scope_commit"] = scope_commit
         self._checkpoint()
 
     def clear_node_workspace(self, node_id: str) -> None:
@@ -242,6 +250,7 @@ class GraphState:
             info["workspace_scope_id"] = None
             info["workspace_scope_epoch"] = 0
             info["workspace_path"] = None
+            info["workspace_scope_commit"] = None
         self._checkpoint()
 
     def node_workspace(self, node_id: str) -> tuple[str, int, str] | None:
@@ -255,6 +264,19 @@ class GraphState:
             int(info.get("workspace_scope_epoch", 0)),
             info.get("workspace_path") or "",
         )
+
+    def node_scope_start_checkpoint(self, node_id: str) -> dict[str, str] | None:
+        """节点本代 scope_start 检查点的对外引用 {kind, ref, commit}；未建区为 None。"""
+        info = self._data["nodes"][node_id]
+        scope_id = info.get("workspace_scope_id")
+        if not scope_id:
+            return None
+        epoch = int(info.get("workspace_scope_epoch", 0))
+        return {
+            "kind": "git",
+            "ref": f"{scope_id}:scope_start:e{epoch}",
+            "commit": info.get("workspace_scope_commit") or "",
+        }
 
     def clear_output(self, node_id: str) -> None:
         self._set_node_field(node_id, "output", None)

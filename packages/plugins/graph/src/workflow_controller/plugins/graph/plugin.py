@@ -302,6 +302,7 @@ class GraphPlugin(Plugin):
         driver.prepare_recovery(
             running=run.status == "running",
             reopened_at=(run.reopened_at.isoformat() if run.reopened_at else None),
+            paused=run.status == "paused",
         )
         self._register_driver(run.run_id, driver)
         return driver
@@ -487,6 +488,7 @@ class GraphPlugin(Plugin):
             workflow_source=Path(run.program_ref) if run.program_ref else None,
             **pick_runner_options(dict(blob.get("options") or {})),
         )
+        driver.resume_workspace_seq(int(blob.get("workspace_seq", 0) or 0))
         if not user_prompt_path.exists():
             self._recreate_user_prompt(
                 run_id,
