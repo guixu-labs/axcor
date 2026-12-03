@@ -218,7 +218,9 @@ class TestDecideAUQ:
 
         class _BadRequestRunner(FakeReviewerRunner):
             async def _run(self, request: Any) -> str:  # type: ignore[override]
-                raise RuntimeError("reviewer HTTP error: HTTP 400: max_tokens must be a positive integer")
+                raise RuntimeError(
+                    "reviewer HTTP error: HTTP 400: max_tokens must be a positive integer"
+                )
 
         service = ReviewerService(pool, store, runtime, _BadRequestRunner())
         q = self._q("h1", ["First", "Second"])
