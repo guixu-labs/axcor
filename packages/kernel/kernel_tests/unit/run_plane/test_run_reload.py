@@ -250,7 +250,7 @@ async def test_reload_wraps_translation_failure(tmp_path: Path) -> None:
 
 
 async def test_reload_api_translates_missing_runtime_to_state_error(tmp_path: Path) -> None:
-    """账面仍暂停但无可用运行时（关停后）：API 层翻译为状态错误而非裸 RuntimeError。"""
+    """run 记录仍是暂停态但无可用运行时（关停后）：API 层翻译为状态错误而非裸 RuntimeError。"""
     from workflow_controller.api.run_api import RunAPI, RunApiInvalidStateError
 
     harness = ReloadHarness(tmp_path, ReloadFactory())
