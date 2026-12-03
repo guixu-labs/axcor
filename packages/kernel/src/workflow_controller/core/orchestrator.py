@@ -1097,6 +1097,7 @@ class Orchestrator:
                 logger.exception("run-plane shutdown step failed; continuing")
         # 1. 先停 per-session runtime（有限超时等 loop 正常退出），再停驱动子进程
         runtime_tasks = list(self._loop_tasks.values())
+        pending: set[asyncio.Task[None]] = set()
         for loop in list(self._loops.values()):
             loop.request_stop()
         if runtime_tasks:
@@ -1123,6 +1124,11 @@ class Orchestrator:
         #    超时 fallback 时强制停止驱动子进程 → query 流断裂 → loop 随即退出。
         #    pool.stop_all 必须执行到，否则 sessions 表残留 state=running。
         await self.pool.stop_all()
+        # 超时 fallback 后的有界回收：kill 断流后 task 通常毫秒级退出，
+        # 最坏多等 SESSION_DRAIN_TIMEOUT_S，保证 shutdown 返回时所有
+        # runtime task 已终结，避免事件循环关闭后 task 被强毁跳过 finally
+        if pending:
+            await asyncio.wait(pending, timeout=SESSION_DRAIN_TIMEOUT_S)
         # 4. Unload plugins + stop services
         self._plugin_registry.unload_all()
         if self._reviewer:
