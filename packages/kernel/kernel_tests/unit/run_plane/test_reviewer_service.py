@@ -171,13 +171,13 @@ class TestDecideAUQ:
         assert d.action == "block_with_feedback"
         assert d.feedback == "First-option"
 
-    async def test_max_tokens_truncation_marks_rationale(
+    async def test_max_tokens_truncation_sets_structured_flag(
         self,
         pool: SessionPool,
         store: EventStore,
         runtime: ReviewerRuntimeConfig,
     ) -> None:
-        """reviewer 因 max_tokens 截断报错时，fallback rationale 标记 max_tokens。"""
+        """reviewer 因 max_tokens 截断报错时，fallback decision 的 truncated 置位。"""
 
         class _TruncationRunner(FakeReviewerRunner):
             async def _run(self, request: Any) -> str:  # type: ignore[override]
@@ -188,7 +188,41 @@ class TestDecideAUQ:
         d = await service.decide_auq([q])
         assert d.action == "block_with_feedback"
         assert d.feedback == "First"
-        assert "max_tokens" in d.rationale
+        assert d.truncated is True
+
+    async def test_non_max_tokens_error_does_not_set_truncated(
+        self,
+        pool: SessionPool,
+        store: EventStore,
+        runtime: ReviewerRuntimeConfig,
+    ) -> None:
+        """非 max_tokens 异常不置位 truncated。"""
+
+        class _CrashRunner(FakeReviewerRunner):
+            async def _run(self, request: Any) -> str:  # type: ignore[override]
+                raise RuntimeError("reviewer HTTP error: connection refused")
+
+        service = ReviewerService(pool, store, runtime, _CrashRunner())
+        q = self._q("h1", ["First", "Second"])
+        d = await service.decide_auq([q])
+        assert d.action == "block_with_feedback"
+        assert d.truncated is False
+
+    async def test_normal_parse_does_not_set_truncated(
+        self,
+        service: ReviewerService,
+        runner: FakeReviewerRunner,
+    ) -> None:
+        """正常解析路径不置位 truncated，即使 rationale 文本含 max_tokens。"""
+        runner.responses["Phase choice"] = (
+            '{"action":"block_with_feedback",'
+            '"answers":[{"header":"Phase choice","selected":"Continue"}],'
+            '"rationale":"chose max_tokens option"}'
+        )
+        q = self._q("Phase choice", ["Continue", "Abort"])
+        d = await service.decide_auq([q])
+        assert d.feedback == "Continue"
+        assert d.truncated is False
 
     async def test_multi_question_routes_through_runner(
         self,

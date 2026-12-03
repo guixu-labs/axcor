@@ -390,7 +390,7 @@ class ReviewerInterceptor:
                 "feedback": decision.feedback,
                 "rationale": decision.rationale,
                 "n_questions": len(questions),
-                "truncated": "max_tokens" in decision.rationale,
+                "truncated": decision.truncated,
             },
             questions=questions,
         )
