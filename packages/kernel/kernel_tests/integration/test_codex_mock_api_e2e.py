@@ -20,6 +20,8 @@
   Session -> AuthRotator -> CodexCLIDriver -> real ``codex exec --json`` -> mock API
 
 mock server 返回罐头 SSE 流模拟 OpenAI Responses API，不调用真实模型推理。
+
+codex 不在 PATH 时跳过；CI 由 ``codex-e2e`` job 安装固定版本的 codex 后运行本文件。
 """
 
 from __future__ import annotations
@@ -28,6 +30,7 @@ import http.server
 import json
 import shutil
 import threading
+import tomllib
 from typing import TYPE_CHECKING
 
 import pytest
@@ -251,6 +254,15 @@ def _write_codex_config(codex_home: Path) -> str:
     return config_text
 
 
+def _assert_config_preserved(codex_home: Path, original_text: str) -> None:
+    """driver 不改写 config.toml：原内容逐字节保留，真实 codex 只允许在末尾追加项目信任条目。"""
+    text = (codex_home / "config.toml").read_text(encoding="utf-8")
+    assert text.startswith(original_text)
+    appended = tomllib.loads(text[len(original_text) :])
+    assert set(appended) <= {"projects"}
+    assert all(set(entry) == {"trust_level"} for entry in appended.get("projects", {}).values())
+
+
 def _auth_rotator_with_api_key(tmp_path: Path, base_url: str, model_catalog: Path) -> AuthRotator:
     """带一个未用 API key 条目的 AuthRotator, base_url 指向 mock server."""
     rotator = AuthRotator(
@@ -353,7 +365,7 @@ async def test_real_codex_with_mock_api_streams_events(
 async def test_real_codex_mock_api_preserves_codex_home(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
 ) -> None:
-    """真实 codex 二进制: 验证 CODEX_HOME 隔离与 config.toml 不被篡改."""
+    """真实 codex 二进制: 验证 CODEX_HOME 隔离与 driver 不改写 config.toml."""
     monkeypatch.delenv("WORKFLOW_CONTROLLER_DRIVER", raising=False)
 
     model_catalog = tmp_path / "host-models.json"
@@ -376,5 +388,5 @@ async def test_real_codex_mock_api_preserves_codex_home(
     assert "step_finish" in event_types
     # CODEX_HOME 真实生效：codex 在 tmp_path/.codex 下留下会话产物
     assert any((tmp_path / ".codex" / "sessions").rglob("rollout-*.jsonl"))
-    # config.toml 不被篡改
-    assert (tmp_path / ".codex" / "config.toml").read_text(encoding="utf-8") == config_text
+    # config.toml 原有内容保留；末尾的项目信任条目是真实 codex 在可写沙箱下自行追加的
+    _assert_config_preserved(tmp_path / ".codex", config_text)
