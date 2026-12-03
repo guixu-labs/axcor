@@ -669,8 +669,8 @@ class SessionAPI:
     def locate_transcript_source(self, session_id: str) -> dict[str, Any]:
         """按 Axcor 会话 ID 返回已有转录文件的定位结果。
 
-        业务失败（会话不存在、原生 ID 未登记、存储配置损坏、文件缺失）返回 ok:false；
-        SQLite 锁忙等基础设施故障不在此兜底，按 HTTP 500 暴露。
+        业务失败（会话不存在、原生 ID 未登记、存储配置损坏、文件缺失）返回 ok:false。
+        SQLite 锁忙等基础设施故障由 HTTP 层返回 500。
         """
         try:
             context = self.transcript_context(session_id)
