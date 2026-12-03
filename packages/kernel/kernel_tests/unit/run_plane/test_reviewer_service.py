@@ -196,13 +196,31 @@ class TestDecideAUQ:
         store: EventStore,
         runtime: ReviewerRuntimeConfig,
     ) -> None:
-        """非 max_tokens 异常不置位 truncated。"""
+        """非截断异常不置位 truncated。"""
 
         class _CrashRunner(FakeReviewerRunner):
             async def _run(self, request: Any) -> str:  # type: ignore[override]
                 raise RuntimeError("reviewer HTTP error: connection refused")
 
         service = ReviewerService(pool, store, runtime, _CrashRunner())
+        q = self._q("h1", ["First", "Second"])
+        d = await service.decide_auq([q])
+        assert d.action == "block_with_feedback"
+        assert d.truncated is False
+
+    async def test_http_400_with_max_tokens_param_not_misflagged(
+        self,
+        pool: SessionPool,
+        store: EventStore,
+        runtime: ReviewerRuntimeConfig,
+    ) -> None:
+        """HTTP 400 回显 max_tokens 参数错误不误标为截断。"""
+
+        class _BadRequestRunner(FakeReviewerRunner):
+            async def _run(self, request: Any) -> str:  # type: ignore[override]
+                raise RuntimeError("reviewer HTTP error: HTTP 400: max_tokens must be a positive integer")
+
+        service = ReviewerService(pool, store, runtime, _BadRequestRunner())
         q = self._q("h1", ["First", "Second"])
         d = await service.decide_auq([q])
         assert d.action == "block_with_feedback"

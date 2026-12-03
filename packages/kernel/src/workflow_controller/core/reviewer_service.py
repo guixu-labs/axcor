@@ -246,7 +246,7 @@ class ReviewerService:
             error_msg = str(exc)
             logger.exception("decide_auq: reviewer subprocess crashed: %s", exc)
             decision = parse_hook_decision_auq("", questions)
-            if "max_tokens" in error_msg:
+            if "output reached max_tokens" in error_msg:
                 decision.truncated = True
             return decision
         return parse_hook_decision_auq(raw, questions)
