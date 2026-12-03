@@ -340,7 +340,8 @@ async def test_real_codex_with_mock_api_streams_events(
     assert len(mock_server.captured_requests) >= 1
     req = mock_server.captured_requests[0]
     assert req["path"] == "/v1/responses"
-    auth_header = req["headers"].get("Authorization", "")
+    headers = {k.lower(): v for k, v in req["headers"].items()}
+    auth_header = headers.get("authorization", "")
     assert "test-secret-key" in auth_header
     req_body = json.loads(req["body"])
     assert req_body.get("model") == "gpt-test"
