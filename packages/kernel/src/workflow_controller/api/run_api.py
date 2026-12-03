@@ -413,7 +413,9 @@ class RunAPI:
 
         显式给出的 checkpoint_id 先对 run 的检查点记录核验存在（无有效
         检查点明确拒绝）；其余前置（traceback 开关、已集成目标、代次）
-        由驱动在受理时校验。
+        由驱动在受理时校验。checkpoint_id 仅用于存在性核验与幂等冲突
+        判定，不作恢复基线：回滚后失效节点按当前集成头重建新工作区
+        （redo on latest），不会恢复到该检查点时刻的历史现场。
         """
         if checkpoint_id:
             rows = await self.list_run_checkpoints(run_id)
@@ -434,6 +436,8 @@ class RunAPI:
             return await self._coord.request_driver_op(run_id, "rollback_node", args)
         except RunNotFoundError as e:
             raise RunApiNotFoundError(e.args[0] if e.args else run_id) from e
+        except RuntimeError as e:
+            raise RunApiInvalidStateError(str(e)) from e
 
     async def reload_run_definition(
         self, run_id: str, program_path: str | Path | None = None
@@ -446,6 +450,8 @@ class RunAPI:
             return await self._coord.reload_run_definition(run_id, program_path)
         except RunNotFoundError as e:
             raise RunApiNotFoundError(e.args[0] if e.args else run_id) from e
+        except RuntimeError as e:
+            raise RunApiInvalidStateError(str(e)) from e
 
     # ── 驱动通道与事件 ──────────────────────────────────────────
 

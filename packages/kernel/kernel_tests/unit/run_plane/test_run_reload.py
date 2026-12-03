@@ -37,6 +37,7 @@ class IdleDriver:
 
     def __init__(self) -> None:
         self.ops: list[tuple[str, dict]] = []
+        self.fail_ops: set[str] = set()
 
     def decide(self, world, notifications):
         return []
@@ -52,6 +53,8 @@ class IdleDriver:
 
     def handle_op(self, op, args):
         self.ops.append((op, dict(args)))
+        if op in self.fail_ops:
+            raise ValueError("驱动拒绝换装")
         return {"echo": op}
 
 
@@ -123,6 +126,7 @@ async def test_reload_routes_through_factory_and_driver_op(tmp_path: Path) -> No
     harness = ReloadHarness(tmp_path, ReloadFactory())
     run_id = await harness.start()
     await harness.coord.pause_run(run_id)
+    harness.program.write_text("format: fake v2\n", encoding="utf-8")
 
     result = await harness.coord.reload_run_definition(run_id)
 
@@ -131,9 +135,47 @@ async def test_reload_routes_through_factory_and_driver_op(tmp_path: Path) -> No
     op, args = harness.factory.driver.ops[-1]
     assert op == "reload_definition"
     frozen = Path(args["yaml_path"])
+    # 换装 op 发出前新定义已冻结落盘：快照指向的入口不随崩溃漂移回旧定义
     assert frozen.is_file()
-    assert frozen.read_text(encoding="utf-8") == harness.program.read_text(encoding="utf-8")
+    assert frozen.read_text(encoding="utf-8") == "format: fake v2\n"
     assert args["agents_dir_base"] == str(harness.program.parent)
+    program_dir = harness.coord.run_data_root(run_id) / "program"
+    # 旧入口零改写、清单推进到新重载目录
+    assert (program_dir / harness.program.name).read_text(encoding="utf-8") == "format: fake\n"
+    marker = (program_dir / ".workflow-controller-entry").read_text(encoding="utf-8").strip()
+    assert marker == f"{frozen.parent.name}/{frozen.name}"
+    assert program_dir / marker == frozen
+    await harness.coord.stop_run(run_id)
+
+
+async def test_reload_rejection_orphan_face_converges_on_next_success(tmp_path: Path) -> None:
+    """换装被拒：清单不推进、旧入口零改写；残留重载面由下次成功重载清走。"""
+    factory = ReloadFactory()
+    factory.driver.fail_ops.add("reload_definition")
+    harness = ReloadHarness(tmp_path, factory)
+    run_id = await harness.start()
+    await harness.coord.pause_run(run_id)
+    harness.program.write_text("format: fake v2\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="驱动拒绝换装"):
+        await harness.coord.reload_run_definition(run_id)
+
+    program_dir = harness.coord.run_data_root(run_id) / "program"
+    marker_before = (program_dir / ".workflow-controller-entry").read_text(encoding="utf-8")
+    assert marker_before.strip() == harness.program.name
+    assert (program_dir / harness.program.name).read_text(encoding="utf-8") == "format: fake\n"
+    orphan_dirs = [p for p in program_dir.glob("reload-*") if p.is_dir()]
+    assert len(orphan_dirs) == 1  # 被拒的新冻结面留存待收敛
+
+    factory.driver.fail_ops.clear()
+    result = await harness.coord.reload_run_definition(run_id)
+
+    assert result == {"echo": "reload_definition"}
+    assert (program_dir / harness.program.name).read_text(encoding="utf-8") == "format: fake\n"
+    marker = (program_dir / ".workflow-controller-entry").read_text(encoding="utf-8").strip()
+    live_dirs = [p for p in program_dir.glob("reload-*") if p.is_dir()]
+    assert live_dirs == [program_dir / marker.split("/", 1)[0]]
+    assert (program_dir / marker).read_text(encoding="utf-8") == "format: fake v2\n"
     await harness.coord.stop_run(run_id)
 
 
@@ -205,3 +247,17 @@ async def test_reload_wraps_translation_failure(tmp_path: Path) -> None:
 
     assert (await harness.store.get(run_id)).status == "paused"
     await harness.coord.stop_run(run_id)
+
+
+async def test_reload_api_translates_missing_runtime_to_state_error(tmp_path: Path) -> None:
+    """账面仍暂停但无可用运行时（关停后）：API 层翻译为状态错误而非裸 RuntimeError。"""
+    from workflow_controller.api.run_api import RunAPI, RunApiInvalidStateError
+
+    harness = ReloadHarness(tmp_path, ReloadFactory())
+    run_id = await harness.start()
+    await harness.coord.pause_run(run_id)
+    await harness.coord.shutdown()
+
+    api = RunAPI(harness.coord)
+    with pytest.raises(RunApiInvalidStateError):
+        await api.reload_run_definition(run_id)

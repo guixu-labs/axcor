@@ -36,6 +36,7 @@ import json
 import logging
 import re
 import shutil
+import tempfile
 import threading
 import time
 from collections import deque
@@ -200,6 +201,25 @@ def _copy_md_tree(src: Path, dest: Path) -> None:
         target = dest / md.relative_to(src)
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(md, target)
+
+
+def _freeze_program_tree(dest: Path, program: Path) -> Path:
+    """冻结面树拷贝共享工事：程序目录全树 + 组件面，返回 dest 内入口路径。"""
+    manifest = program.parent / "manifest.json"
+    # .workflow-controller / .git 永不进冻结面：程序目录在 run 根祖先上时防自递归，
+    # 宿主状态与版本库也不是程序资产；manifest.json 不进（vendor 校验路
+    # 假设版本目录在仓库三层结构内，见 _freeze_vendor_face）
+    shutil.copytree(
+        program.parent,
+        dest,
+        dirs_exist_ok=True,
+        ignore=shutil.ignore_patterns(".workflow-controller", ".git", "manifest.json"),
+    )
+    if manifest.is_file():
+        _freeze_vendor_face(manifest, dest)
+    else:
+        _freeze_scan_face(program.parent, dest)
+    return dest / program.name
 
 
 def _freeze_scan_face(program_dir: Path, dest: Path) -> None:
@@ -873,6 +893,9 @@ class RunCoordinator:
         ] = {}  # format → decide 线程子池（惰性创建）
         self._decide_pools_guard = threading.Lock()
         self._run_kinds: dict[str, str] = {}  # run_id → kind 懒缓存（kind 不可变）
+        # 重载定义串行锁：冻结/换装/入口清单推进为一次原子序列，防并发
+        # 重载把对方尚未换装完成的冻结面当陈旧面清走
+        self._reload_lock = asyncio.Lock()
         # stop 受理标记：_spawn 同步复查，关闭 mint→spawn 窗口竞态
         # （标记在 _spawn 拒绝拉起或 run 任务退出时清除）
         self._stop_marked: set[str] = set()
@@ -1137,10 +1160,12 @@ class RunCoordinator:
     ) -> dict[str, Any]:
         """重读当前工作流定义并换装到现有 run（不新建 run，仅暂停态受理）。
 
-        翻译先行（工厂侧 I/O，坏定义在此失败、run 零改动）、换装经
-        reload_definition 驱动 op 在 run 任务内完成（与驱动调用同序）、
-        成功后重冻结 run 根程序副本（恢复不随外部文件漂移；拒绝路径
-        不触碰副本）。
+        翻译先行（工厂侧 I/O，坏定义在此失败、run 零改动）、新定义先冻结到
+        run 根 program/ 下的独立重载目录再经 reload_definition 驱动 op 在 run
+        任务内完成换装（与驱动调用同序）——驱动快照落盘时 yaml_path 指向的
+        内容已在位，换装与冻结之间崩溃不会让恢复按旧副本重翻译；换装被拒
+        时旧入口零改写，残留重载面由下次成功重载收敛，成功后入口清单指向
+        新目录。
         """
         run = await self._run_store.get(run_id)
         if run.kind != RunKind.WORKFLOW:
@@ -1165,14 +1190,16 @@ class RunCoordinator:
             # 翻译/校验失败统一包装为可读错误（保留原因）；此时零改动，
             # run 保持原定义原状态
             raise ValueError(f"工作流定义重读失败：{type(e).__name__}: {e}") from e
-        # 换装成功后才冻结：驱动侧拒绝（如删除既有节点）时 run 根程序
-        # 副本不被改写，恢复源与在册定义不脱节。冻结失败时换装已生效，
-        # 报错由调用方重试同一重载收敛
-        entry = self.run_data_root(run_id) / "program" / source.name
-        payload["yaml_path"] = str(entry)
-        payload["agents_dir_base"] = str(source.parent)
-        result = await self.request_driver_op(run_id, "reload_definition", payload)
-        await asyncio.to_thread(self._freeze_program, run_id, source)
+        async with self._reload_lock:
+            entry, marker_value = await asyncio.to_thread(
+                self._freeze_reload_program, run_id, source
+            )
+            payload["yaml_path"] = str(entry)
+            payload["agents_dir_base"] = str(source.parent)
+            result = await self.request_driver_op(run_id, "reload_definition", payload)
+            # 换装失败不删新冻结面：超时等未知结局下迟到成功的快照仍指向它；
+            # 陈旧面统一由下次成功重载的清单推进清走
+            await asyncio.to_thread(self._promote_reload_entry, run_id, marker_value)
         return result
 
     async def delete_run(self, run_id: str) -> None:
@@ -1521,23 +1548,30 @@ class RunCoordinator:
         """
         dest = self.run_data_root(run_id) / "program"
         dest.mkdir(parents=True, exist_ok=True)
-        manifest = program.parent / "manifest.json"
-        # .workflow-controller / .git 永不进冻结面：程序目录在 run 根祖先上时防自递归，
-        # 宿主状态与版本库也不是程序资产；manifest.json 不进（vendor 校验路
-        # 假设版本目录在仓库三层结构内，见 _freeze_vendor_face）
-        shutil.copytree(
-            program.parent,
-            dest,
-            dirs_exist_ok=True,
-            ignore=shutil.ignore_patterns(".workflow-controller", ".git", "manifest.json"),
-        )
-        if manifest.is_file():
-            _freeze_vendor_face(manifest, dest)
-        else:
-            _freeze_scan_face(program.parent, dest)
-        entry = dest / program.name
+        entry = _freeze_program_tree(dest, program)
         (dest / _FROZEN_ENTRY_MARKER).write_text(f"{program.name}\n", encoding="utf-8")
         return entry
+
+    def _freeze_reload_program(self, run_id: str, program: Path) -> tuple[Path, str]:
+        """重载定义冻结到 program/ 下唯一新目录：旧入口与伴生树零改写。
+
+        返回（入口路径, 清单相对值）；换装 op 发出前新内容已落盘，驱动
+        快照指向的入口不随后续崩溃漂移回旧定义。
+        """
+        program_dir = self.run_data_root(run_id) / "program"
+        program_dir.mkdir(parents=True, exist_ok=True)
+        staging = Path(tempfile.mkdtemp(prefix="reload-", dir=program_dir))
+        entry = _freeze_program_tree(staging, program)
+        return entry, f"{staging.name}/{program.name}"
+
+    def _promote_reload_entry(self, run_id: str, marker_value: str) -> None:
+        """换装成功后的冻结面收尾：入口清单指向新入口并清走陈旧重载面。"""
+        program_dir = self.run_data_root(run_id) / "program"
+        (program_dir / _FROZEN_ENTRY_MARKER).write_text(f"{marker_value}\n", encoding="utf-8")
+        current_dir = marker_value.split("/", 1)[0]
+        for stale in program_dir.glob("reload-*"):
+            if stale.is_dir() and stale.name != current_dir:
+                shutil.rmtree(stale, ignore_errors=True)
 
     # ── 恢复与关停 ──────────────────────────────────────────────
 

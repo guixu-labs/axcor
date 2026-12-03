@@ -89,6 +89,11 @@ def _n2_executing(env: GraphRunPlaneEnv, run_id: str) -> bool:
     )
 
 
+def _program_dir(env: GraphRunPlaneEnv, run_id: str) -> Path:
+    """run 根冻结面目录（入口按 .workflow-controller-entry 清单定位）。"""
+    return env.coord.run_data_root(run_id) / "program"
+
+
 async def _start_paused_demo(tmp_path: Path) -> tuple[GraphRunPlaneEnv, str, Path]:
     """起一个 n2 长眠的 run 并暂停（重载测试的公共现场）。"""
     env = GraphRunPlaneEnv(tmp_path)
@@ -116,9 +121,15 @@ async def test_reload_updates_existing_run_and_continues_with_new_definition(
     assert env.driver_of(run_id).state.snapshot()["nodes"] == nodes_before  # 节点状态零重置
     assert env.node_info(run_id, "n1") == n1_before
     assert env.driver_of(run_id).dag.get_node("n2")["command"] == "echo two > n2.txt"
-    # 冻结副本随定义更新：后续恢复不读外部漂移
-    frozen = env.coord.run_data_root(run_id) / "program" / yaml_path.name
-    assert frozen.read_text(encoding="utf-8") == yaml_path.read_text(encoding="utf-8")
+    # 新定义先冻结到独立重载目录、清单指向新入口，后续恢复不读外部漂移；
+    # 换装前的旧入口零改写
+    program_dir = _program_dir(env, run_id)
+    marker = (program_dir / ".workflow-controller-entry").read_text(encoding="utf-8").strip()
+    assert marker.startswith("reload-") and marker.endswith(yaml_path.name)
+    assert (program_dir / marker).read_text(encoding="utf-8") == yaml_path.read_text(
+        encoding="utf-8"
+    )
+    assert "sleep 300" in (program_dir / yaml_path.name).read_text(encoding="utf-8")
 
     await env.coord.resume_run(run_id)
     run = await await_run_status(env, run_id, {"completed"}, timeout_s=30.0)
@@ -153,7 +164,7 @@ async def test_failed_reload_keeps_original_definition_and_state(tmp_path: Path)
     """坏 YAML 重载失败：Run 保持原定义原状态（不带半个现场继续）。"""
     env, run_id, yaml_path = await _start_paused_demo(tmp_path)
     nodes_before = env.driver_of(run_id).state.snapshot()["nodes"]
-    frozen = env.coord.run_data_root(run_id) / "program" / yaml_path.name
+    frozen = _program_dir(env, run_id) / yaml_path.name
     frozen_before = frozen.read_text(encoding="utf-8")
 
     yaml_path.write_text("nodes: [unclosed", encoding="utf-8")
@@ -165,6 +176,14 @@ async def test_failed_reload_keeps_original_definition_and_state(tmp_path: Path)
     assert env.driver_of(run_id).state.snapshot()["nodes"] == nodes_before
     assert env.driver_of(run_id).dag.get_node("n2")["command"] == "sleep 300"
     assert frozen.read_text(encoding="utf-8") == frozen_before  # 冻结副本零改写
+    # 翻译在冻结之前失败：不新增重载面、清单不动
+    marker = (
+        (_program_dir(env, run_id) / ".workflow-controller-entry")
+        .read_text(encoding="utf-8")
+        .strip()
+    )
+    assert marker == yaml_path.name
+    assert not list(_program_dir(env, run_id).glob("reload-*"))
     await env.coord.stop_run(run_id)
 
 
@@ -172,7 +191,8 @@ async def test_reload_rejects_definition_removing_existing_node(tmp_path: Path) 
     """新定义删除既有节点被拒：错误点名节点，定义与状态保持。"""
     env, run_id, yaml_path = await _start_paused_demo(tmp_path)
     nodes_before = env.driver_of(run_id).state.snapshot()["nodes"]
-    frozen = env.coord.run_data_root(run_id) / "program" / yaml_path.name
+    program_dir = _program_dir(env, run_id)
+    frozen = program_dir / yaml_path.name
     frozen_before = frozen.read_text(encoding="utf-8")
 
     _write_workflow(yaml_path, [_n1()])  # n2 被移除
@@ -183,6 +203,10 @@ async def test_reload_rejects_definition_removing_existing_node(tmp_path: Path) 
     assert "n2" in env.driver_of(run_id).dag.all_ids()
     assert env.driver_of(run_id).state.snapshot()["nodes"] == nodes_before
     assert frozen.read_text(encoding="utf-8") == frozen_before  # 拒绝路径不触碰冻结副本
+    # 拒绝发生在冻结之后：新冻结面留存待下次成功重载收敛，清单不推进
+    marker = (program_dir / ".workflow-controller-entry").read_text(encoding="utf-8").strip()
+    assert marker == yaml_path.name
+    assert len([p for p in program_dir.glob("reload-*") if p.is_dir()]) == 1
     await env.coord.stop_run(run_id)
 
 

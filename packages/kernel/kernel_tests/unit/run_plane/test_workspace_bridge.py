@@ -810,6 +810,14 @@ async def test_run_api_rollback_op_channel_and_operation_lookup(tmp_path: Path) 
     await h.coord.stop_run(run_id)
     with pytest.raises(RunApiInvalidStateError):
         await api.get_run_operation(run_id, "co-9")
+    # run 停止后（无可用运行时）请求回滚：同样翻译为状态错误，不冒裸 RuntimeError
+    with pytest.raises(RunApiInvalidStateError):
+        await api.request_run_rollback(
+            run_id,
+            node_id="a",
+            client_op_id="co-11",
+            expected_epoch=1,
+        )
 
 
 async def test_read_artifact_resolves_node_scope_workspace(tmp_path: Path) -> None:
