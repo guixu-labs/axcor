@@ -120,6 +120,10 @@ logger = logging.getLogger(__name__)
 
 SESSION_DRAIN_TIMEOUT_S = 5.0  # 成员 runtime 任务停后的排空上限（D-state 等卡死形态的兜底等待）
 
+# shutdown 时等 loop 正常退出的超时：超时后 fallback 强制停止驱动子进程，
+# 不再死等 query 结束（长 query 会卡住整个 shutdown 链路）
+RUNTIME_GRACEFUL_DRAIN_S = 10.0
+
 # 等待重试的固定等待窗；可配化属后续任务，不随初版实现
 _WAIT_RETRY_SECONDS: int = 600
 
@@ -1111,12 +1115,19 @@ class Orchestrator:
                 await step()
             except Exception:
                 logger.exception("run-plane shutdown step failed; continuing")
-        # 1. Stop every per-session runtime before stopping drivers.
+        # 1. 先停 per-session runtime（有限超时等 loop 正常退出），再停驱动子进程
         runtime_tasks = list(self._loop_tasks.values())
         for loop in list(self._loops.values()):
             loop.request_stop()
         if runtime_tasks:
-            await asyncio.gather(*runtime_tasks, return_exceptions=True)
+            _done, pending = await asyncio.wait(runtime_tasks, timeout=RUNTIME_GRACEFUL_DRAIN_S)
+            if pending:
+                logger.warning(
+                    "%d runtime task(s) did not exit within %ss; "
+                    "proceeding to force-stop driver subprocesses",
+                    len(pending),
+                    RUNTIME_GRACEFUL_DRAIN_S,
+                )
         self._loops.clear()
         self._loop_tasks.clear()
         self._single_loop = None
@@ -1127,10 +1138,10 @@ class Orchestrator:
         # 2. Cancel + drain the fire-and-forget decision-event emit pool.
         if self._hook_decision_emitter is not None:
             await self._hook_decision_emitter.shutdown()
-        # 3. Persist session state before shutdown so ghost sessions survive.
-        #    (_persist_session 已在每次状态变更时实时 UPSERT 到 events.db，
-        #    stop_all 会再 persist 一次终态。无需 _save_sessions 写 JSON。)
-        # 4. Kill worker subprocesses
+        # 3. Kill worker subprocesses + 落终态。
+        #    正常退出时幂等（已停止的 driver.stop/kill 为 no-op）；
+        #    超时 fallback 时强制停止驱动子进程 → query 流断裂 → loop 随即退出。
+        #    pool.stop_all 必须执行到，否则 sessions 表残留 state=running。
         await self.pool.stop_all()
         # 5. Unload plugins + stop services
         self._plugin_registry.unload_all()
