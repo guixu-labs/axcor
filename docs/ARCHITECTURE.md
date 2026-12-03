@@ -139,6 +139,12 @@ GitHub Actions 的 `forbidden-word-check` job 与 `backend` 并行并独立报�
 
 拆分后 `backend` 不再承载词检拦截，仓库分支保护（含合并队列的检查清单）必须把 `forbidden-word-check` 登记为必需检查，否则合并前不再强制词检。发布流程中词检失败发生在 `version` job 推送标签之后，会留下已有标签但没有 Release 的中间态；恢复方式与发布流程中其他 CI 检查失败相同（继续向前 bump 版本重发）。
 
+### CI 真实 codex 二进制用例
+
+GitHub Actions 的 `codex-e2e` job 运行 `packages/kernel/kernel_tests/integration/test_codex_mock_api_e2e.py`：spawn 真实 `codex` 二进制，只在 HTTP 层由进程内 mock Responses API 应答，不调用真实模型。runner 镜像不预装 codex，而这两个用例在 `codex` 不在 PATH 时跳过而不是失败，留在 `backend` 里等于永远不执行，所以单独成 job：`npm install -g @openai/codex@<固定版本>` 安装后先执行 `codex --version` 确认前置条件，再运行该文件。codex 不装进 `backend`，避免改变其他按 PATH 探测 CLI 的用例行为。codex 固定版本与用例断言由该 job 共同维护：升级版本后若 codex 行为变化，job 失败而不是静默跳过。
+
+新增 job 后，仓库分支保护（含合并队列的检查清单）必须把 `codex-e2e` 登记为必需检查，否则合并前不强制运行。
+
 ## Session 生命周期
 
 ### OpenCode 文件归因失败收尾
