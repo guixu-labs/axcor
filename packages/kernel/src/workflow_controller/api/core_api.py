@@ -32,6 +32,7 @@ from workflow_controller.api.run_api import RunAPI
 from workflow_controller.api.session_api import SessionAPI
 from workflow_controller.api.usage_api import UsageAPI
 from workflow_controller.api.watchdog_api import WatchdogAPI
+from workflow_controller.core.orchestrator import InstanceAlreadyRunningError
 from workflow_controller.core.run_coordinator import RunCoordinator
 from workflow_controller.hooks.server import HookServerStartupError
 from workflow_controller.store.run_events_cursor import RunEventsCursor
@@ -144,6 +145,8 @@ async def boot(
     try:
         await orch.start()
     except HookServerStartupError as exc:
+        raise BootError(str(exc)) from exc
+    except InstanceAlreadyRunningError as exc:
         raise BootError(str(exc)) from exc
     # boot 恢复序（组合根单处排序）：归属恢复（缓存重建+补铸，须先于一切
     # session 活动；名册空不触账面）→ run 平面装配 → run 恢复

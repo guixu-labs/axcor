@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import fcntl
 import logging
 import os
 import time
@@ -127,6 +128,11 @@ SESSION_DRAIN_TIMEOUT_S = 5.0  # 成员 runtime 任务停后的排空上限（D-
 # runtime task 并发等待的正常退出窗口（给长 query 体面退出的机会，10s），
 # 超时后 pool.stop_all() 杀驱动断流，再用 SESSION_DRAIN_TIMEOUT_S 做最终回收。
 RUNTIME_GRACEFUL_DRAIN_S = 10.0
+
+
+class InstanceAlreadyRunningError(RuntimeError):
+    """同目录已有 controller 实例运行，拒绝启动。"""
+
 
 # 等待重试的固定等待窗；可配化属后续任务，不随初版实现
 _WAIT_RETRY_SECONDS: int = 600
@@ -328,6 +334,18 @@ class Orchestrator:
             logger.info("Deactivated runtime for session %s", session.id)
 
     async def start(self) -> None:
+        # 同目录单实例守卫：flock 排他锁，进程退出（含 SIGKILL）时自动释放
+        lock_path = self._default_project_dir / ".workflow-controller" / "controller.lock"
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        self._instance_lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR)
+        try:
+            fcntl.flock(self._instance_lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(self._instance_lock_fd)
+            self._instance_lock_fd = None
+            raise InstanceAlreadyRunningError(
+                f"检测到 {self._default_project_dir} 下已有 controller 实例运行，拒绝启动"
+            ) from None
         # Load ghost sessions from events.db before anything else, so the UI
         # immediately shows historical sessions on restart.
         self.pool.load_sessions()
@@ -1141,6 +1159,11 @@ class Orchestrator:
         if self._hook_server:
             await self._hook_server.stop_server()
         await self.bus.stop()
+        # 释放单实例文件锁
+        if self._instance_lock_fd is not None:
+            fcntl.flock(self._instance_lock_fd, fcntl.LOCK_UN)
+            os.close(self._instance_lock_fd)
+            self._instance_lock_fd = None
 
     def generate_hook_config(self, project_dir: Path | None = None) -> None:
         """写入各 runtime 需要的本地 hook 配置。"""
@@ -2409,6 +2432,8 @@ class Orchestrator:
         self._restarting_sessions = set()
         self._runtime_lock = asyncio.Lock()
         self._single_loop = None
+        # 同目录单实例文件锁 fd（start 时获取，进程生命周期内持有）
+        self._instance_lock_fd: int | None = None
         self._hook_server = None
         self._reviewer = None
         self._session_reviewers = {}
