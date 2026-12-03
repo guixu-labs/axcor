@@ -152,3 +152,29 @@ jobs:
 
       - name: 测试
         run: npm test
+
+  codex-e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: 安装 codex CLI
+        run: npm install -g @openai/codex@0.146.1
+
+      - name: 安装锁定依赖
+        run: uv sync --locked
+
+      # 用例在 codex 不在 PATH 时跳过而不失败，先确认前置条件
+      - name: 确认 codex 在 PATH
+        run: codex --version
+
+      - name: 真实 codex 二进制 mock API E2E
+        run: uv run pytest -q -rs packages/kernel/kernel_tests/integration/test_codex_mock_api_e2e.py
