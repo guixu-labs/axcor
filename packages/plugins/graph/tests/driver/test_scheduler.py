@@ -279,6 +279,109 @@ class TestPlanAndApplyRollback:
         assert st.rollback_left("B", "A", 2) == 1
 
 
+class TestPlanRestore:
+    @staticmethod
+    def _stopped_setup() -> tuple[DAG, GraphState]:
+        """stopped 目标的回滚现场：A 已过、B stopped、C 为下游。"""
+        dag = _dag(
+            [
+                {"id": "A"},
+                {"id": "B", "depends_on": ["A"]},
+                {"id": "C", "depends_on": ["B"]},
+            ]
+        )
+        st = _state({"A", "B", "C"})
+        st.set_node_status("A", "passed")
+        st.set_node_status("B", "stopped")
+        return dag, st
+
+    @staticmethod
+    def _reason(node: str, text: str = "手动回滚") -> scheduler.RollbackReason:
+        """以 node 为触发节点的回滚原因。"""
+        return scheduler.RollbackReason(trigger_node=node, text=text)
+
+    def test_manual_rollback_reset_set_excludes_failed_sibling(self):
+        # 手动回滚 reset 集 = descendants ∪ {target}，不额外纳入集外的失败节点
+        dag = _dag(
+            [
+                {"id": "A"},
+                {"id": "B", "depends_on": ["A"]},
+                {"id": "C", "depends_on": ["B"]},
+                {"id": "D", "depends_on": ["A"]},
+            ]
+        )
+        st = _state({"A", "B", "C", "D"})
+        st.set_node_status("A", "passed")
+        st.set_node_status("B", "stopped")
+        st.set_node_status("D", "failed")
+        plan = scheduler.plan_restore(st, dag, "B", self._reason("B"), st.gen("B"))
+        assert plan is not None
+        assert plan.reset_nodes == {"B", "C"}
+        assert plan.trigger_node == "B"
+        assert plan.new_gen == 1
+        assert plan.stop_nodes == set()
+
+    def test_expected_gen_mismatch_returns_none(self):
+        dag, st = self._stopped_setup()
+        stale = scheduler.plan_restore(st, dag, "B", self._reason("B"), st.gen("B") + 3)
+        assert stale is None
+
+    def test_unknown_target_returns_none(self):
+        dag, st = self._stopped_setup()
+        assert scheduler.plan_restore(st, dag, "X", self._reason("X"), 0) is None
+
+    def test_manual_rollback_edge_and_budget_on_target(self):
+        dag, st = self._stopped_setup()
+        plan = scheduler.plan_restore(st, dag, "B", self._reason("B"), st.gen("B"))
+        scheduler.apply_rollback(st, dag, plan)
+        snap = st.snapshot()
+        assert snap["rollback_edges"] == [{"from": "B", "from_gen": 0, "to": "B", "to_gen": 1}]
+        assert st.rollback_left("B", "B", 1) == 0
+        assert st.status("B") == "pending" and st.status("C") == "pending"
+        assert st.status("A") == "passed"  # 目标集外的已集成祖先保留
+        assert st.gen("B") == 1
+
+    def test_running_downstream_in_stop_set(self):
+        dag, st = self._stopped_setup()
+        st.set_node_status("C", "running", session_id="sess-C")
+        plan = scheduler.plan_restore(st, dag, "B", self._reason("B"), st.gen("B"))
+        assert plan is not None
+        assert plan.stop_nodes == {"C"}  # stopped 目标自身不进停集
+
+    def test_acceptance_path_delegates_and_adds_failed_node(self):
+        # 验收失败路径经 plan_rollback：reset 集额外含 failed_node，边记在失败节点上
+        dag = _dag(
+            [
+                {"id": "A"},
+                {"id": "B", "depends_on": ["A"]},
+                {"id": "C", "depends_on": ["B"]},
+            ]
+        )
+        st = _state({"A", "B", "C"})
+        st.set_node_status("A", "passed")
+        st.set_node_status("B", "failed")
+        plan = scheduler.plan_rollback(st, dag, "A", "B", 0)
+        assert plan is not None
+        assert plan.trigger_node == "B"
+        assert plan.reason == "验收失败回滚"
+        assert plan.reset_nodes == {"A", "B", "C"}
+
+    def test_subgraph_target_special_case_preserved(self):
+        # 子图目标特例：generator 进新回滚代但立即置回 passed、子图不废弃、
+        # 回滚边记在 generator 上（与既有 plan_rollback 行为一致）
+        dag, st = _gen_subgraph_failed()
+        plan = scheduler.plan_restore(st, dag, "gen:s1", self._reason("gen:s1"), st.gen("gen:s1"))
+        assert plan is not None
+        assert plan.parent_gen_node == "gen"
+        assert plan.reset_nodes == {"gen", "gen:s1"}
+        assert plan.discard_subgraphs == {}
+        scheduler.apply_rollback(st, dag, plan)
+        assert st.status("gen") == "passed"
+        assert st.status("gen:s1") == "pending"
+        snap = st.snapshot()
+        assert snap["rollback_edges"] == [{"from": "gen", "from_gen": 0, "to": "gen", "to_gen": 1}]
+
+
 class TestSubgraphRestore:
     @staticmethod
     def test_restored_plan_id_mismatch_rejected():

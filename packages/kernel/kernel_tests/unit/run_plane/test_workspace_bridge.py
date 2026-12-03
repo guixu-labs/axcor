@@ -25,6 +25,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock
 
+import pytest
+
 from workflow_controller.core.checkpoints import CheckpointStore
 from workflow_controller.core.run_coordinator import RunConfig, RunCoordinator
 from workflow_controller.core.runs import RunStore
@@ -104,6 +106,22 @@ class ProbeDriver:
         return {"schema_version": 1, "state": {}, "pending_timers": []}
 
 
+class OpProbeDriver(ProbeDriver):
+    """支持 handle_op 的探针：留档所见 op 并按既定表应答。"""
+
+    def __init__(self, plan: Callable[[ProbeDriver], list[RunAction] | None]) -> None:
+        super().__init__(plan)
+        self.ops: list[tuple[str, dict[str, Any]]] = []
+
+    def handle_op(self, op: str, args: dict[str, Any]) -> dict[str, Any]:
+        self.ops.append((op, dict(args)))
+        if op == "get_operation":
+            if args.get("operation_id") != "co-9":
+                raise LookupError(f"操作不存在：{args.get('operation_id')}")
+            return {"operation_id": "co-9", "phase": "succeeded"}
+        return {"operation_id": args.get("client_op_id"), "phase": "pending"}
+
+
 class BridgeHarness:
     """run 平面装配：真实协调器 + 探针驱动 + 真实私有仓根目录。"""
 
@@ -113,12 +131,13 @@ class BridgeHarness:
         plan: Callable[[ProbeDriver], list[RunAction] | None],
         *,
         coord_kwargs: dict[str, Any] | None = None,
+        driver: ProbeDriver | None = None,
     ) -> None:
         self.store = RunStore(tmp_path / "events.db")
         self.affiliation = SessionRunAffiliationService(self.store)
         self.bus = StubBus()
         self.so = WorkspaceSO(tmp_path)
-        self.driver = ProbeDriver(plan)
+        self.driver = driver if driver is not None else ProbeDriver(plan)
         self.coord = RunCoordinator(
             orchestrator=self.so,
             run_store=self.store,
@@ -675,6 +694,122 @@ async def test_quiesce_failure_emits_fault_and_fails_action(tmp_path: Path) -> N
     assert len(events) == 1
     assert events[0]["action"] == "PrepareScopeWorkspace"
     assert "闸门未能静止" in events[0]["error"]
+
+
+async def test_run_api_lists_scopes_and_checkpoints(tmp_path: Path) -> None:
+    """CoreAPI 作用域/检查点查询：树在位返回记录行，检查点按树根锚定。"""
+    from workflow_controller.api.run_api import RunAPI
+
+    work_root = tmp_path / "root"
+    work_root.mkdir()
+    (work_root / "design").mkdir()
+    (work_root / "design" / "base.md").write_text("base\n", encoding="utf-8")
+    gate = {"finish": False}
+
+    def plan(driver: ProbeDriver) -> list[RunAction] | None:
+        if gate["finish"]:
+            return None
+        prepared = _notes_of(driver, ScopeWorkspacePrepared)
+        if not prepared:
+            return [
+                PrepareScopeWorkspace(
+                    config=_tree_config(work_root),
+                    scope_key="node-a",
+                    client_op_id="op-1",
+                    context="node=a",
+                )
+            ]
+        if not _notes_of(driver, ScopeTerminalCommitted):
+            (Path(prepared[0].workspace_path) / "work.txt").write_text("done\n", encoding="utf-8")
+            return [
+                CommitScopeTerminal(
+                    scope_id=prepared[0].scope_id,
+                    client_op_id="op-2",
+                    context="node=a",
+                )
+            ]
+        return []  # 保持运行供查询
+
+    h = BridgeHarness(tmp_path, plan)
+    run_id = await h.start()
+    api = RunAPI(h.coord)
+    deadline = asyncio.get_running_loop().time() + 30.0
+    while asyncio.get_running_loop().time() < deadline:
+        checkpoints = await api.list_run_checkpoints(run_id)
+        if len(checkpoints) >= 2:
+            break
+        await asyncio.sleep(0.05)
+    else:
+        raise AssertionError("检查点未在限期内落账")
+
+    scopes = {s["scope_id"]: s for s in await api.list_run_scopes(run_id)}
+    assert f"{run_id}-root" in scopes
+    node_scope = scopes["node-a"]
+    assert node_scope["scope_kind"] == "main_writer"
+    assert node_scope["scope_epoch"] == 1
+    assert node_scope["state"] == "active"
+    assert Path(node_scope["workspace_path"]).is_dir()
+
+    by_trigger = {row["trigger"]: row for row in checkpoints}
+    assert set(by_trigger) == {"scope_start", "terminal"}
+    for row in checkpoints:
+        assert row["scope_id"] == "node-a"
+        assert row["orchestration_state_ref"].startswith("driver-snapshot:")
+        assert len(row["workspace_commit"]) == 40
+    filtered = await api.list_run_checkpoints(run_id, scope_id="node-a")
+    assert {row["checkpoint_id"] for row in filtered} == {
+        row["checkpoint_id"] for row in checkpoints
+    }
+    assert await api.list_run_checkpoints(run_id, scope_id="nobody") == []
+
+    gate["finish"] = True
+    await h.coord.stop_run(run_id)
+
+
+async def test_run_api_rollback_op_channel_and_operation_lookup(tmp_path: Path) -> None:
+    """request_run_rollback 经驱动 op 转发；get_run_operation 查询与错误翻译。"""
+    from workflow_controller.api.run_api import (
+        RunAPI,
+        RunApiInvalidStateError,
+        RunApiNotFoundError,
+    )
+
+    def plan(driver: ProbeDriver) -> list[RunAction] | None:
+        return []  # 保持运行供 op 通道用例
+
+    probe = OpProbeDriver(plan)
+    h = BridgeHarness(tmp_path, plan, driver=probe)
+    run_id = await h.start()
+    api = RunAPI(h.coord)
+
+    result = await api.request_run_rollback(
+        run_id,
+        node_id="a",
+        client_op_id="co-9",
+        expected_epoch=1,
+    )
+    assert result == {"operation_id": "co-9", "phase": "pending"}
+    assert probe.ops[0][0] == "rollback_node"
+    assert probe.ops[0][1]["node_id"] == "a"
+
+    op = await api.get_run_operation(run_id, "co-9")
+    assert op["phase"] == "succeeded"
+    with pytest.raises(RunApiNotFoundError):
+        await api.get_run_operation(run_id, "missing")
+
+    # 显式给出的检查点不在 run 账上：明确拒绝
+    with pytest.raises(ValueError, match="检查点不存在"):
+        await api.request_run_rollback(
+            run_id,
+            node_id="a",
+            client_op_id="co-10",
+            expected_epoch=1,
+            checkpoint_id="nope",
+        )
+
+    await h.coord.stop_run(run_id)
+    with pytest.raises(RunApiInvalidStateError):
+        await api.get_run_operation(run_id, "co-9")
 
 
 async def test_read_artifact_resolves_node_scope_workspace(tmp_path: Path) -> None:
