@@ -23,10 +23,11 @@ uv run lint-imports --no-cache
 uv run ruff check . && uv run ruff format --check .
 ```
 
-仅安装内核（不含开发依赖）：
+单独安装 `workflow-controller` 命令时，从 [GitHub Releases](https://github.com/guixu-labs/axcor/releases) 下载内核 wheel，在下载目录运行：
 
 ```bash
-uv pip install workflow-controller-kernel
+uv tool install ./workflow_controller_kernel-*.whl
+workflow-controller --version
 workflow-controller --help
 ```
 

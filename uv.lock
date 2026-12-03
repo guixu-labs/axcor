@@ -290,7 +290,7 @@ wheels = [
 
 [[package]]
 name = "axcor"
-version = "0.5.0"
+version = "1.0.1"
 source = { virtual = "." }
 dependencies = [
     { name = "workflow-controller-kernel" },
@@ -2155,7 +2155,7 @@ requires-dist = [{ name = "aiohttp", specifier = ">=3.9" }]
 
 [[package]]
 name = "workflow-controller-kernel"
-version = "1.0.0"
+version = "1.0.1"
 source = { editable = "packages/kernel" }
 dependencies = [
     { name = "aiohttp" },
