@@ -14,7 +14,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
@@ -170,6 +170,25 @@ class TestDecideAUQ:
         # FakeReviewerRunner not programmed → TimeoutError → fallback
         assert d.action == "block_with_feedback"
         assert d.feedback == "First-option"
+
+    async def test_max_tokens_truncation_marks_rationale(
+        self,
+        pool: SessionPool,
+        store: EventStore,
+        runtime: ReviewerRuntimeConfig,
+    ) -> None:
+        """reviewer 因 max_tokens 截断报错时，fallback rationale 标记 max_tokens。"""
+
+        class _TruncationRunner(FakeReviewerRunner):
+            async def _run(self, request: Any) -> str:  # type: ignore[override]
+                raise RuntimeError("reviewer HTTP error: output reached max_tokens")
+
+        service = ReviewerService(pool, store, runtime, _TruncationRunner())
+        q = self._q("h1", ["First", "Second"])
+        d = await service.decide_auq([q])
+        assert d.action == "block_with_feedback"
+        assert d.feedback == "First"
+        assert "max_tokens" in d.rationale
 
     async def test_multi_question_routes_through_runner(
         self,

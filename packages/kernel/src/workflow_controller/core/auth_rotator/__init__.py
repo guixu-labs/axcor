@@ -160,7 +160,7 @@ class AuthRotator:
 
         known_errors = {
             ANTHROPIC_MESSAGES_FORMAT_ERROR,
-            "thinking output reached max_tokens",
+            "output reached max_tokens",
             "thinking response has no text block",
             "response has no text content",
             "reviewer response has no text content",
