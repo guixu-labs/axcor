@@ -1231,3 +1231,52 @@ async def test_read_artifact_rebuilds_tree_left_only_on_disk(tmp_path: Path) -> 
         assert run_id in h.coord._workspace_trees  # 树已重建
     finally:
         await h.coord.stop_run(run_id)
+
+
+async def test_prepare_after_drop_rejects_tree_config_mismatch(tmp_path: Path) -> None:
+    """树只在盘上时建区携带异配置：显式失败，不以新配置解释既有私有仓。"""
+    work_root = tmp_path / "root"
+    work_root.mkdir()
+    (work_root / "base.md").write_text("base\n", encoding="utf-8")
+    altered = WorkspaceTreeConfig(root_dir=str(work_root), writer_local=("other/**",))
+    h = BridgeHarness(tmp_path, _prepare_then_hold(work_root))
+    run_id = await h.start(work_dir=work_root)
+    try:
+        deadline = asyncio.get_running_loop().time() + 30.0
+        while asyncio.get_running_loop().time() < deadline:
+            if _notes_of(h.driver, ScopeWorkspacePrepared):
+                break
+            await asyncio.sleep(0.02)
+        else:
+            raise AssertionError("首个建区回执未在限期内到达")
+
+        def altered_plan(driver: ProbeDriver) -> list[RunAction] | None:
+            """携带异配置的建区计划：失败回执到达后挂住 run。"""
+            if _notes_of(driver, WorkspaceActionFailed):
+                return []
+            return [
+                PrepareScopeWorkspace(
+                    config=altered,
+                    scope_key="node-b",
+                    client_op_id="op-2",
+                    context="node=b",
+                )
+            ]
+
+        h.driver._plan = altered_plan
+        _drop_workspace_tree(h, run_id)
+        h.coord.notify_run(run_id, TimerFired(timer_id="poke"))
+        deadline = asyncio.get_running_loop().time() + 30.0
+        while asyncio.get_running_loop().time() < deadline:
+            if _notes_of(h.driver, WorkspaceActionFailed):
+                break
+            await asyncio.sleep(0.02)
+        else:
+            raise AssertionError("异配置建区未在限期内回失败")
+        failures = _notes_of(h.driver, WorkspaceActionFailed)
+        assert [f.action for f in failures] == ["PrepareScopeWorkspace"]
+        assert "树配置" in failures[0].error
+        assert len(_notes_of(h.driver, ScopeWorkspacePrepared)) == 1  # 未再建区
+        assert run_id not in h.coord._workspace_trees  # 未以异配置重建树
+    finally:
+        await h.coord.stop_run(run_id)

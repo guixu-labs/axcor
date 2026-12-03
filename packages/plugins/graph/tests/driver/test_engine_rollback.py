@@ -174,6 +174,22 @@ def test_integrated_target_registers_integrated_chain(tmp_path: Path) -> None:
     assert result["checkpoint_id"] == "a-w1:scope_start:e1"
 
 
+def test_integrated_stale_epoch_checkpoint_rejected(tmp_path: Path) -> None:
+    """显式检查点内嵌代次与当前作用域不符：拒绝（前缀相同的旧代行不得放行）。"""
+    driver = _started_driver(tmp_path)
+    decide(driver, (proc_exit("node=a", 0),))
+    decide(driver, (terminal_note("node=a"),))  # type: ignore[arg-type]
+    decide(driver, (proc_exit("node=a/verify", 0),))
+    decide(driver, (integrated_note("node=a"),))  # type: ignore[arg-type]
+    assert driver.state.status("a") == "passed"
+    with pytest.raises(ValueError, match="当前代次的 scope_start 检查点"):
+        driver.handle_op(
+            "rollback_node",
+            _op_args(checkpoint_id="a-w1:scope_start:e2", expected_root_epoch=1),
+        )
+    assert driver.state.operations() == {}
+
+
 def test_missing_scope_rejected(tmp_path: Path) -> None:
     """目标无在册作用域（无有效检查点）：明确拒绝。"""
     driver = build_driver(tmp_path, [_bash_node()], traceback=_TRACEBACK_CFG)

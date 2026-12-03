@@ -222,6 +222,18 @@ def test_any_invalid_target_rejects_whole_request_zero_change(tmp_path: Path) ->
                 ],
             },
         )
+    # 前缀相符而内嵌代次与当前作用域不符的旧代检查点同样拒绝
+    with pytest.raises(ValueError, match="当前代次的 scope_start"):
+        driver.handle_op(
+            "rollback_nodes",
+            {
+                **base,
+                "targets": [
+                    {"node_id": "a", "expected_epoch": 1},
+                    {"node_id": "b", "expected_epoch": 1, "checkpoint_id": "b-w1:scope_start:e2"},
+                ],
+            },
+        )
     with pytest.raises(ValueError, match="节点不存在"):
         driver.handle_op(
             "rollback_nodes",

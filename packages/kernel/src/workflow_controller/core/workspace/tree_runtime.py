@@ -44,6 +44,7 @@ from workflow_controller.core.workspace.manifest import (
 )
 from workflow_controller.core.workspace.oplog import SagaOplog
 from workflow_controller.core.workspace.recovery import (
+    WorkspaceRecoveryError,
     WorkspaceRecoveryReport,
     rebuild_workspace_tree,
 )
@@ -197,8 +198,19 @@ class WorkspaceTreeRuntime:
         self.ledger.close()
 
     async def initialize(self) -> None:
-        """建立根作用域并持久化树配置；私有仓已存在时走深度恢复重建记录。"""
+        """建立根作用域并持久化树配置；私有仓已存在时先核对配置一致再深度恢复。"""
         if self.repository.repo_dir.exists():
+            # 恢复路径的配置须与建树时落盘值一致：动作携带的新配置
+            # 不得静默改用另一份清单解释既有私有仓与集成线
+            persisted = load_tree_config_from_dir(self.repository.tree_dir)
+            if persisted is None:
+                raise WorkspaceRecoveryError(
+                    f"私有仓已存在而树配置缺失或不可读，拒绝恢复：{self.repository.tree_dir}"
+                )
+            if persisted != self._config:
+                raise WorkspaceRecoveryError(
+                    f"建区携带的树配置与建树时持久化值不一致，拒绝恢复：{self.repository.tree_dir}"
+                )
             self.recovery_report = await rebuild_workspace_tree(
                 repository=self.repository,
                 scope_tree=self.scope_tree,

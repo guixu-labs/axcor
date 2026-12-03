@@ -2540,7 +2540,8 @@ class GraphDriver:
         """已合并回滚 op 受理：集成线回退链登记（目标须 passed）。
 
         回退目标取节点当前作用域的 scope_start 检查点（建区时的集成
-        头）；显式给出的 checkpoint_id 须为同一作用域的 scope_start 行。
+        头）；显式给出的 checkpoint_id 须为同一作用域当前代次的
+        scope_start 行（id 内嵌代次，旧代次行拒绝）。
         """
         mapping = self._state.node_workspace(node_id)
         if mapping is None:
@@ -2549,14 +2550,12 @@ class GraphDriver:
             raise ValueError("expected_epoch 需为整数")
         if expected_epoch != mapping[1]:
             raise ValueError(f"expected_epoch 不匹配：当前作用域代次 {mapping[1]}")
-        default_checkpoint = f"{mapping[0]}:scope_start:e{mapping[1]}"
-        if checkpoint_id:
-            if not checkpoint_id.startswith(f"{mapping[0]}:scope_start:"):
-                raise ValueError(
-                    f"已合并回滚目标须为节点作用域的 scope_start 检查点：{checkpoint_id}"
-                )
-        else:
-            checkpoint_id = default_checkpoint
+        current_checkpoint = f"{mapping[0]}:scope_start:e{mapping[1]}"
+        if checkpoint_id and checkpoint_id != current_checkpoint:
+            raise ValueError(
+                f"已合并回滚目标须为当前代次的 scope_start 检查点（{current_checkpoint}）：{checkpoint_id}"
+            )
+        checkpoint_id = current_checkpoint
         if not isinstance(expected_root_epoch, int) or isinstance(expected_root_epoch, bool):
             raise ValueError("已合并回滚须携带旧根代次 expected_root_epoch（整数）")
         if expected_root_epoch < 1:
@@ -3102,14 +3101,16 @@ class GraphDriver:
                 raise ValueError("expected_epoch 需为整数")
             if expected_epoch != mapping[1]:
                 raise ValueError(f"expected_epoch 不匹配：当前作用域代次 {mapping[1]}")
+            current_checkpoint = f"{mapping[0]}:scope_start:e{mapping[1]}"
             checkpoint_id = str(entry["checkpoint_id"])
-            if checkpoint_id and not checkpoint_id.startswith(f"{mapping[0]}:scope_start:"):
-                raise ValueError(f"批量目标检查点须为节点作用域的 scope_start 行：{checkpoint_id}")
+            if checkpoint_id and checkpoint_id != current_checkpoint:
+                raise ValueError(
+                    f"批量目标检查点须为节点当前代次的 scope_start 行（{current_checkpoint}）：{checkpoint_id}"
+                )
             passed = self._state.status(node_id) == "passed"
             if passed:
                 any_passed = True
-                if not checkpoint_id:
-                    checkpoint_id = f"{mapping[0]}:scope_start:e{mapping[1]}"
+                checkpoint_id = checkpoint_id or current_checkpoint
             validated.append(
                 {
                     "node_id": node_id,
