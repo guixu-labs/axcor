@@ -17,6 +17,8 @@ jobs:
       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
     # Fixture 13 调用 5 次，单模型最坏约 25min（见 BASELINE.md「CI 并行配置」）。
+    # traceback 冒烟：真实模型 3 例，每例 run 等待上界 900s，最坏约 45min；
+    # 离线 3 例只走 loopback，约 1 分钟。
     # 多模型并行共用限流预算，保留 240min。
     timeout-minutes: 240
     # Configure required reviewers before adding the model token to this environment.
@@ -68,12 +70,22 @@ jobs:
           trap 'dump_partial_logs; exit 143' TERM
           trap 'rm -rf -- "$logs_dir"' EXIT
           pids=()
-          # 固定 fixture 13 的 pytest 节点：合并队列执行 base+PR 合并代码，
-          # 不能按 marker 全仓选择测试，否则 fork PR 可在别处新增打标测试窃取实模凭证。
+          # 只跑固定的测试节点（fixture 13 + traceback 冒烟 6 例，显式列死）：
+          # 合并队列执行 base+PR 合并代码并携带实模 token，不能按 marker 或
+          # 目录选择测试，否则 fork PR 新增打标/入目录的测试文件即可在带凭
+          # 证任务里执行任意代码；新增用例须经评审修改此清单。
+          # 冒烟 6 例两类同打 live_llm 标记：真实模型 3 例需实模凭证，离线
+          # 3 例只走 loopback、不需要凭证，随每个模型一并执行。
           for index in "${!models[@]}"; do
             ANTHROPIC_MODEL="${models[$index]}" \
               uv run --locked pytest -q --live \
                 'packages/kernel/kernel_tests/regression/reviewer/test_reviewer_replay.py::test_reviewer_replay[13_stop_external_blocker_required_item]' \
+                'packages/kernel/kernel_tests/regression/traceback_live/test_real_model_smoke.py::test_real_model_agent_executor_with_agent_acceptance' \
+                'packages/kernel/kernel_tests/regression/traceback_live/test_real_model_smoke.py::test_real_model_generator_writes_subgraph' \
+                'packages/kernel/kernel_tests/regression/traceback_live/test_real_model_smoke.py::test_real_model_restart_reuses_executor_session' \
+                'packages/kernel/kernel_tests/regression/traceback_live/test_offline_smoke.py::test_offline_agent_executor_with_agent_acceptance' \
+                'packages/kernel/kernel_tests/regression/traceback_live/test_offline_smoke.py::test_offline_generator_writes_subgraph' \
+                'packages/kernel/kernel_tests/regression/traceback_live/test_offline_smoke.py::test_offline_restart_reuses_executor_session' \
               > "$logs_dir/$index.log" 2>&1 &
             pids+=("$!")
           done
