@@ -173,6 +173,12 @@ class SessionPool:
         if session:
             await session.inject_prompt(prompt)
 
+    async def inject_feedback(self, session_id: str, feedback: str) -> None:
+        """向指定 session 注入程序化反馈。"""
+        session = self._sessions.get(session_id)
+        if session:
+            await session.inject_feedback(feedback)
+
     async def stop_all(self) -> None:
         await asyncio.gather(*(self.stop(sid) for sid in list(self._sessions)))
 

@@ -385,11 +385,19 @@ class TestSession:
         session = Session(name="test", role="worker")
 
         await session.inject_feedback("reviewer feedback")
-        assert await session.poll_feedback_prompt() == "reviewer feedback"
         await session.inject_prompt("human reply")
 
         assert await session.poll_feedback_prompt() is None
         assert await session.poll_manual_prompt() == "human reply"
+
+    async def test_framework_feedback_queue_preserves_fifo(self):
+        session = Session(name="test", role="worker")
+
+        await session.inject_feedback("reviewer feedback")
+        await session.inject_feedback("breather instruction")
+
+        assert await session.poll_feedback_prompt() == "reviewer feedback"
+        assert await session.poll_feedback_prompt() == "breather instruction"
 
     async def test_stop(self):
         session = Session(name="test", role="worker")

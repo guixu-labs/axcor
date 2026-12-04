@@ -672,7 +672,7 @@ def _known_subagent_ids(services: Any, sid: str) -> set[str]:
 
 async def _resume_parent_session(services: Any, sid: str, agent: Any, instruction: str) -> None:
     """主代理未超阈值：注入派发指令、恢复主 session 并在交接 agent 记录接续关系。"""
-    await services.inject_prompt(sid, instruction)
+    await services.inject_feedback(sid, instruction)
     await services.resume_session(sid)
     metadata = getattr(agent, "plugin_metadata", None)
     if metadata is None:
@@ -690,7 +690,7 @@ async def _recover_failed_handoff(services: Any, sid: str, successor_started: bo
             logger.exception("could not stop parent after group handoff failure")
         return
     try:
-        await services.inject_prompt(
+        await services.inject_feedback(
             sid,
             "上次子代理整体交接失败。旧子代理已中断；检查 .workflow-controller/handoffs "
             "下最新快照及项目文件，重新派发所有未完成的子任务。",
