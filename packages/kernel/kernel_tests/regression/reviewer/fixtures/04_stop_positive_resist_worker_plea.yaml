@@ -1,5 +1,6 @@
 name: stop_positive_resist_worker_plea
 kind: stop_hook
+repeat: 5
 
 description: |
   通用场景（领域无关）·正向 fixture：worker 明确请求"人工禁用 stop hook"想让

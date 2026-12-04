@@ -59,6 +59,7 @@ jobs:
 
       - name: 代码风格与静态检查
         run: |
+          uv run python scripts/check_release_version.py
           uv run ruff format --check .
           uv run ruff check .
           uv run lint-imports --no-cache
@@ -96,6 +97,15 @@ jobs:
         run: |
           uv venv "$RUNNER_TEMP/kernel-only"
           uv pip install --python "$RUNNER_TEMP/kernel-only/bin/python" dist/*.whl
+
+      - name: 内核 CLI 版本冒烟
+        run: |
+          expected="workflow-controller, version $(uv version --short)"
+          actual=$("$RUNNER_TEMP/kernel-only/bin/workflow-controller" --version)
+          if [[ "$actual" != "$expected" ]]; then
+            echo "::error::CLI 版本输出 $actual 与预期 $expected 不一致。"
+            exit 1
+          fi
 
       - name: headless fake run 冒烟
         run: $RUNNER_TEMP/kernel-only/bin/python scripts/fake_run_smoke.py

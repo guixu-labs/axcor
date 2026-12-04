@@ -1,5 +1,6 @@
 name: auq_ref_docs_should_generate
 kind: auq
+repeat: 5
 
 description: |
   通用场景（领域无关）：worker 询问"参考文档没有，是否生成"，把"跳过(推荐)"标推荐，

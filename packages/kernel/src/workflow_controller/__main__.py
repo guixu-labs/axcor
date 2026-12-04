@@ -37,6 +37,7 @@ def _load_app_config(config_path: str) -> AppConfig:
 
 
 @click.group(invoke_without_command=True)
+@click.version_option(package_name="workflow-controller-kernel", prog_name="workflow-controller")
 @click.pass_context
 def cli(ctx: click.Context) -> None:
     """Workflow Controller — headless runner + HTTP API + Web UI."""

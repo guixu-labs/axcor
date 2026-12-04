@@ -148,8 +148,8 @@ def _parse_response(data: dict[str, Any], body: dict[str, Any]) -> HttpResult:
         "enabled",
         "adaptive",
     )
-    if thinking_on and data.get("stop_reason") == "max_tokens":
-        return HttpResult(text=text, is_error=True, error="thinking output reached max_tokens")
+    if data.get("stop_reason") == "max_tokens":
+        return HttpResult(text=text, is_error=True, error="output reached max_tokens")
     if thinking_on and not text.strip():
         return HttpResult(text="", is_error=True, error="thinking response has no text block")
     return HttpResult(text=text, is_error=False, error="")

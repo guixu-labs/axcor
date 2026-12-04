@@ -130,12 +130,12 @@ A Codex worker runtime
 
 - 保留 `codex_cli` 和显式 provider index。现有 `settings.conf` 的 `api_keys` 列表及 HTTP 管理接口兼容新增 `type: chatgpt_subscription`，省略类型仍是 `api_key`。首版每个服务配置目录只有一个订阅条目，要求 `runtime: codex_cli` 和非空 `model`，拒绝 API key、网关地址与自定义 catalog。Reviewer 候选与能力探测只使用 API 类型。
 - 设置入口沿用 API provider 的字段规整规则，并额外保留订阅类型、允许订阅条目省略 `key`。订阅约束由 provider 解析器校验。
-- 订阅目录固定为服务配置目录下的 `codex-subscription`。以 daemon 的系统用户使用同一个 `CODEX_HOME` 和 Codex CLI 执行 `codex login`，无浏览器环境可用 `codex login --device-auth`。凭证由 CLI 管理。axcor 将会话归属绑定到登录目录，更换目录内的账号时应创建新会话。全局设置接口在写入前校验 provider 条目的类型及唯一性。
+- 新订阅会话和供应商探测使用 daemon 启动环境中的 `CODEX_HOME`，默认使用 daemon 系统用户的 `~/.codex`。相对路径按 daemon 启动目录解析。Codex CLI 管理该目录的登录凭证、用户配置和会话数据。以同一用户、同一目录登录过即可复用。需要继续用旧的独立订阅目录创建会话时，将 `CODEX_HOME` 指向服务配置目录下的 `codex-subscription`。更换同一个目录中的账号后应创建新会话。全局设置接口在写入前校验 provider 条目的类型及唯一性。
 - 调用方通过 `AuthRotator.resolve_provider_binding()` 获取类型化的 `SubscriptionBinding`，查询通过可选关键字参数 `provider_binding` 显式传入，普通 API 查询省略该参数。认证类型由绑定类型表示，绑定携带绝对目录。Driver 清理继承的认证覆盖变量，只在启动 Codex 子进程时将目录投影为 `CODEX_HOME`。订阅直接运行内置 OpenAI provider，复用现有 JSONL 和每轮 Ask gate，禁用命令包装器和全局 hook 信任旁路。
 - 模型和 provider 环境由 Driver 构建。AuthRotator 将模型、环境和可选的 `SubscriptionBinding` 交给 `query_for_worker_probe()`，并根据返回的事件记录 Worker 能力。API key 条目继续按主干的凭据指纹匹配，订阅条目按类型匹配。
 - `SubscriptionBinding` 是 `Driver` 的可选能力。通用评估方法把绑定转发给查询，`CLIDriverBase` 在公共查询入口执行能力检查。当前由 `CodexCLIDriver` 声明支持，并实现订阅认证和项目 hook 信任检查。
-- Provider 测试用订阅认证路径执行只读推理。会话启动和恢复复用匹配配置的 Worker 探测结果，认证与推理错误直接从实际的 `codex exec` 返回。限额只标记该订阅条目。自动和手动续跑保持原认证边界，自动轮换不得跨 API 与订阅类型。首次创建的订阅会话记录专用 home，续跑和转录定位使用已记录的归属，旧记录继续按工作区 `.codex` 定位。
-- 查询和限流处理直接比较当前 provider 的订阅绑定与会话记录的 home。运行时能力由启动校验和 Driver 查询入口约束。
+- Provider 测试用订阅认证路径执行只读推理，探测结果的指纹包含登录目录。`Orchestrator` 启动会话时通过 `AuthRotator.resolve_provider_binding()` 选择目录，用同一绑定验证 Worker 能力与项目 hook 信任，通过后持久化到 `SessionConfig.codex_subscription_home`。恢复时沿用已记录的目录（含旧版独立目录），如与 daemon 默认目录不同则在原目录验证 Worker 能力。验证失败或取消时不提交新目录，重试沿用已记录的目录。FRESH 重新按 daemon 默认目录选择绑定，成功后清除旧原生会话。未记录订阅目录的 API 会话继续按工作区 `.codex` 定位。
+- `Session.resolve_query_binding()` 按已记录目录为轮次和 Breather 上下文探测提供绑定，转录查询使用同一记录定位原生会话。启动、恢复、查询和限流处理仍校验订阅类型，自动轮换不得跨 API 与订阅类型。认证与推理错误由实际 `codex exec` 返回。默认目录的限额标记订阅 provider 条目，其他目录的限额和认证失败只终止对应会话。
 - 首版交付内核 Headless 与 HTTP。`workflow-controller run --provider-index <index>` 和 HTTP 会话启动的 `provider_index` 提供显式绑定。上线验收使用目标 Codex CLI 实测登录、额度、重启续跑、双模式并行、Stop、Ask、子代理进度与 hook 信任；控制台随后使用相同 HTTP 合约。
 - 订阅 Worker 推理失败时保留 Codex 错误和 failed 终态，Headless 收到终态后退出。续跑保留原目录归属，FRESH 重启先验证新绑定，成功后清除旧原生会话并按新绑定记录归属。
 - 全局设置写入和删除 provider 前，拒绝改变或移位正在启动、运行或暂停的 Worker 与 Reviewer 所引用的槽位。异步探测只将结果写回仍匹配原身份和配置的条目，避免旧 catalog 写入订阅条目。
