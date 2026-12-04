@@ -380,7 +380,7 @@ class Session:
         await self._manual_prompt_queue.put(prompt)
 
     async def inject_feedback(self, feedback: str) -> None:
-        """程序化反馈入队（FIFO，不清理人工输入）。"""
+        """程序化反馈入队（FIFO，不释放问句停等）。"""
         await self._feedback_prompt_queue.put(feedback)
 
     async def poll_manual_prompt(self) -> str | None:
@@ -390,7 +390,7 @@ class Session:
             return None
 
     async def poll_feedback_prompt(self) -> str | None:
-        """非阻塞读取一条程序化反馈。"""
+        """非阻塞读取框架反馈（仅供下一轮 prompt 消费）。"""
         try:
             return self._feedback_prompt_queue.get_nowait()
         except asyncio.QueueEmpty:
