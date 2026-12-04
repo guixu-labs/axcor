@@ -42,8 +42,8 @@ from .live_plane import (
 )
 from .scripted_gateway import Answer, Script, ToolCall
 
-# 提示词里的独特片段：假模型据此认出对话。捆绑 CLI 会把提示词里的引号、
-# 尖括号和 & 转义后再发给模型，标记里不能带这些字符
+# 提示词里的独特片段：假模型据此认出对话。捆绑 CLI 会把提示词里的 & < > ' "
+# 做 HTML 转义后再发给模型，标记里不能带这些字符
 _EXECUTOR_WRITE = "mkdir -p out"
 _VERIFIER_READ = "cat out/a.txt"
 _GENERATOR_WRITE = "创建 sub.yaml"
@@ -51,13 +51,15 @@ _WORKER_SLEEP = "time.sleep(30)"
 # 强杀前多等一会儿，确保落在长眠期间
 KILL_SETTLE_S = 3.0
 
+# 子图 yaml 要模型逐字照抄，同样不能含会被转义的字符：命令写成 `>` 时模型
+# 照抄成 `&gt;`，子图节点执行 `echo sub-ok &gt; sub-out.txt`，bash exit 127
 _SUBGRAPH_YAML = (
     "workflow: sub\n"
     "max_parallel: 1\n"
     "nodes:\n"
     "  - id: s1\n"
     "    task_type: bash\n"
-    "    command: echo sub-ok > sub-out.txt\n"
+    "    command: echo sub-ok | tee sub-out.txt\n"
     "    acceptance:\n"
     "      enabled: false\n"
 )

@@ -174,7 +174,7 @@ class LivePlane:
             await asyncio.sleep(0.5)
 
     async def describe(self, run_id: str) -> str:
-        """失败现场快照：节点状态与失败原因、成员状态、尾部事件类型。"""
+        """失败现场快照：节点状态与失败原因、成员状态、失败进程的输出尾部、尾部事件类型。"""
         state = await self.api.run.state(run_id)
         nodes = {
             node_id: [node.get("status"), node.get("failure_reason")]
@@ -184,9 +184,23 @@ class LivePlane:
             [row["context"], row["state"], row["stop_reason"]]
             for row in await self.api.run.session_infos(run_id)
         ]
-        tail = [row["event_type"] for row in (await self.run_events(run_id))[-12:]]
+        events = await self.run_events(run_id)
+        # bash 节点的退出事件带输出尾部：命令为何失败只在这里能看到
+        failed_output = [
+            line
+            for row in events
+            if row["event_type"] == "process_exit" and row["data"]["returncode"] != 0
+            for line in row["data"]["tail"][-4:]
+        ]
+        tail = [row["event_type"] for row in events[-12:]]
         return json.dumps(
-            {"status": state["status"], "nodes": nodes, "members": members, "events": tail},
+            {
+                "status": state["status"],
+                "nodes": nodes,
+                "members": members,
+                "failed_process_output": failed_output,
+                "events": tail,
+            },
             ensure_ascii=False,
         )
 
