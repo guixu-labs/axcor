@@ -68,6 +68,31 @@ def _write_then_done(write: ToolCall) -> Script:
     return lambda text, results: write if not results else Answer("DONE")
 
 
+# 长眠场景的两条写命令各打印一个完成标记，步进按标记推进。强杀后
+# CLI --resume 会为被打断的调用合成结果，条数与形态随 claude-agent-sdk/CLI
+# 版本变化，按结果计数步进会被合成结果推着跳步
+_FIRST_DONE = "first-written"
+_SECOND_DONE = "second-written"
+_FIRST_WRITE = f"printf 'first\\n' > first.txt && echo {_FIRST_DONE}"
+_SECOND_WRITE = f"printf 'second\\n' > second.txt && echo {_SECOND_DONE}"
+_LONG_SLEEP = 'python3 -c "import time; time.sleep(30)"'
+
+
+def _worker_sleep_steps(text: str, results: list[str]) -> ToolCall | Answer:
+    """长眠场景按写命令的完成标记选步，CLI 合成的中断结果不推动步进。"""
+    if any(_SECOND_DONE in result for result in results):
+        return Answer("DONE")
+    if not any(_FIRST_DONE in result for result in results):
+        return ToolCall("Bash", {"command": _FIRST_WRITE})
+    if any(_FIRST_DONE not in result for result in results):
+        # sleep 调用已得到结果——真实完成，或强杀后 CLI 合成的中断/拒绝，
+        # 形态随版本变化；轮到第二条写命令，写被拒时不带标记，回到这里重发
+        return ToolCall("Bash", {"command": _SECOND_WRITE})
+    # 只有第一条写命令留下了结果，长眠还没发出。捆绑 CLI 对独立的 sleep 做
+    # 短路、对链式的直接拦截，长眠用 Python
+    return ToolCall("Bash", {"command": _LONG_SLEEP})
+
+
 # 假模型的脚本表：标记 → 该对话的应答
 SCRIPTS: dict[str, Script] = {
     _EXECUTOR_WRITE: _write_then_done(
@@ -79,13 +104,7 @@ SCRIPTS: dict[str, Script] = {
     _GENERATOR_WRITE: _write_then_done(
         ToolCall("Write", {"file_path": "sub.yaml", "content": _SUBGRAPH_YAML})
     ),
-    _WORKER_SLEEP: lambda text, results: [
-        ToolCall("Bash", {"command": "printf 'first\\n' > first.txt"}),
-        # 捆绑 CLI 对独立的 sleep 做短路、对链式的直接拦截，长眠用 Python
-        ToolCall("Bash", {"command": 'python3 -c "import time; time.sleep(30)"'}),
-        ToolCall("Bash", {"command": "printf 'second\\n' > second.txt"}),
-        Answer("DONE"),
-    ][min(len(results), 3)],
+    _WORKER_SLEEP: _worker_sleep_steps,
 }
 
 # ── 工作流节点 ──────────────────────────────────────────────────────────
@@ -125,9 +144,9 @@ WORKER_WITH_SLEEP_NODE = {
     "task_type": "agent",
     "prompt": (
         "依次用 Bash 工具执行下面三条命令，每条单独一次调用，顺序不变，不要合并：\n"
-        "1. printf 'first\\n' > first.txt\n"
-        '2. python3 -c "import time; time.sleep(30)"\n'
-        "3. printf 'second\\n' > second.txt\n"
+        f"1. {_FIRST_WRITE}\n"
+        f"2. {_LONG_SLEEP}\n"
+        f"3. {_SECOND_WRITE}\n"
         "全部完成后回复 DONE。不要提问。"
     ),
     "acceptance": {
