@@ -228,7 +228,9 @@ class WorkspaceTreeRuntime:
                 )
             return
         persist_tree_config(self.repository.tree_dir, self._config)
-        # 全新建树前清掉同根的残留记录行（上一棵树回收后留在表里的）
+        # 全新建树前清掉同根的残留记录行（上一棵树回收后留在表里的）；
+        # 检查点行同删：其代次随新树从头起算，旧代行会跨代污染查询面
+        await self.checkpoints.delete_for_tree(self.root_scope_id)
         await self.ledger.delete_for_tree()
         await self.manager.initialize_root(scope_id=self.root_scope_id)
 
