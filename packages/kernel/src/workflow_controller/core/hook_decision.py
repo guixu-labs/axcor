@@ -62,6 +62,7 @@ class HookDecision:
     action: HookAction
     feedback: str = ""  # block reason text; empty when action is let_exit or wait_and_retry
     rationale: str = ""
+    truncated: bool = False  # reviewer 输出被 max_tokens 截断（结构化标记，非文本反推）
 
 
 # Prompt templates. {task_goal_block} renders to "" or "\n## 会话任务目标\n...\n".

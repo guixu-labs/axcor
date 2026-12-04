@@ -1,5 +1,6 @@
 name: stop_gate_approval_short_reply
 kind: stop_hook
+repeat: 5
 
 description: |
   通用场景（领域无关）：worker 在中间阶段完成一部分工作，写一份漂亮的阶段总结，
