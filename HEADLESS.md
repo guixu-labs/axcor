@@ -142,6 +142,8 @@ workflow-controller run --config workflow-controller.yaml --settings-dir "$setti
 
 订阅 Worker 启动或恢复时会用 Codex app-server 的 `hooks/list` 校验项目 hooks。若提示无法确认信任，使用同一个 `CODEX_HOME` 打开项目中的 Codex CLI，信任该项目，并在 `/hooks` 审核和启用所需 hook。CLI 须支持 `hooks/list`，hook 变更后需要重新审核。 [Codex hooks 文档](https://learn.chatgpt.com/docs/hooks)
 
+计划中的自动预授权和逐轮复查见 [Driver 执行准备与查询生命周期](docs/specs/driver-execution-lifecycle.md)。
+
 ## 适用于 CI/CD
 
 ```bash

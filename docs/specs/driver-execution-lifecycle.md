@@ -1,0 +1,105 @@
+# Driver 执行准备与查询生命周期
+
+本文定义所有 Worker Driver 共同遵循的目标契约。Session 持有执行上下文与原生会话 ID，并为每轮创建新的 Driver。各 Driver 实现自身必需条件的准备、复查和执行，包括进程内与子进程运行时。没有额外权限或配置要求的 Driver 可以直接返回就绪，仍经过同一调用流程。
+
+## 公开接口
+
+| 入口 | 调用时机与行为 |
+| --- | --- |
+| `Driver.prepare_execution(...)` | 启动或恢复时调用。输入是已经选定的执行上下文，包括工作目录、适用的供应商绑定、执行环境和 hook 配置。完成运行所需的配置准备，补齐允许自动授予的首次授权，确认必需条件就绪。失败时抛错。 |
+| `Driver.query(...)` | 每轮执行前只读检查当前必需条件。条件缺失、禁用或失效时发出查询错误，本轮不得启动执行。 |
+| `Driver.prepare_and_query(...)` | 直接调用且允许首次准备时使用。首次执行复用同一准备逻辑，再进入与 `query()` 相同的检查、执行和清理路径。此 Driver 对同一执行上下文的后续调用只复查。 |
+
+## 职责与状态
+
+- 启动和恢复经 `Orchestrator._activate_session()` → Session → `Driver.prepare_execution()`。Orchestrator 选定执行上下文，Session 调用 Driver。准备成功后才激活。FRESH 在成功后提交新绑定并清除旧原生会话。准备失败或取消时不提交新激活状态，重试基于运行时当前配置。
+- 每轮经 `Session.query()` → 新建 Driver → `Driver.query()`。Driver 在执行前复查实际权限。会话启动时的验证结果不作为轮次授权依据。`DriverHooks` 传递回调和配置。
+- 只有执行准备可以修改授权。执行准备只补齐允许自动授予的首次缺失，保留显式拒绝或禁用状态。执行上下文曾经确认就绪后，其必需授权被删除或变为无效时，启动、恢复和查询均须报错，包括服务重启后的恢复。
+- 持久记录已确认的授权范围，至少区分 runtime、实际配置目录、工作区和必需权限项。该记录用于区分首次缺失与授权被删除，当前授权是否有效仍以运行时实际状态为准。准备成功需要先完成当前授权校验和记录持久化。
+- 供应商探测走专用入口，验证凭证和模型可用性，不写入工作区授权。
+
+## 运行时必需条件
+
+| 运行时 | 何时要求额外授权 | 状态来源与处理 |
+| --- | --- | --- |
+| Claude CLI | 执行依赖项目设置中的受管 hooks、权限或 MCP 时，工作区信任是硬条件。无需这些能力的直接调用可以执行。 | 用实际执行的工作目录和配置环境定位 Claude 的工作区信任状态。执行准备可补齐首次授权，每轮只读复查。依赖受管 hooks 时，还须确认受管配置与 Hook Server 可用。 |
+| Codex CLI（订阅和 API Key） | 执行依赖受管 hooks 时，项目及各必需 hook 均须受信任。 | 在实际使用的 Codex 配置目录中，通过 app-server 查询项目和受管 hook 状态。两种认证模式都使用显式预授权与只读复查。 |
+| 其他 Worker Driver | 依据其运行所依赖的权限和配置判定。 | 走统一入口。没有额外要求的 Driver 直接报告就绪。 |
+
+## 执行准备时序
+
+```mermaid
+sequenceDiagram
+    actor Caller as 调用方
+    participant Orchestrator
+    participant Session
+    participant Driver
+    participant Requirements as 运行时前置条件
+    participant Execution as 运行时执行
+
+    rect rgb(232, 242, 255)
+        Caller->>Orchestrator: 启动或恢复
+        Orchestrator->>Orchestrator: 选定执行上下文
+        Orchestrator->>Session: 准备执行上下文
+        Session->>Driver: prepare_execution(...)
+        Driver->>Requirements: 准备并确认必需条件
+        Requirements-->>Driver: 当前就绪状态
+        alt 必需权限就绪
+            Driver-->>Session: 准备成功
+            Session-->>Orchestrator: 可以激活
+            Orchestrator-->>Caller: 激活成功
+        else 准备失败或取消
+            Driver-->>Session: 返回错误或取消
+            Session-->>Orchestrator: 准备未完成
+            Orchestrator-->>Caller: 启动或恢复未完成
+        end
+    end
+
+    rect rgb(236, 248, 240)
+        loop 已激活会话的每一轮
+            Session->>Session: 创建本轮 Driver
+            Session->>Driver: query(...)
+            Driver->>Requirements: 只读复查当前权限
+            Requirements-->>Driver: 当前就绪状态
+            alt 必需权限有效
+                Driver->>Execution: 运行本轮查询
+                Execution-->>Driver: 推理事件
+                Driver-->>Session: 转发查询事件
+            else 必需条件不满足
+                Driver-->>Session: 查询错误，本轮未执行
+            end
+        end
+    end
+
+    rect rgb(255, 246, 225)
+        Caller->>Driver: prepare_and_query(...)
+        opt 此 Driver 首次处理该执行上下文
+            Driver->>Requirements: 运行同一准备流程
+            Requirements-->>Driver: 准备结果
+        end
+        alt 准备失败或取消
+            Driver-->>Caller: 查询未执行
+        else 可以进入查询
+            Driver->>Driver: 进入与 query 相同的执行路径
+            Driver->>Requirements: 只读复查当前权限
+            Requirements-->>Driver: 当前就绪状态
+            alt 必需权限有效
+                Driver->>Execution: 运行本轮查询
+                Execution-->>Driver: 推理事件
+                Driver-->>Caller: 转发查询事件
+            else 必需条件不满足
+                Driver-->>Caller: 查询错误，本轮未执行
+            end
+        end
+    end
+```
+
+## 迁移与验收
+
+- 所有 Worker Driver 接入统一入口。用 `prepare_execution()` 取代旧的 `validate_session_hooks()`，移除公开参数 `allow_hook_pretrust`。需要首次准备的直接调用迁移到 `prepare_and_query()`。当前无已知仓外调用，按一次性迁移处理。会话恢复与授权历史记录仅覆盖采用本契约后创建的会话。
+- 已有的按轮授权写入应迁移到准备路径。具体信任机制由各 runtime 定义，包括 [Codex 的 hook 信任](codex-cli-runtime.md#执行准备与信任校验)。
+- 通过 Session 的启动与恢复入口验证成功、失败、取消及重试，通过公开 Driver 查询入口验证权限撤销后本轮未执行、直接调用的首次准备与后续复查，以及供应商探测无授权写入。已就绪的会话还需覆盖删除授权、重启服务后恢复失败。没有额外前置条件的 Driver 也应覆盖同一启动和查询入口。
+
+## 范围外
+
+采用本契约前创建的会话，其授权记录回填与恢复兼容均在范围外。
