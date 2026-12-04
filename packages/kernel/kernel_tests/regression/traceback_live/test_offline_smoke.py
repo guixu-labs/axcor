@@ -21,8 +21,13 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+import pytest
+
 from . import smoke_scenarios as scenarios
-from .live_plane import live_plane, report
+from .live_plane import graph_plugin_present, live_plane, report
+
+# 没有 graph 插件的布局（子集导出只带内核与单个插件）没有冒烟用的驱动工厂
+pytestmark = pytest.mark.skipif(not graph_plugin_present(), reason="本布局没有 graph 插件")
 
 # 离线场景都是秒级，等待上界收窄以便挂死时尽快暴露
 OFFLINE_WAIT_S = 120.0

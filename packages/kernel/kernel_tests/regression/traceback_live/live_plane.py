@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import importlib.util
 import json
 import os
 import socket
@@ -63,6 +64,11 @@ _ABANDONED_TASK_PREFIXES = ("run:", "run-", "workflow-controller-session-")
 def live_model() -> str:
     """实跑所用模型名。"""
     return os.environ.get("ANTHROPIC_MODEL") or DEFAULT_MODEL
+
+
+def graph_plugin_present() -> bool:
+    """本布局是否带 graph 插件：冒烟工作流走它的驱动格式，子集导出只带内核与单个插件。"""
+    return importlib.util.find_spec("workflow_controller.plugins.graph") is not None
 
 
 def write_workflow(path: Path, nodes: list[dict[str, Any]]) -> Path:
