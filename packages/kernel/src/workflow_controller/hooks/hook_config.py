@@ -74,6 +74,19 @@ class HookConfigGenerator:
     def write_settings(self, project_dir: Path) -> None:
         self.write_settings_to_file(project_dir / ".claude" / "settings.json")
 
+    def has_managed_hooks(self, project_dir: Path) -> bool:
+        """Check that every generated HTTP hook is still configured."""
+        try:
+            settings = json.loads((project_dir / ".claude" / "settings.json").read_text())
+            actual = settings["hooks"]
+            return all(
+                group in actual[event]
+                for event, groups in self.generate_settings()["hooks"].items()
+                for group in groups
+            )
+        except (OSError, ValueError, TypeError, KeyError):
+            return False
+
     def write_settings_to_file(self, settings_file: Path) -> None:
         """按事件合并写入：只替换 controller 自己的旧条目，保留项目原有的 hook。"""
         settings = self.generate_settings()

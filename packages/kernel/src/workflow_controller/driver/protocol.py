@@ -16,15 +16,16 @@
 
 from __future__ import annotations
 
+import os
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 from workflow_controller.driver.provider_env_builder import DEFAULT_PROVIDER_ENV_BUILDER
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
-    from pathlib import Path
 
     from workflow_controller.driver.hooks import DriverHooks
     from workflow_controller.driver.provider_env_builder import ProviderSettings
@@ -67,6 +68,9 @@ class Driver(ABC):
 
     def __init__(self, *, permission_mode: str = "bypassPermissions") -> None:
         self._permission_mode = permission_mode
+        self._prepared_execution: (
+            tuple[Path | None, SubscriptionBinding | None, int, bool] | None
+        ) = None
 
     def prepare_model_and_env(
         self,
@@ -119,6 +123,42 @@ class Driver(ABC):
         Drivers must reject a subscription binding unless they support it.
         """
         ...
+
+    async def prepare_and_query(self, prompt: str, **options: Any) -> AsyncIterator[Event]:
+        """Prepare this execution context once, then use the ordinary query path."""
+        from workflow_controller.session.events import Event, EventType
+
+        cwd = options.get("cwd")
+        project = Path(cwd).expanduser().resolve() if cwd else None
+        env = options.get("env") or {}
+        binding = options.get("provider_binding")
+        hooks = options.get("hooks")
+        scope = (
+            project,
+            binding,
+            hash(tuple(sorted((os.environ | env).items()))),
+            hooks is not None,
+        )
+        if scope != self._prepared_execution:
+            try:
+                await self.prepare_execution(
+                    project, provider_binding=binding, env=env, hooks=hooks
+                )
+            except ValueError as exc:
+                event_context = {
+                    "session_id": options.get("session_id", ""),
+                    "iteration": options.get("iteration", 1),
+                }
+                yield Event.create(
+                    **event_context, event_type=EventType.ERROR, data={"error": str(exc)}
+                )
+                yield Event.create(
+                    **event_context, event_type=EventType.ITERATION_END, data={"reason": "error"}
+                )
+                return
+            self._prepared_execution = scope
+        async for event in self.query(prompt, **options):
+            yield event
 
     def query_for_evaluation(
         self,
@@ -207,13 +247,14 @@ class Driver(ABC):
     ) -> None:
         """Prepare runtime-local hook configuration before activation."""
 
-    async def validate_session_hooks(
+    async def prepare_execution(
         self,
-        project_dir: Path,
+        project_dir: Path | None,
         *,
-        provider_binding: SubscriptionBinding,
+        provider_binding: SubscriptionBinding | None,
         env: dict[str, str],
-        hooks: DriverHooks,
+        hooks: DriverHooks | None,
     ) -> None:
-        """Validate project hooks before activating a subscription session."""
-        raise ValueError("Driver does not support subscription hook validation")
+        """Prepare runtime prerequisites before activation or a standalone query."""
+        if provider_binding is not None and not self._supports_subscription_binding:
+            raise ValueError("This driver does not support subscription bindings")

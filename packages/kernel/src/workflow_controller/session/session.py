@@ -21,6 +21,7 @@ import time
 import traceback
 from datetime import UTC, datetime
 from enum import Enum
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
@@ -254,6 +255,16 @@ class Session:
         callback: Callable[[int, str], Awaitable[None]],
     ) -> None:
         self._provider_change_callback = callback
+
+    async def prepare_execution(self, driver: Driver, binding: SubscriptionBinding | None) -> None:
+        """Prepare the same project and effective provider environment used by queries."""
+        _, env = self.prepare_model_and_env(driver)
+        await driver.prepare_execution(
+            Path(self.config.cwd) if self.config.cwd else None,
+            provider_binding=binding,
+            env=env,
+            hooks=self._driver_hooks,
+        )
 
     async def query(self, prompt: str, iteration: int = 1) -> AsyncIterator[Event]:
         if self.pause_requested:

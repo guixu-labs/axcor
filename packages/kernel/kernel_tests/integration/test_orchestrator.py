@@ -230,6 +230,7 @@ class TestOrchestrator:
         from workflow_controller.hooks.server import HookServer
 
         settings_file = tmp_path / ".claude" / "settings.json"
+        claude_config = tmp_path / "claude-config"
         settings_file.parent.mkdir()
         settings_file.write_text(
             json.dumps({"hooks": {"Stop": []}}, ensure_ascii=False),
@@ -261,6 +262,7 @@ class TestOrchestrator:
                 cwd=str(tmp_path),
                 runtime="claude_cli",
                 initial_prompt="test",
+                env_overrides={"CLAUDE_CONFIG_DIR": str(claude_config)},
             )
         )
         await asyncio.sleep(0)
@@ -268,6 +270,8 @@ class TestOrchestrator:
         data = json.loads(settings_file.read_text(encoding="utf-8"))
         hook = data["hooks"]["Stop"][0]["hooks"][0]
         assert hook["url"] == "http://127.0.0.1:18999/hooks/stop"
+        trust = json.loads((claude_config / ".claude.json").read_text())
+        assert trust["projects"][str(tmp_path.resolve())]["hasTrustDialogAccepted"] is True
         await orchestrator.stop_session(session.id)
         await orchestrator.shutdown()
 

@@ -644,18 +644,19 @@ class Orchestrator:
         from workflow_controller.driver.factory import resolve_runtime
 
         runtime_hook_config_valid: Callable[[], bool] | None = None
-        session_uses_codex_hooks = (
-            session is not None
-            and resolve_runtime(session.config.runtime or self.config.runtime) == "codex_cli"
+        runtime = (
+            resolve_runtime(session.config.runtime or self.config.runtime) if session else None
         )
         hook_active = self.config.hook_server.enabled and self.hook_server_active
-        if session is not None and session_uses_codex_hooks and hook_active:
+        if session is not None and runtime == "codex_cli" and hook_active:
             project_dir = Path(session.config.cwd or self.config.project_dir).resolve()
             CodexHookConfigWriter().prepare(project_dir)
             runtime_hook_config_valid = partial(
                 self._codex_hooks_are_managed,
                 mig_session_id,
             )
+        elif session is not None and runtime == "claude_cli" and hook_active:
+            runtime_hook_config_valid = partial(self._claude_hooks_are_managed, mig_session_id)
         return DriverHooks(
             session_id=mig_session_id,
             hook_server_base_url=self.hook_server_base_url,
@@ -1259,16 +1260,8 @@ class Orchestrator:
             ),
         )
 
-        # 订阅 hook 信任校验在全局运行时锁外执行：codex app-server 探测
-        # 挂死时只阻塞本会话激活，不会卡住其他所有会话（锁内最多 5s 全场的
-        # 旧行为）。校验不依赖锁内状态（binding/driver/hooks 均已在锁前就绪）。
-        if binding is not None:
-            await driver.validate_session_hooks(
-                project_dir,
-                provider_binding=binding,
-                env=session.config.env_overrides or {},
-                hooks=driver_hooks,
-            )
+        # Runtime preparation may spawn a process and must not hold the global lock.
+        await session.prepare_execution(driver, binding)
 
         async with self._runtime_lock:
             existing = self._loop_tasks.get(session.id)
@@ -1880,10 +1873,21 @@ class Orchestrator:
     def _codex_hooks_are_managed(self, session_id: str) -> bool:
         """校验当前 session 工作区的 Codex hooks 配置。"""
         session = self.pool.get(session_id)
-        if session is None:
+        if session is None or not self.hook_server_active:
             return False
         project_dir = Path(session.config.cwd or self.config.project_dir).resolve()
         return CodexHookConfigWriter().is_managed(project_dir)
+
+    def _claude_hooks_are_managed(self, session_id: str) -> bool:
+        """Check that the Claude session can still reach its configured managed hooks."""
+        session = self.pool.get(session_id)
+        if session is None or not self.hook_server_active:
+            return False
+        project = Path(session.config.cwd or self.config.project_dir).resolve()
+        generator = HookConfigGenerator(
+            port=self.effective_hook_server_port, host=self.config.hook_server.host
+        )
+        return generator.has_managed_hooks(project)
 
     async def _run_plugin_session_complete(self, session_id: str) -> None:
         """Emit the ``session_complete`` event; plugins observe it on the bus."""

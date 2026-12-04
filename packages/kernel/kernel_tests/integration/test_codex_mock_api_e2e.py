@@ -32,6 +32,7 @@ import shutil
 import threading
 import tomllib
 from typing import TYPE_CHECKING
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -42,6 +43,9 @@ from workflow_controller.core.auth_rotator.persistence import (
     AuthProviderType,
     KeyStatus,
 )
+from workflow_controller.driver.codex_cli import CodexCLIDriver
+from workflow_controller.driver.hooks import CodexHookConfigWriter, DriverHooks
+from workflow_controller.driver.protocol import SubscriptionBinding
 from workflow_controller.session.session import Session
 
 if TYPE_CHECKING:
@@ -390,3 +394,66 @@ async def test_real_codex_mock_api_preserves_codex_home(
     assert any((tmp_path / ".codex" / "sessions").rglob("rollout-*.jsonl"))
     # config.toml 原有内容保留；末尾的项目信任条目是真实 codex 在可写沙箱下自行追加的
     _assert_config_preserved(tmp_path / ".codex", config_text)
+
+
+@requires_real_codex
+@pytest.mark.e2e
+@pytest.mark.asyncio
+@pytest.mark.parametrize("subscription", [True, False])
+@pytest.mark.parametrize("standalone", [True, False])
+async def test_codex_rejects_revoked_stop_on_query_and_preparation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, subscription: bool, standalone: bool
+) -> None:
+    """A replacement driver finds revoked Codex hook trust and cannot reauthorize it."""
+    project = (tmp_path / "project.with-dot").resolve()
+    home = tmp_path / "subscription" if subscription else project / ".codex"
+    binding = SubscriptionBinding(home) if subscription else None
+    env = (
+        {}
+        if subscription
+        else {"ANTHROPIC_API_KEY": "mock", "ANTHROPIC_BASE_URL": "http://127.0.0.1:1"}
+    )
+    CodexHookConfigWriter().prepare(project)
+    hooks = DriverHooks(
+        session_id="worker",
+        runtime_hook_config_valid=lambda: True,
+        hook_server_base_url="http://127.0.0.1:18765",
+    )
+    options = dict(
+        cwd=str(project), model="gpt-test", env=env, hooks=hooks, provider_binding=binding
+    )
+    if standalone:
+        direct = CodexCLIDriver()
+        execute = AsyncMock(return_value=(None, []))
+        monkeypatch.setattr(direct, "_spawn_codex_proc", execute)
+        initial = [event async for event in direct.prepare_and_query("hello", **options)]
+        assert all(event.event_type.value != "error" for event in initial)
+        execute.assert_awaited_once()
+    else:
+        await CodexCLIDriver().prepare_execution(
+            project, env=env, hooks=hooks, provider_binding=binding
+        )
+    config = home / "config.toml"
+    original = config.read_text()
+    stop = next(
+        entry["trusted_hash"]
+        for key, entry in tomllib.loads(original)["hooks"]["state"].items()
+        if ":stop:" in key
+    )
+    driver = CodexCLIDriver()
+    spawn = AsyncMock()
+    monkeypatch.setattr(driver, "_spawn_codex_proc", spawn)
+    hash_line = f'trusted_hash = "{stop}"'
+    for revoked in (
+        original.replace(hash_line, f"{hash_line}\nenabled = false"),
+        original.replace(hash_line, ""),
+    ):
+        config.write_text(revoked)
+        events = [event async for event in driver.query("hello", **options)]
+        assert events[-1].data["reason"] == "error"
+        spawn.assert_not_awaited()
+        with pytest.raises(ValueError, match="hook trust"):
+            await CodexCLIDriver().prepare_execution(
+                project, env=env, hooks=hooks, provider_binding=binding
+            )
+        assert config.read_text() == revoked

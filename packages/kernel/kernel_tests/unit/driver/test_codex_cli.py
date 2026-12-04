@@ -305,18 +305,6 @@ class TestCodexLineToEvents:
         )
 
     @staticmethod
-    def test_hook_trust_warning_is_ignored():
-        line = json.dumps(
-            {
-                "type": "error",
-                "message": "`--dangerously-bypass-hook-trust` is enabled. "
-                "Enabled hooks may run without review for this invocation.",
-            }
-        )
-
-        assert _codex_line_to_events(line, "sid", 1) == []
-
-    @staticmethod
     def test_status_numbers_do_not_match_as_substrings():
         line = json.dumps(
             {
@@ -901,7 +889,7 @@ class TestBuildArgs:
 
 @pytest.mark.asyncio
 async def test_drain_stderr_downgrades_known_and_unknown_noise(caplog):
-    """Hook trust、cpx 状态、stdin 提示与普通文本都降级为 debug。"""
+    """cpx 状态、stdin 提示与普通文本都降级为 debug。"""
 
     class FakeStderr:
         """StreamReader 形态的 stderr：每个预设行一个 chunk，读空返回 b""。"""
@@ -912,12 +900,7 @@ async def test_drain_stderr_downgrades_known_and_unknown_noise(caplog):
         async def read(self, _n: int) -> bytes:
             return self._chunks.pop(0) if self._chunks else b""
 
-    hook_warning = (
-        "`--dangerously-bypass-hook-trust` is enabled. Enabled hooks may run "
-        "without review for this invocation."
-    )
     lines = [
-        hook_warning,
         "Reading additional input from stdin...",
         "[cpx-cli] launching: codex exec --json",
         "[cpx-cli] ERROR: launch failed",
@@ -931,7 +914,6 @@ async def test_drain_stderr_downgrades_known_and_unknown_noise(caplog):
         await _drain_stderr(proc, tail, error_tail)
 
     assert [record.levelno for record in caplog.records] == [
-        logging.DEBUG,
         logging.DEBUG,
         logging.DEBUG,
         logging.ERROR,
@@ -1277,11 +1259,6 @@ async def test_subscription_activation_checks_hooks_with_same_sanitized_home_as_
     for key in ("OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN"):
         monkeypatch.setenv(key, "ambient")
     monkeypatch.setenv("CODEX_HOME", str(tmp_path / "unrelated-home"))
-    app_server = AsyncMock()
-    app_server.returncode = 0
-    app_server.stdin = Mock()
-    app_server.stdin.drain = AsyncMock()
-    app_server.stdout = asyncio.StreamReader()
     project = tmp_path.resolve()
     listed_hooks = [
         {
@@ -1297,15 +1274,28 @@ async def test_subscription_activation_checks_hooks_with_same_sanitized_home_as_
         for event, groups in CodexHookConfigWriter.build_config()["hooks"].items()
         if event != "Stop" or trust_status != "missing"
     ]
-    for response in (
-        {"id": 0, "result": {}},
-        {"method": "notification"},
-        {"id": 1, "result": {"data": [{"cwd": str(project), "errors": [], "hooks": listed_hooks}]}},
-    ):
-        app_server.stdout.feed_data((json.dumps(response) + "\n").encode())
-    app_server.stdout.feed_eof()
+    config = {"config": {"projects": {str(project): {"trust_level": "trusted"}}}, "layers": []}
+    inventory = {"data": [{"cwd": str(project), "errors": [], "hooks": listed_hooks}]}
+
+    def app_server_process(results):
+        """Supply one independent RPC stream for activation or query."""
+        proc = AsyncMock(returncode=0)
+        proc.stdin = Mock()
+        proc.stdin.drain = AsyncMock()
+        proc.stdout = asyncio.StreamReader()
+        for request_id, result in ((0, {}), *results):
+            proc.stdout.feed_data(
+                (json.dumps({"id": request_id, "result": result}) + "\n").encode()
+            )
+        proc.stdout.feed_eof()
+        return proc
+
+    activation_server = app_server_process(
+        ((2, config), (4, inventory), (6, config), (7, inventory))
+    )
+    query_server = app_server_process(((1, config), (2, inventory)))
     execution = _FakeCodexProc(0, [b'{"type":"turn.completed","usage":{}}\n'], [])
-    spawn = AsyncMock(side_effect=[app_server, execution])
+    spawn = AsyncMock(side_effect=[activation_server, query_server, execution])
     monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
 
     driver = CodexCLIDriver(codex_bin="codex-test")
@@ -1316,16 +1306,14 @@ async def test_subscription_activation_checks_hooks_with_same_sanitized_home_as_
         hook_server_base_url="http://127.0.0.1:18765",
     )
     if trust_status == "trusted":
-        await driver.validate_session_hooks(tmp_path, provider_binding=binding, env={}, hooks=hooks)
+        await driver.prepare_execution(tmp_path, provider_binding=binding, env={}, hooks=hooks)
     else:
         with pytest.raises(ValueError, match="Could not verify Codex project hook trust"):
-            await driver.validate_session_hooks(
-                tmp_path, provider_binding=binding, env={}, hooks=hooks
-            )
+            await driver.prepare_execution(tmp_path, provider_binding=binding, env={}, hooks=hooks)
 
     inspect_hooks = spawn.call_args
     assert inspect_hooks.args == ("codex-test", "app-server", "--listen", "stdio://")
-    request = json.loads(app_server.stdin.write.call_args.args[0])
+    request = json.loads(activation_server.stdin.write.call_args.args[0])
     assert request["method"] == "hooks/list"
     assert request["params"]["cwds"] == [str(project)]
     if trust_status != "trusted":
@@ -1343,7 +1331,8 @@ async def test_subscription_activation_checks_hooks_with_same_sanitized_home_as_
         )
     ]
 
-    assert spawn.await_count == 2
+    assert spawn.await_count == 3
+    assert spawn.call_args_list[1] == inspect_hooks
     run = spawn.call_args
     assert run.args[:3] == ("codex-test", "exec", "--json")
     assert 'model_provider="openai"' in run.args
@@ -1381,7 +1370,7 @@ async def test_subscription_hook_check_reports_missing_codex_binary(monkeypatch,
     driver = CodexCLIDriver(codex_bin="codex-missing")
 
     with pytest.raises(ValueError, match="Install the Codex CLI"):
-        await driver.validate_session_hooks(
+        await driver.prepare_execution(
             tmp_path,
             provider_binding=SubscriptionBinding(tmp_path / "codex-subscription"),
             env={},
@@ -1410,7 +1399,7 @@ async def test_subscription_hook_check_reports_unsupported_codex_cli(monkeypatch
     driver = CodexCLIDriver(codex_bin="codex-old")
 
     with pytest.raises(ValueError, match="does not support the experimental hooks/list API"):
-        await driver.validate_session_hooks(
+        await driver.prepare_execution(
             tmp_path,
             provider_binding=SubscriptionBinding(tmp_path / "codex-subscription"),
             env={},
@@ -1443,7 +1432,7 @@ async def test_subscription_hook_check_reports_timeout_as_retryable(monkeypatch,
     driver = CodexCLIDriver(codex_bin="codex-slow")
 
     with pytest.raises(ValueError, match=r"did not respond within 0\.05 seconds"):
-        await driver.validate_session_hooks(
+        await driver.prepare_execution(
             tmp_path,
             provider_binding=SubscriptionBinding(tmp_path / "codex-subscription"),
             env={},
@@ -1476,7 +1465,7 @@ async def test_subscription_hook_check_drain_timeout_does_not_hang(monkeypatch, 
     driver = CodexCLIDriver(codex_bin="codex-old")
 
     with pytest.raises(ValueError, match="does not support the experimental hooks/list API"):
-        await driver.validate_session_hooks(
+        await driver.prepare_execution(
             tmp_path,
             provider_binding=SubscriptionBinding(tmp_path / "codex-subscription"),
             env={},
@@ -2022,6 +2011,8 @@ async def test_query_stop_mid_chunk_still_consumes_read_chunk(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_query_enables_managed_hooks(tmp_path, monkeypatch):
+    verify = AsyncMock(return_value=None)
+    monkeypatch.setattr(CodexCLIDriver, "_check_hook_trust", verify)
     writer = CodexHookConfigWriter()
     writer.prepare(tmp_path)
     proc = _FakeCodexProc(0, [], [])
@@ -2035,7 +2026,8 @@ async def test_query_enables_managed_hooks(tmp_path, monkeypatch):
     events = await _query_with_managed_hooks(monkeypatch, tmp_path, writer, fake_spawn)
 
     assert [event.event_type for event in events][-1] == EventType.ITERATION_END
-    assert "--dangerously-bypass-hook-trust" in captured["args"]
+    verify.assert_awaited_once()
+    assert "--dangerously-bypass-hook-trust" not in captured["args"]
     env = captured["env"]
     assert env["WORKFLOW_CONTROLLER_HOOK_SERVER_URL"] == "http://127.0.0.1:18765"
 

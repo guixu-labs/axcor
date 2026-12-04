@@ -143,7 +143,7 @@ A Codex worker runtime
 
 ### 执行准备与信任校验
 
-目标设计遵循[统一的执行准备与查询生命周期](driver-execution-lifecycle.md)。订阅与 API Key 模式均要求项目信任和三个必需受管 hooks 的当前授权。订阅模式使用绑定的 `CODEX_HOME`，API Key 模式使用工作区的 `.codex`。准备、复查与执行使用同一项目目录和有效的 Codex 环境。
+Codex Driver 遵循[统一的执行准备与查询生命周期](driver-execution-lifecycle.md)。订阅与 API Key 模式均要求项目信任和三个必需受管 hooks 的当前授权。订阅模式使用绑定的 `CODEX_HOME`，API Key 模式使用工作区的 `.codex`。准备、复查与执行使用同一项目目录和有效的 Codex 环境。
 
 - `prepare_execution()` 在受管 hooks 就绪后，通过 Codex app-server 准备并确认授权。仅当工作区的 `.codex/hooks.json` 与 axcor 生成的内容完全一致，才允许按 Codex 返回的 key 和定义哈希补齐首次授权。配置通过 Codex 的版本化接口合并写入，保留其他项目和 hook 条目，写入后重新确认实际授权。
 - `query()` 每轮通过 `hooks/list` 只读复查。任何必需 hook 缺失、禁用或授权失效时，返回查询错误并阻止 Ask gate 和 `codex exec` 启动。已经确认过的必需授权缺失时，`prepare_execution()` 也报错，包括服务重启后再次恢复。

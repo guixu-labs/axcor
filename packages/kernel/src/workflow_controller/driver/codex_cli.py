@@ -22,6 +22,7 @@ import json
 import logging
 import os
 import re
+import sqlite3
 from collections import deque
 from datetime import UTC, datetime, timedelta
 from enum import Enum
@@ -43,6 +44,7 @@ from workflow_controller.driver.codex_catalog import (
     INVALID_MODEL_CATALOG_ERROR,
     validate_provider_catalog,
 )
+from workflow_controller.driver.codex_hook_trust import check_codex_hook_trust
 from workflow_controller.driver.codex_store import SubagentProgressMonitor
 from workflow_controller.driver.hooks import CodexHookConfigWriter
 from workflow_controller.driver.provider_env_builder import ProviderEnvBuilder
@@ -63,11 +65,6 @@ _KNOWN_SANDBOX_MODES = {"read-only", "workspace-write", "danger-full-access"}
 _STDERR_LINE_LOG_CHARS = 300
 _STDERR_TAIL_LINES = 20
 _STDERR_ERROR_TAIL_LINES = 20
-_STDERR_STATUS_PREFIXES = (
-    "Reading additional input from stdin...",
-    "[cpx-cli]",
-)
-
 _CODEX_SECRET_PREFIXES = (
     "ANTHROPIC_",
     "OPENCODE_",
@@ -81,10 +78,6 @@ _CODEX_INTERNAL_PROVIDER_FIELDS = {"model_catalog_path"}
 _CODEX_HOOK_ENV_KEYS = {
     "WORKFLOW_CONTROLLER_HOOK_SERVER_URL",
 }
-_HOOK_TRUST_WARNING_MARKERS = (
-    "--dangerously-bypass-hook-trust",
-    "Enabled hooks may run without review for this invocation.",
-)
 _RATE_LIMIT_ERROR_MARKERS = ("rate limit", "too many requests", "hit your usage limit")
 _OPENAI_RESPONSES_PROTOCOL_MARKERS = (
     "body.messages: field required",
@@ -283,7 +276,7 @@ class _CodexRun(NamedTuple):
     base_url: str
     model_catalog: Path | None
     proc_env: dict[str, str]
-    bypass_hook_trust: bool
+    managed_hooks: bool
     subscription: bool
 
 
@@ -294,6 +287,7 @@ class _HookTrustFailure(Enum):
     TIMED_OUT = "timed_out"
     UNSUPPORTED = "unsupported"
     UNTRUSTED = "untrusted"
+    PREPARATION_FAILED = "preparation_failed"
 
 
 def _validate_codex_run(opts: QueryOptions) -> _CodexRun:
@@ -323,53 +317,9 @@ def _validate_codex_run(opts: QueryOptions) -> _CodexRun:
         base_url,
         model_catalog,
         proc_env,
-        bool(hook_env) and not subscription,
+        bool(hook_env),
         subscription,
     )
-
-
-async def _send_app_server_request(
-    proc: asyncio.subprocess.Process, request: dict[str, Any]
-) -> dict[str, Any]:
-    """Send one JSONL request and read its matching app-server result."""
-    assert proc.stdin is not None and proc.stdout is not None
-    proc.stdin.write((json.dumps(request) + "\n").encode())
-    await proc.stdin.drain()
-    if "id" not in request:
-        return {}
-    while line := await proc.stdout.readline():
-        message = json.loads(line)
-        if isinstance(message, dict) and message.get("id") == request["id"]:
-            result = message.get("result")
-            if isinstance(result, dict):
-                return result
-            break
-    raise ValueError("Codex app-server did not return a result")
-
-
-def _has_trusted_project_hooks(result: dict[str, Any], cwd: Path) -> bool:
-    """Match enabled, trusted command hooks from the exact project file."""
-    from workflow_controller.driver.hooks import CodexHookConfigWriter
-
-    expected = {
-        (event[0].lower() + event[1:], hook["command"])
-        for event, groups in CodexHookConfigWriter.build_config()["hooks"].items()
-        for group in groups
-        for hook in group["hooks"]
-    }
-    source = str(cwd / ".codex" / "hooks.json")
-    for entry in result["data"]:
-        if entry["cwd"] == str(cwd):
-            trusted = {
-                (hook["eventName"], hook["command"])
-                for hook in entry["hooks"]
-                if hook["sourcePath"] == source
-                and hook["handlerType"] == "command"
-                and hook["enabled"] is True
-                and hook["trustStatus"] in ("trusted", "managed")
-            }
-            return not entry["errors"] and expected <= trusted
-    return False
 
 
 def _validated_codex_run(
@@ -443,7 +393,6 @@ def _prepare_codex_run(
         resume=driver.resume_ref,
         fork_session=driver.fork_session,
         config_overrides=config_overrides,
-        bypass_hook_trust=prepared.bypass_hook_trust,
         command_prefix=driver.command_prefix,
     )
 
@@ -511,44 +460,54 @@ class CodexCLIDriver(CLIDriverBase):
         self._codex_bin: str = codex_bin
         self._command_prefix: list[str] = command_prefix or []
 
-    async def validate_session_hooks(
+    async def prepare_execution(
         self,
-        project_dir: Path,
+        project_dir: Path | None,
         *,
-        provider_binding: SubscriptionBinding,
+        provider_binding: SubscriptionBinding | None,
         env: dict[str, str],
-        hooks: DriverHooks,
+        hooks: DriverHooks | None,
     ) -> None:
-        """Require Codex trust for the prepared project hooks before activation."""
+        """Prepare managed Codex hooks in the effective environment."""
         hook_env = _codex_hook_invocation(hooks)
         if not hook_env:
             return
+        if project_dir is None:
+            raise ValueError("Codex managed hooks require an explicit project directory")
         project = project_dir.resolve()
         proc_env = _codex_proc_env(env, str(project), provider_binding=provider_binding)
         proc_env.update(hook_env)
-        failure = await self._check_subscription_hook_trust(proc_env, project)
+        await self._ensure_hook_trust(proc_env, project, prepare=True)
+
+    async def _ensure_hook_trust(
+        self, env: dict[str, str], project: Path, *, prepare: bool
+    ) -> None:
+        """Report actionable permission or app-server failures to the caller."""
+        failure = await self._check_hook_trust(env, project, prepare=prepare)
         if failure is _HookTrustFailure.CLI_UNAVAILABLE:
             raise ValueError(
-                f"Could not run the Codex CLI ({self.codex_bin}) to verify project hook "
-                "trust. Install the Codex CLI or check the configured binary path."
+                f"Could not run the Codex CLI ({self.codex_bin}) to verify project hook trust. "
+                "Install the Codex CLI or check the configured binary path."
             )
         if failure is _HookTrustFailure.UNSUPPORTED:
             raise ValueError(
-                "The Codex CLI in the subscription CODEX_HOME does not support the "
-                "experimental hooks/list API. Upgrade the Codex CLI, then trust the "
-                "project and review its enabled hooks in /hooks."
+                "The Codex CLI does not support the experimental hooks/list API "
+                "or its required configuration interface. Upgrade the Codex CLI."
             )
         if failure is _HookTrustFailure.TIMED_OUT:
             raise ValueError(
                 f"The Codex CLI did not respond within {_HOOK_TRUST_TIMEOUT:g} seconds "
-                "while verifying project hook trust. This may be a slow start or a "
-                "transient hang; retry activation."
+                "while verifying project hook trust. Retry when Codex is responsive."
+            )
+        if failure is _HookTrustFailure.PREPARATION_FAILED:
+            raise ValueError(
+                "Could not prepare Codex project hook trust. Check the effective Codex "
+                "configuration and authorization history, then retry."
             )
         if failure is _HookTrustFailure.UNTRUSTED:
             raise ValueError(
-                "Could not verify Codex project hook trust. Use the subscription "
-                "CODEX_HOME with a Codex CLI supporting hooks/list, trust the project, "
-                "and review its enabled hooks in /hooks."
+                "Could not verify Codex project hook trust. Check for project distrust, "
+                "disabled hooks, or expired or removed authorization."
             )
 
     @property
@@ -677,6 +636,33 @@ class CodexCLIDriver(CLIDriverBase):
                     yield event
                 return
 
+            if prepared.managed_hooks:
+                trust_error = None
+                try:
+                    if not opts.cwd:
+                        raise ValueError(
+                            "Codex managed hooks require an explicit project directory"
+                        )
+                    await self._ensure_hook_trust(
+                        prepared.proc_env, Path(opts.cwd).resolve(), prepare=False
+                    )
+                except ValueError as exc:
+                    trust_error = str(exc)
+                if self._stop_event.is_set():
+                    yield Event.create(
+                        session_id=session_id,
+                        iteration=iteration,
+                        event_type=EventType.ITERATION_END,
+                        data={"reason": "proc_exit"},
+                    )
+                    return
+                if trust_error is not None:
+                    for event in error_end_events(
+                        trust_error, session_id=session_id, iteration=iteration, end_reason="error"
+                    ):
+                        yield event
+                    return
+
             gate = _create_codex_gate(opts, session_id)
             gate_events = await _start_codex_gate(gate, session_id, iteration)
             for event in gate_events:
@@ -693,8 +679,6 @@ class CodexCLIDriver(CLIDriverBase):
             if proc is None:
                 return
 
-            if prepared.bypass_hook_trust:
-                logger.warning("codex hook trust bypass enabled session=%s", session_id)
             self._proc = proc
             self._arm_cleanup(proc)
 
@@ -710,8 +694,8 @@ class CodexCLIDriver(CLIDriverBase):
             if gate is not None:
                 await gate.stop()
 
-    async def _check_subscription_hook_trust(
-        self, env: dict[str, str], project: Path
+    async def _check_hook_trust(
+        self, env: dict[str, str], project: Path, *, prepare: bool
     ) -> _HookTrustFailure | None:
         """Ask Codex to verify the project's hook trust; None = trusted."""
         try:
@@ -727,27 +711,15 @@ class CodexCLIDriver(CLIDriverBase):
         drain = asyncio.create_task(proc.stderr.read())
         try:
             async with asyncio.timeout(_HOOK_TRUST_TIMEOUT):
-                await _send_app_server_request(
-                    proc,
-                    {
-                        "id": 0,
-                        "method": "initialize",
-                        "params": {
-                            "clientInfo": {"name": "axcor", "version": "1"},
-                            "capabilities": {"experimentalApi": True},
-                        },
-                    },
+                trusted = await check_codex_hook_trust(
+                    proc, project, prepare_in=Path(env["CODEX_HOME"]) if prepare else None
                 )
-                await _send_app_server_request(proc, {"method": "initialized"})
-                result = await _send_app_server_request(
-                    proc, {"id": 1, "method": "hooks/list", "params": {"cwds": [str(project)]}}
-                )
-                if not _has_trusted_project_hooks(result, project):
-                    return _HookTrustFailure.UNTRUSTED
-                return None
+                return None if trusted else _HookTrustFailure.UNTRUSTED
         except TimeoutError:
             return _HookTrustFailure.TIMED_OUT
-        except (OSError, ValueError, TypeError, KeyError):
+        except (OSError, sqlite3.Error):
+            return _HookTrustFailure.PREPARATION_FAILED
+        except (ValueError, TypeError, KeyError):
             return _HookTrustFailure.UNSUPPORTED
         finally:
             kill_proc_group(proc)
@@ -978,12 +950,9 @@ def _build_args(
     resume: str | None,
     fork_session: bool = False,
     config_overrides: list[str] | None = None,
-    bypass_hook_trust: bool = False,
     command_prefix: list[str] | None = None,
 ) -> list[str]:
     args = [*(command_prefix or []), bin_path, "exec", "--json", "--skip-git-repo-check"]
-    if bypass_hook_trust:
-        args.append("--dangerously-bypass-hook-trust")
     if cwd:
         args.extend(["--cd", cwd])
     args.extend(config_overrides or [])
@@ -1039,11 +1008,6 @@ async def _drain_stderr(
         if is_stderr_error_line(line):
             error_tail.append(bounded_line)
             logger.error("codex stderr: %s", bounded_line)
-        elif all(marker in line for marker in _HOOK_TRUST_WARNING_MARKERS) or line.startswith(
-            _STDERR_STATUS_PREFIXES
-        ):
-            tail.append(bounded_line)
-            logger.debug("codex stderr: %s", bounded_line)
         else:
             tail.append(bounded_line)
             logger.debug("codex stderr: %s", bounded_line)
@@ -1253,10 +1217,6 @@ def _error_events(error: str, session_id: str, iteration: int) -> list[Event]:
 
     from workflow_controller.core.auth_rotator.signal import LimitSignal
     from workflow_controller.session.events import Event, EventType
-
-    if all(marker in error for marker in _HOOK_TRUST_WARNING_MARKERS):
-        logger.debug("codex hook trust warning: %s", error[:300])
-        return []
 
     lower_error = error.lower()
     if "convert_request_failed" in lower_error or lower_error.strip() == "not implemented":
