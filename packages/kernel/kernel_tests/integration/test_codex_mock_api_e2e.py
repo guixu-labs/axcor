@@ -21,7 +21,7 @@
 
 mock server 返回罐头 SSE 流模拟 OpenAI Responses API，不调用真实模型推理。
 
-codex 不在 PATH 时跳过；CI 由 ``codex-e2e`` job 安装固定版本的 codex 后运行本文件。
+codex 不在 PATH 时跳过；CI 由 ``backend`` job 安装固定版本的 codex 后在全量 pytest 中运行本文件。
 """
 
 from __future__ import annotations
