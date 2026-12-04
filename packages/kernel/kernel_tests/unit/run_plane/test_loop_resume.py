@@ -99,7 +99,10 @@ class FakeSession:
     async def wait_if_paused(self) -> None:
         pass
 
-    async def poll_manual_prompt(self) -> None:
+    async def poll_manual_prompt(self) -> str | None:
+        return None
+
+    async def poll_feedback_prompt(self) -> str | None:
         return None
 
     def start_active(self) -> None:
