@@ -69,7 +69,7 @@ class Driver(ABC):
     def __init__(self, *, permission_mode: str = "bypassPermissions") -> None:
         self._permission_mode = permission_mode
         self._prepared_execution: (
-            tuple[Path | None, SubscriptionBinding | None, int, bool] | None
+            tuple[Path | None, SubscriptionBinding | None, int, str | None, bool] | None
         ) = None
 
     def prepare_model_and_env(
@@ -117,9 +117,8 @@ class Driver(ABC):
     ) -> AsyncIterator[Event]:
         """Run the agent and stream Event objects.
 
-        ``hooks`` lets in-process runtimes (SDK/opencode) route tool-use / stop
-        interception to the reviewer; the CLI runtime ignores it (it uses the
-        HTTP hook server configured via .claude/settings.json).
+        ``hooks`` supplies runtime callbacks and managed hook validation, including
+        the HTTP hook configuration required by CLI runtimes.
         Drivers must reject a subscription binding unless they support it.
         """
         ...
@@ -137,7 +136,8 @@ class Driver(ABC):
             project,
             binding,
             hash(tuple(sorted((os.environ | env).items()))),
-            hooks is not None,
+            hooks.hook_server_base_url if hooks else None,
+            hooks is not None and hooks.runtime_hook_config_valid is not None,
         )
         if scope != self._prepared_execution:
             try:

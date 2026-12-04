@@ -1006,6 +1006,7 @@ async def test_claude_preparation_preserves_denied_or_invalid_configuration(
 async def test_prepared_claude_workspace_cannot_be_retrusted_after_revocation(
     tmp_path, monkeypatch
 ):
+    """Both plain queries and new preparation reject removed workspace trust."""
     # query() 会合并 os.environ，需剔除外部 CLAUDE_CONFIG_DIR 以免信任写入逃逸出隔离的 home
     monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
     home = tmp_path / "home"
@@ -1016,6 +1017,7 @@ async def test_prepared_claude_workspace_cannot_be_retrusted_after_revocation(
     settings.write_text('{"permissions": {"allow": ["Read"]}}')
 
     async def fake_spawn(*args, **kwargs):
+        """Observe the trust written before attempting to launch Claude."""
         data = json.loads(cfg.read_text())
         assert data["projects"][str(tmp_path.resolve())]["hasTrustDialogAccepted"] is True
         raise FileNotFoundError("fake")

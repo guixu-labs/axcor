@@ -934,12 +934,14 @@ class Orchestrator:
         if session is None:
             raise ValueError(f"session {session_id} 不在池内，无法续跑")
         await self.stop_session(session_id)
-        await self.pool.resume(session_id)
-        session.settle_active()
-        session.active_seconds = 0.0
-        if prompt:
-            await self.pool.inject_prompt(session_id, prompt)
-        await self.resume_session(session_id)
+
+        async def resume_with_prompt() -> None:
+            """Start a new execution segment after runtime preparation succeeds."""
+            await self.pool.resume(session_id)
+            if prompt:
+                await self.pool.inject_prompt(session_id, prompt)
+
+        await self._activate_session(session, prepare=resume_with_prompt)
 
     # ── prompt overlay registry — delegates to OverlayRegistry ─────────
     # (opencode-only; SDK/CLI get empty via DriverHooks.get_overlays.)
@@ -1238,11 +1240,16 @@ class Orchestrator:
         """
         # Materialize configuration defaults before the runtime starts so
         # global provider/reviewer changes cannot affect this session later.
-        await self._ensure_session_snapshots(session, fresh=fresh)
-        binding = await self._validate_session_provider_bindings(session, fresh=fresh)
+        original_config = session.config.model_copy(deep=True)
+        original_native_id = session.native_session_id
+        config = original_config.model_copy(deep=True)
+        snapshots_changed = self._fill_session_snapshots(config, fresh=fresh)
+        binding = await self._validate_session_provider_bindings(
+            config, original_native_id, fresh=fresh
+        )
         subscription_home = str(binding.home) if binding is not None else None
-        project_dir = Path(session.config.cwd)
-        driver = self._refresh_runtime_hooks(session.config.runtime, project_dir)
+        project_dir = Path(config.cwd)
+        driver = self._refresh_runtime_hooks(config.runtime, project_dir)
         # 状态迁移事件接线：钩子随激活安装，session 终身有效（去激活后仍可发射）
         session.set_state_change_hook(self._schedule_session_state_event)
         session.set_outcome_emitter(self._emit_session_outcome_event)
@@ -1261,12 +1268,20 @@ class Orchestrator:
         )
 
         # Runtime preparation may spawn a process and must not hold the global lock.
-        await session.prepare_execution(driver, binding)
+        await session.prepare_execution(driver, binding, config)
 
         async with self._runtime_lock:
             existing = self._loop_tasks.get(session.id)
             if existing is not None and not existing.done():
                 return
+            if session.config != original_config or session.native_session_id != original_native_id:
+                raise ValueError(
+                    "Session execution context changed during preparation. Retry activation."
+                )
+            if snapshots_changed:
+                session.config.provider_index = config.provider_index
+                session.config.model = config.model
+                session.config.reviewer = config.reviewer
             if prepare is not None:
                 await prepare()
             if fresh:
@@ -1275,6 +1290,8 @@ class Orchestrator:
                 session.config.codex_subscription_home = subscription_home
                 if subscription_home:
                     session.config.runtime = "codex_cli"
+                snapshots_changed = True
+            if snapshots_changed:
                 await self.pool.persist(session)
             await self._ensure_session_reviewer(session)
             loop = self._new_loop(session.id)
@@ -1402,32 +1419,37 @@ class Orchestrator:
         await self.pool.persist(session)
 
     async def _ensure_session_snapshots(self, session: Session, *, fresh: bool = False) -> None:
+        if self._fill_session_snapshots(session.config, fresh=fresh):
+            await self.pool.persist(session)
+
+    def _fill_session_snapshots(self, config: SessionConfig, *, fresh: bool) -> bool:
+        """Resolve default provider and reviewer configuration without persisting it."""
         from workflow_controller.driver.factory import resolve_runtime
 
         changed = False
-        runtime = resolve_runtime(session.config.runtime or self.config.runtime)
-        if not fresh and session.config.codex_subscription_home and runtime != "codex_cli":
+        runtime = resolve_runtime(config.runtime or self.config.runtime)
+        if not fresh and config.codex_subscription_home and runtime != "codex_cli":
             raise ValueError("Codex subscription session requires the Codex CLI runtime")
         if (
-            session.config.provider_index is None
+            config.provider_index is None
             and self.auth_rotator is not None
             and runtime != "codex_cli"
         ):
-            session.config.provider_index = self.auth_rotator.get_default_provider_index(
+            config.provider_index = self.auth_rotator.get_default_provider_index(
                 runtime,
             )
-            if session.config.provider_index is not None and not session.config.model:
-                provider = self.auth_rotator.get_provider(session.config.provider_index)
-                session.config.model = provider.model
+            if config.provider_index is not None and not config.model:
+                provider = self.auth_rotator.get_provider(config.provider_index)
+                config.model = provider.model
             changed = True
-        if session.config.reviewer is None:
+        if config.reviewer is None:
             rc = self.config.reviewer
             reviewer_provider = (
                 self.auth_rotator.get_default_provider_index(capability="reviewer")
                 if self.auth_rotator is not None
                 else None
             )
-            session.config.reviewer = SessionReviewerConfig(
+            config.reviewer = SessionReviewerConfig(
                 enabled=rc.enabled,
                 mode=self._reviewer_mode,
                 model=rc.model,
@@ -1436,77 +1458,71 @@ class Orchestrator:
                 thinking_mode=rc.thinking_mode,
                 thinking_budget_tokens=rc.thinking_budget_tokens,
                 max_tokens=rc.max_tokens,
-                task_goal=str((session.config.criteria or {}).get("task_goal") or rc.task_goal),
+                task_goal=str((config.criteria or {}).get("task_goal") or rc.task_goal),
             )
             changed = True
-        elif session.config.reviewer.provider_index is None and self.auth_rotator is not None:
-            session.config.reviewer.provider_index = self.auth_rotator.get_default_provider_index(
+        elif config.reviewer.provider_index is None and self.auth_rotator is not None:
+            config.reviewer.provider_index = self.auth_rotator.get_default_provider_index(
                 capability="reviewer"
             )
-            if (
-                session.config.reviewer.provider_index is not None
-                and not session.config.reviewer.model
-            ):
+            if config.reviewer.provider_index is not None and not config.reviewer.model:
                 provider = self.auth_rotator.get_provider(
-                    session.config.reviewer.provider_index,
+                    config.reviewer.provider_index,
                 )
-                session.config.reviewer.model = provider.model or ""
+                config.reviewer.model = provider.model or ""
             changed = True
-        if changed:
-            await self.pool.persist(session)
+        return changed
 
     async def _validate_session_provider_bindings(
-        self, session: Session, *, fresh: bool = False
+        self, config: SessionConfig, native_session_id: str | None, *, fresh: bool = False
     ) -> SubscriptionBinding | None:
         """Validate the provider bindings and return the selected subscription."""
         from workflow_controller.driver.factory import resolve_runtime
 
-        runtime = resolve_runtime(session.config.runtime or self.config.runtime)
-        if session.config.provider_index is None and runtime == "codex_cli":
+        runtime = resolve_runtime(config.runtime or self.config.runtime)
+        if config.provider_index is None and runtime == "codex_cli":
             raise ValueError(f"worker runtime {runtime} requires a provider")
         rotator = self.auth_rotator
         if rotator is None:
-            if not fresh and session.config.codex_subscription_home:
+            if not fresh and config.codex_subscription_home:
                 raise ValueError("Codex subscription requires an auth rotator")
             return None
         binding = None
-        if session.config.provider_index is None:
+        if config.provider_index is None:
             if rotator.get_provider_count() > 0:
                 raise ValueError(f"no provider matches worker runtime {runtime}")
         else:
             if runtime == "codex_cli":
-                if not 0 <= session.config.provider_index < rotator.get_provider_count():
-                    raise ValueError(
-                        f"invalid Codex provider index: {session.config.provider_index}"
-                    )
+                if not 0 <= config.provider_index < rotator.get_provider_count():
+                    raise ValueError(f"invalid Codex provider index: {config.provider_index}")
                 binding = rotator.resolve_provider_binding(
-                    session.config.provider_index,
-                    recorded_home=None if fresh else session.config.codex_subscription_home,
+                    config.provider_index,
+                    recorded_home=None if fresh else config.codex_subscription_home,
                 )
                 subscription_home = str(binding.home) if binding is not None else None
                 if (
                     not fresh
-                    and (session.native_session_id or session.config.codex_subscription_home)
-                    and session.config.codex_subscription_home != subscription_home
+                    and (native_session_id or config.codex_subscription_home)
+                    and config.codex_subscription_home != subscription_home
                 ):
                     raise ValueError(
                         "Codex session belongs to a different authentication configuration"
                     )
-                if subscription_home and session.config.cli_wrapper:
+                if subscription_home and config.cli_wrapper:
                     raise ValueError("Codex ChatGPT subscription does not support CLI wrappers")
             await rotator.ensure_provider_capability(
-                session.config.provider_index,
+                config.provider_index,
                 "worker",
                 runtime=runtime,
-                cwd=session.config.cwd or None,
+                cwd=config.cwd or None,
                 provider_binding=binding,
             )
-        reviewer = session.config.reviewer
+        reviewer = config.reviewer
         if reviewer is not None and reviewer.enabled and reviewer.provider_index is not None:
             await rotator.ensure_provider_capability(
                 reviewer.provider_index,
                 "reviewer",
-                cwd=session.config.cwd or None,
+                cwd=config.cwd or None,
             )
         return binding
 

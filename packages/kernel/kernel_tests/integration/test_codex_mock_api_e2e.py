@@ -36,17 +36,25 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from workflow_controller.config.settings import SessionConfig
+from workflow_controller.config.settings import (
+    AppConfig,
+    HookServerConfig,
+    ReviewerConfig,
+    SessionConfig,
+)
 from workflow_controller.core.auth_rotator import AuthRotator
 from workflow_controller.core.auth_rotator.persistence import (
     AuthProvider,
     AuthProviderType,
     KeyStatus,
 )
+from workflow_controller.core.loop import SingleLoopEngine
+from workflow_controller.core.orchestrator import Orchestrator
 from workflow_controller.driver.codex_cli import CodexCLIDriver
 from workflow_controller.driver.hooks import CodexHookConfigWriter, DriverHooks
 from workflow_controller.driver.protocol import SubscriptionBinding
-from workflow_controller.session.session import Session
+from workflow_controller.hooks.server import HookServer
+from workflow_controller.session.session import Session, SessionState
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -426,6 +434,11 @@ async def test_codex_rejects_revoked_stop_on_query_and_preparation(
         direct = CodexCLIDriver()
         execute = AsyncMock(return_value=(None, []))
         monkeypatch.setattr(direct, "_spawn_codex_proc", execute)
+        plain_options = {**options, "hooks": DriverHooks(session_id="worker")}
+        initial = [event async for event in direct.prepare_and_query("hello", **plain_options)]
+        assert all(event.event_type.value != "error" for event in initial)
+        execute.assert_awaited_once()
+        execute.reset_mock()
         initial = [event async for event in direct.prepare_and_query("hello", **options)]
         assert all(event.event_type.value != "error" for event in initial)
         execute.assert_awaited_once()
@@ -457,3 +470,63 @@ async def test_codex_rejects_revoked_stop_on_query_and_preparation(
                 project, env=env, hooks=hooks, provider_binding=binding
             )
         assert config.read_text() == revoked
+
+
+@requires_real_codex
+@pytest.mark.e2e
+@pytest.mark.asyncio
+async def test_restored_session_rejects_revoked_codex_hook(tmp_path, monkeypatch):
+    """Restore a persisted worker through a new orchestrator after revoking Stop."""
+    home = tmp_path / "codex-home"
+    monkeypatch.setenv("CODEX_HOME", str(home))
+    monkeypatch.setattr(HookServer, "start", AsyncMock())
+    monkeypatch.setattr(SingleLoopEngine, "run", AsyncMock())
+    rotator = AuthRotator(tmp_path / "auth_state.json", tmp_path / ".env", runtime="codex_cli")
+    rotator.set_keys(
+        [{"type": "chatgpt_subscription", "runtime": "codex_cli", "model": "gpt-test"}]
+    )
+    monkeypatch.setattr(rotator, "ensure_provider_capability", AsyncMock())
+    config = AppConfig(
+        project_dir=str(tmp_path),
+        runtime="codex_cli",
+        hook_server=HookServerConfig(enabled=True),
+        reviewer=ReviewerConfig(enabled=False),
+    )
+    original = Orchestrator(config, auth_rotator=rotator)
+    await original.start()
+    try:
+        session = await original.start_session_with_config(
+            SessionConfig(
+                name="worker",
+                cwd=str(tmp_path),
+                runtime="codex_cli",
+                provider_index=0,
+            )
+        )
+        await original.stop_session(session.id)
+    finally:
+        await original.shutdown()
+
+    settings_path = home / "config.toml"
+    settings = settings_path.read_text()
+    stop_hash = next(
+        entry["trusted_hash"]
+        for key, entry in tomllib.loads(settings)["hooks"]["state"].items()
+        if ":stop:" in key
+    )
+    revoked = settings.replace(f'trusted_hash = "{stop_hash}"', "")
+    settings_path.write_text(revoked)
+
+    restarted = Orchestrator(config, auth_rotator=rotator)
+    await restarted.start()
+    try:
+        restored = restarted.pool.get(session.id)
+        assert restored is not None and restored is not session
+        original_state = restored.state
+        with pytest.raises(ValueError, match="hook trust"):
+            await restarted.resume_session(session.id)
+        assert restored.state is original_state
+        assert restored.state is not SessionState.RUNNING
+        assert settings_path.read_text() == revoked
+    finally:
+        await restarted.shutdown()
