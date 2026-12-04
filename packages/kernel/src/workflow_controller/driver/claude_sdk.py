@@ -414,7 +414,10 @@ def _sdk_system_events(
 
     # 初始化消息建立会话映射；task 消息只是子代理进度，不能作为 query 边界。
     data = {"type": "system", "subtype": subtype, **dict(getattr(msg, "data", {}) or {})}
-    sid = getattr(msg, "session_id", None)
+    # init 帧的原生会话标识随 data 下发，消息本身不带该属性
+    sid = getattr(msg, "session_id", None) or (
+        data.get("session_id") if subtype == "init" else None
+    )
     if sid:
         data["session_id"] = sid
     if sid and not subtype.startswith("task_"):
