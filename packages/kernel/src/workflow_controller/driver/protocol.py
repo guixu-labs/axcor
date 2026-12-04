@@ -20,7 +20,7 @@ import os
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from workflow_controller.driver.provider_env_builder import DEFAULT_PROVIDER_ENV_BUILDER
 
@@ -123,41 +123,72 @@ class Driver(ABC):
         """
         ...
 
-    async def prepare_and_query(self, prompt: str, **options: Any) -> AsyncIterator[Event]:
+    async def prepare_and_query(
+        self,
+        prompt: str,
+        *,
+        iteration: int = 1,
+        session_id: str = "",
+        model: str = "",
+        cwd: str | None = None,
+        max_turns: int | None = None,
+        allowed_tools: list[str] | None = None,
+        disallowed_tools: list[str] | None = None,
+        permission_mode: str = "",
+        env: dict[str, str] | None = None,
+        provider_binding: SubscriptionBinding | None = None,
+        hooks: DriverHooks | None = None,
+        system_prompt: str = "",
+        agent_name: str = "",
+    ) -> AsyncIterator[Event]:
         """Prepare this execution context once, then use the ordinary query path."""
         from workflow_controller.session.events import Event, EventType
 
-        cwd = options.get("cwd")
         project = Path(cwd).expanduser().resolve() if cwd else None
-        env = options.get("env") or {}
-        binding = options.get("provider_binding")
-        hooks = options.get("hooks")
+        preparation_env = env or {}
         scope = (
             project,
-            binding,
-            hash(tuple(sorted((os.environ | env).items()))),
+            provider_binding,
+            hash(tuple(sorted((os.environ | preparation_env).items()))),
             hooks.hook_server_base_url if hooks else None,
             hooks is not None and hooks.runtime_hook_config_valid is not None,
         )
         if scope != self._prepared_execution:
             try:
                 await self.prepare_execution(
-                    project, provider_binding=binding, env=env, hooks=hooks
+                    project, provider_binding=provider_binding, env=preparation_env, hooks=hooks
                 )
             except ValueError as exc:
-                event_context = {
-                    "session_id": options.get("session_id", ""),
-                    "iteration": options.get("iteration", 1),
-                }
                 yield Event.create(
-                    **event_context, event_type=EventType.ERROR, data={"error": str(exc)}
+                    session_id=session_id,
+                    iteration=iteration,
+                    event_type=EventType.ERROR,
+                    data={"error": str(exc)},
                 )
                 yield Event.create(
-                    **event_context, event_type=EventType.ITERATION_END, data={"reason": "error"}
+                    session_id=session_id,
+                    iteration=iteration,
+                    event_type=EventType.ITERATION_END,
+                    data={"reason": "error"},
                 )
                 return
             self._prepared_execution = scope
-        async for event in self.query(prompt, **options):
+        async for event in self.query(
+            prompt,
+            iteration=iteration,
+            session_id=session_id,
+            model=model,
+            cwd=cwd,
+            max_turns=max_turns,
+            allowed_tools=allowed_tools,
+            disallowed_tools=disallowed_tools,
+            permission_mode=permission_mode,
+            env=env,
+            provider_binding=provider_binding,
+            hooks=hooks,
+            system_prompt=system_prompt,
+            agent_name=agent_name,
+        ):
             yield event
 
     def query_for_evaluation(
