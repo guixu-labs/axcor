@@ -159,6 +159,7 @@ async def test_codex_subscription_session_resumes_with_same_home(tmp_path, monke
         api_keys=[{"type": "chatgpt_subscription", "runtime": "codex_cli", "model": "gpt-test"}],
     ).save(tmp_path / "settings.conf")
     home = str(tmp_path.resolve() / "codex-subscription")
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "new-default"))
     session = _codex_worker_session(tmp_path)
     session.config.codex_subscription_home = home
     session.config.env_overrides = {

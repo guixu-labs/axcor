@@ -70,6 +70,8 @@ async def boot(
 
 内核（core / api / session / store / plugin SDK / driver / event / hooks / watchdog / config / headless）可以在不装配控制台的情况下启动和运行：Headless 与 API 模式只经 `boot()` + CoreAPI 完成 Run 的创建、观察、控制与崩溃恢复。headless 验收在干净子进程内覆盖 Run 的完成、失败与崩溃恢复路径，并以 meta-path 导入守卫阻断 `workflow_controller.web` 与 `workflow_controller.api.http` 的任何导入，锁定「没有 HTTP 路由层也能运行内核」的验收结果；内核 CLI 的导入链（含 `--help` 与子命令选项解析）由同一守卫验证不加载这两个包。
 
+`workflow-controller --version` 由内核 CLI 的顶层 Click 命令处理，从已安装的 `workflow-controller-kernel` 发行包元数据读取版本，输出 `workflow-controller, version <版本号>` 后退出，无需运行子命令或启动服务。内核版本与 axcor 发布标签使用同一个版本号，见[发布流程](release-process.md)。
+
 ### 内核 HTTP 表现（`api/http`）
 
 只依赖 `CoreAPI` 的 HTTP 路由下沉到内核包 `workflow_controller.api.http`，内核仅安装自身即可独立接收控制类请求（`workflow-controller serve`）。判定规则：处理器只需要 `CoreAPI` 的进内核；需要领域包、Insight 或浏览器页面资源的留控制台。
@@ -138,6 +140,12 @@ Import Linter 对当前无违规的边界实施零容忍检查：`plugin` SDK �
 GitHub Actions 的 `forbidden-word-check` job 与 `backend` 并行并独立报告结果。它拉取完整 Git 历史，通过 `scripts/check_ai_words.py --pr` 扫描 base 与 head 的共同祖先到 head 之间的最终差异。PR 使用自身的 base 和 head，合并队列使用 `merge_group` 的 base 和 head，发布流程调用 CI 时使用推送前后的提交。base/head 为全零（如新建分支推送）或 base/head 提交不可获取时，job 以带指引的 `::error` 失败，不静默放行。
 
 拆分后 `backend` 不再承载词检拦截，仓库分支保护（含合并队列的检查清单）必须把 `forbidden-word-check` 登记为必需检查，否则合并前不再强制词检。发布流程中词检失败发生在 `version` job 推送标签之后，会留下已有标签但没有 Release 的中间态；恢复方式与发布流程中其他 CI 检查失败相同（继续向前 bump 版本重发）。
+
+### CI 真实 codex 二进制用例
+
+GitHub Actions 的 `codex-e2e` job 运行 `packages/kernel/kernel_tests/integration/test_codex_mock_api_e2e.py`：spawn 真实 `codex` 二进制，只在 HTTP 层由进程内 mock Responses API 应答，不调用真实模型。runner 镜像不预装 codex，而这两个用例在 `codex` 不在 PATH 时跳过而不是失败，留在 `backend` 里等于永远不执行，所以单独成 job：`npm install -g @openai/codex@<固定版本>` 安装后先执行 `codex --version` 确认前置条件，再运行该文件。codex 不装进 `backend`，避免改变其他按 PATH 探测 CLI 的用例行为。codex 固定版本与用例断言由该 job 共同维护：升级版本后若 codex 行为变化，job 失败而不是静默跳过。
+
+新增 job 后，仓库分支保护（含合并队列的检查清单）必须把 `codex-e2e` 登记为必需检查，否则合并前不强制运行。
 
 ## Session 生命周期
 

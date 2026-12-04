@@ -2442,8 +2442,16 @@ async def test_probed_kind_failure_is_not_cached(
     assert calls["probe_http"] == 4
 
 
-async def test_codex_subscription_saves_worker_only_and_reloads(tmp_path, monkeypatch):
-    """The keyless provider survives reload and uses its service-local login."""
+@pytest.mark.parametrize("configured_home", [None, "~/custom-codex"])
+async def test_codex_subscription_saves_worker_only_and_reloads(
+    tmp_path, monkeypatch, configured_home
+):
+    """The keyless provider survives reload and uses the daemon user's Codex login."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    if configured_home is None:
+        monkeypatch.delenv("CODEX_HOME", raising=False)
+    else:
+        monkeypatch.setenv("CODEX_HOME", configured_home)
     captured = {}
     driver = _CodexProbeDriver(captured)
 
@@ -2469,7 +2477,7 @@ async def test_codex_subscription_saves_worker_only_and_reloads(tmp_path, monkey
     assert reloaded.get_available_count() == 1
     assert reloaded.get_available_count(provider_type="api_key") == 0
     assert reloaded.get_available_count(provider_type="chatgpt_subscription") == 1
-    home = tmp_path.resolve() / "codex-subscription"
+    home = tmp_path / (".codex" if configured_home is None else "custom-codex")
     expected = {
         "ANTHROPIC_MODEL": "gpt-test",
     }
@@ -2493,6 +2501,41 @@ async def test_codex_subscription_saves_worker_only_and_reloads(tmp_path, monkey
 
     assert reloaded.delete_provider(0)
     assert reloaded.get_provider_count() == 0
+
+
+async def test_codex_subscription_validates_recorded_home_independently(tmp_path, monkeypatch):
+    """A legacy session can resume after the daemon changes its default login directory."""
+    captured = {}
+    driver = _CodexProbeDriver(captured)
+    monkeypatch.setattr("workflow_controller.driver.factory.create_driver", lambda *a, **kw: driver)
+    recorded_home = tmp_path / "codex-subscription"
+    monkeypatch.setenv("CODEX_HOME", str(recorded_home))
+    rotator = _codex_rotator(tmp_path)
+    await rotator.set_keys_validated(
+        [{"type": "chatgpt_subscription", "runtime": "codex_cli", "model": "gpt-test"}]
+    )
+    legacy_validation = rotator.get_provider(0).worker_validation
+
+    default_home = tmp_path / "shared-codex"
+    monkeypatch.setenv("CODEX_HOME", str(default_home))
+    rotator = _codex_rotator(tmp_path)
+    await rotator.ensure_provider_capability(0, "worker", runtime="codex_cli")
+    assert captured["query"]["provider_binding"] == SubscriptionBinding(default_home)
+    default_validation = rotator.get_provider(0).worker_validation
+    assert default_validation.fingerprint != legacy_validation.fingerprint
+
+    rotator.invalidate_provider_capability(0, "worker", "Default login unavailable")
+    binding = rotator.resolve_provider_binding(0, recorded_home=str(recorded_home))
+    assert binding == SubscriptionBinding(recorded_home)
+    await rotator.ensure_provider_capability(
+        0, "worker", runtime="codex_cli", provider_binding=binding
+    )
+    assert captured["query"]["provider_binding"] == binding
+    assert rotator.get_provider(0).worker_validation.status == ValidationStatus.INVALID
+    assert rotator.resolve_available_provider(0, "codex_cli") is None
+    assert rotator.resolve_available_provider(0, "codex_cli", recorded_home=str(recorded_home)) == 0
+    rotator.rotate_bound_provider(0, scope="weekly", runtime="codex_cli")
+    assert rotator.resolve_available_provider(0, "codex_cli", recorded_home=str(recorded_home)) == 0
 
 
 def test_codex_subscription_and_api_provider_do_not_replace_each_other(tmp_path):

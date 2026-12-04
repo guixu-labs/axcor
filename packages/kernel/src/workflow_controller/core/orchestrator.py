@@ -1486,7 +1486,10 @@ class Orchestrator:
                     raise ValueError(
                         f"invalid Codex provider index: {session.config.provider_index}"
                     )
-                binding = rotator.resolve_provider_binding(session.config.provider_index)
+                binding = rotator.resolve_provider_binding(
+                    session.config.provider_index,
+                    recorded_home=None if fresh else session.config.codex_subscription_home,
+                )
                 subscription_home = str(binding.home) if binding is not None else None
                 if (
                     not fresh
@@ -1503,6 +1506,7 @@ class Orchestrator:
                 "worker",
                 runtime=runtime,
                 cwd=session.config.cwd or None,
+                provider_binding=binding,
             )
         reviewer = session.config.reviewer
         if reviewer is not None and reviewer.enabled and reviewer.provider_index is not None:
@@ -1611,12 +1615,18 @@ class Orchestrator:
             return False
         scope, reset_at, error_source = self._limit_rotation_args(event)
         rotator = self.auth_rotator
-        binding = rotator.resolve_provider_binding(session.config.provider_index)
+        binding = rotator.resolve_provider_binding(
+            session.config.provider_index,
+            recorded_home=session.config.codex_subscription_home,
+        )
         binding_changed = (str(binding.home) if binding is not None else None) != (
             session.config.codex_subscription_home
         )
+        uses_default_binding = binding is None or binding == rotator.resolve_provider_binding(
+            session.config.provider_index
+        )
         replacement = None
-        if not binding_changed:
+        if not binding_changed and uses_default_binding:
             replacement = rotator.rotate_bound_provider(
                 session.config.provider_index,
                 scope=scope,

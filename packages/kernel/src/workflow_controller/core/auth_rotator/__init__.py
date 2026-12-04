@@ -95,6 +95,9 @@ class AuthRotator:
         self._state_store = AuthStateStore(state_path)
         self._key_store = APIKeyStore(env_path)
         self._config_dir = state_path.parent
+        self._subscription_home = (
+            Path(os.environ.get("CODEX_HOME") or "~/.codex").expanduser().absolute()
+        )
 
         self._quota_warning_callbacks: list[Callable[..., None]] = []
         self._loop_engine_hook: Callable[[], None] | None = None
@@ -329,16 +332,21 @@ class AuthRotator:
             return out
         return self._build_api_env(out, provider)
 
-    def resolve_provider_binding(self, provider_index: int | None) -> SubscriptionBinding | None:
+    def resolve_provider_binding(
+        self, provider_index: int | None, *, recorded_home: str | None = None
+    ) -> SubscriptionBinding | None:
         """Resolve a typed subscription binding only for an explicitly selected slot."""
         if provider_index is None or not 0 <= provider_index < len(self._providers):
             return None
-        return self._build_subscription_binding(self._providers[provider_index])
+        binding = self._build_subscription_binding(self._providers[provider_index])
+        if binding is not None and recorded_home:
+            return SubscriptionBinding(Path(recorded_home))
+        return binding
 
     def _build_subscription_binding(self, provider: AuthProvider) -> SubscriptionBinding | None:
         """Construct the local login binding used by queries and candidate probes."""
         if provider.provider_type == AuthProviderType.CHATGPT_SUBSCRIPTION:
-            return SubscriptionBinding(self._config_dir.resolve() / "codex-subscription")
+            return SubscriptionBinding(self._subscription_home)
         return None
 
     def get_provider(self, provider_index: int | None = None) -> AuthProvider:
@@ -432,11 +440,13 @@ class AuthRotator:
         provider_index: int,
         runtime: str | None = None,
         capability: str = "worker",
+        *,
+        recorded_home: str | None = None,
     ) -> int | None:
         """Return the binding when usable, otherwise select an available replacement."""
         if 0 <= provider_index < len(self._providers):
             provider = self._providers[provider_index]
-            if self._provider_usable(provider, runtime, capability):
+            if self._provider_usable(provider, runtime, capability, recorded_home=recorded_home):
                 return provider_index
         replacement = self.find_alternative_provider(provider_index, runtime, capability)
         if replacement is not None and self._active_index == provider_index:
@@ -772,6 +782,7 @@ class AuthRotator:
         *,
         runtime: str | None = None,
         cwd: str | None = None,
+        provider_binding: SubscriptionBinding | None = None,
     ) -> None:
         provider = self.get_provider(provider_index)
         if (
@@ -783,8 +794,25 @@ class AuthRotator:
             raise ValueError(
                 f"provider {provider_index} is bound to {provider.runtime or self._runtime}, not {runtime}"
             )
-        result = await self.validate_provider(provider_index, cwd=cwd)
-        validation = result["worker" if capability == "worker" else "reviewer"]
+        default_binding = self.resolve_provider_binding(provider_index)
+        if provider_binding is not None and provider_binding != default_binding:
+            if default_binding is None:
+                raise ValueError(
+                    "Codex session belongs to a different authentication configuration"
+                )
+            # A probe for a recorded home must not update the default home's validation.
+            fingerprint = self._provider_fingerprint(provider, provider_binding=provider_binding)
+            probe = await self._probe_worker(provider, cwd=cwd, provider_binding=provider_binding)
+            if self.resolve_provider_binding(provider_index) != default_binding or (
+                self.get_provider(provider_index) is not provider
+                or self._provider_fingerprint(provider, provider_binding=provider_binding)
+                != fingerprint
+            ):
+                raise ValueError(f"provider {provider_index} changed during validation")
+            validation = probe.to_dict()
+        else:
+            result = await self.validate_provider(provider_index, cwd=cwd)
+            validation = result["worker" if capability == "worker" else "reviewer"]
         if validation.get("status") != ValidationStatus.VALID.value:
             error = validation.get("error") or f"{capability} validation failed"
             raise ValueError(f"provider {provider_index} {capability} validation failed: {error}")
@@ -1308,8 +1336,10 @@ class AuthRotator:
         provider: AuthProvider,
         *,
         cwd: str | None = None,
+        provider_binding: SubscriptionBinding | None = None,
     ) -> ProviderValidation:
-        fingerprint = self._provider_fingerprint(provider)
+        binding = provider_binding or self._build_subscription_binding(provider)
+        fingerprint = self._provider_fingerprint(provider, provider_binding=binding)
         capability = f"worker/{provider.runtime or self._runtime}"
         checked_at = datetime.now(tz=UTC)
         # driver/error/saw_success 经 dict 传出：超时取消协程后宿主仍能拿到
@@ -1318,14 +1348,16 @@ class AuthRotator:
 
         try:
             if cwd:
-                await asyncio.wait_for(self._consume_worker_probe(provider, cwd, state), timeout=45)
+                await asyncio.wait_for(
+                    self._consume_worker_probe(provider, cwd, state, binding), timeout=45
+                )
             else:
                 with tempfile.TemporaryDirectory(
                     prefix="workflow-controller-provider-probe-",
                     ignore_cleanup_errors=True,
                 ) as tmp:
                     await asyncio.wait_for(
-                        self._consume_worker_probe(provider, tmp, state), timeout=45
+                        self._consume_worker_probe(provider, tmp, state, binding), timeout=45
                     )
         except TimeoutError:
             state["error"] = "worker validation timed out after 45s"
@@ -1355,6 +1387,7 @@ class AuthRotator:
         provider: AuthProvider,
         probe_cwd: str,
         state: dict[str, Any],
+        binding: SubscriptionBinding | None,
     ) -> None:
         """执行一次 worker 探测查询；进度经 state 传出（超时取消后宿主仍可见）。"""
         from workflow_controller.driver.factory import create_driver
@@ -1368,7 +1401,6 @@ class AuthRotator:
             host_env={},
             for_provider_probe=True,
         )
-        binding = self._build_subscription_binding(provider)
         async for event in driver.query_for_worker_probe(
             "Reply with exactly OK. Do not use tools.",
             model=model,
@@ -1463,6 +1495,7 @@ class AuthRotator:
         provider: AuthProvider,
         *,
         include_kind: bool = True,
+        provider_binding: SubscriptionBinding | None = None,
     ) -> str:
         # provider_kind 决定 opencode 实际加载的 ai-sdk 包（npm/provider 行为
         # 不同），必须入指纹：显式改 kind 不能命中旧 VALID 缓存。base_url 与
@@ -1489,8 +1522,9 @@ class AuthRotator:
         ]
         if include_kind:
             parts.append(provider.provider_kind or "")
-        if provider.provider_type == AuthProviderType.CHATGPT_SUBSCRIPTION:
-            parts.extend((provider.provider_type.value, str(self._config_dir.resolve())))
+        binding = provider_binding or self._build_subscription_binding(provider)
+        if binding is not None:
+            parts.extend((provider.provider_type.value, str(binding.home)))
         material = [self._FINGERPRINT_VERSION, *parts]
         return hashlib.sha256("\0".join(material).encode("utf-8")).hexdigest()
 
@@ -2136,13 +2170,23 @@ class AuthRotator:
         provider: AuthProvider,
         runtime: str | None,
         capability: str,
+        *,
+        recorded_home: str | None = None,
     ) -> bool:
-        if provider.status not in (KeyStatus.UNUSED, KeyStatus.ACTIVE):
-            return False
         if capability == "worker":
             effective_runtime = runtime or self._runtime
             if (provider.runtime or self._runtime) != effective_runtime:
                 return False
+            if (
+                recorded_home
+                and provider.provider_type == AuthProviderType.CHATGPT_SUBSCRIPTION
+                and Path(recorded_home) != self._subscription_home
+            ):
+                # A resumed session passed activation against its recorded home.
+                return True
+        if provider.status not in (KeyStatus.UNUSED, KeyStatus.ACTIVE):
+            return False
+        if capability == "worker":
             return provider.worker_validation.status != ValidationStatus.INVALID
         return (
             provider.provider_type == AuthProviderType.API_KEY

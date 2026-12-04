@@ -457,7 +457,9 @@ class TestSession:
 
         class _Rotator:
             @staticmethod
-            def resolve_available_provider(index, runtime=None, capability="worker"):
+            def resolve_available_provider(
+                index, runtime=None, capability="worker", *, recorded_home=None
+            ):
                 return index
 
             @staticmethod
@@ -469,7 +471,7 @@ class TestSession:
                 return ProviderSettings(model="new-model")
 
             @staticmethod
-            def resolve_provider_binding(index):
+            def resolve_provider_binding(index, *, recorded_home=None):
                 return None
 
         session.set_auth_rotator(_Rotator())  # type: ignore[arg-type]
@@ -512,7 +514,9 @@ class TestSession:
 
         class _Rotator:
             @staticmethod
-            def resolve_available_provider(index, runtime=None, capability="worker"):
+            def resolve_available_provider(
+                index, runtime=None, capability="worker", *, recorded_home=None
+            ):
                 return 1
 
             @staticmethod
@@ -524,7 +528,7 @@ class TestSession:
                 return ProviderSettings(key="test-key")
 
             @staticmethod
-            def resolve_provider_binding(index):
+            def resolve_provider_binding(index, *, recorded_home=None):
                 return None
 
         session.set_auth_rotator(_Rotator())  # type: ignore[arg-type]
@@ -609,7 +613,9 @@ class TestSession:
 
         class _Rotator:
             @staticmethod
-            def resolve_available_provider(index, runtime=None, capability="worker"):
+            def resolve_available_provider(
+                index, runtime=None, capability="worker", *, recorded_home=None
+            ):
                 return index
 
             @staticmethod
@@ -623,7 +629,7 @@ class TestSession:
                 return ProviderSettings(key="test-key", model="gpt-test")
 
             @staticmethod
-            def resolve_provider_binding(index):
+            def resolve_provider_binding(index, *, recorded_home=None):
                 return None
 
         session.set_auth_rotator(_Rotator())  # type: ignore[arg-type]

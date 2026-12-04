@@ -33,7 +33,6 @@ from workflow_controller.plugin.workspace import (
     ScopeWorkspacePrepared,
     WorkspaceActionFailed,
 )
-from workflow_controller.plugins.graph.driver.state import GraphState
 
 from .test_engine import build_driver, decide, pick, proc_exit
 from .test_engine_workspace import _TRACEBACK_CFG, integrated_note, terminal_note
@@ -158,16 +157,37 @@ def test_traceback_disabled_rejects_rollback(tmp_path: Path) -> None:
         driver.handle_op("rollback_node", _op_args())
 
 
-def test_integrated_target_rejected(tmp_path: Path) -> None:
-    """显式请求命中已集成（passed）目标：明确拒绝「已合并回滚未实现」。"""
+def test_integrated_target_registers_integrated_chain(tmp_path: Path) -> None:
+    """显式请求命中已集成（passed）目标：登记为已合并回滚链（须携带旧根代次）。"""
     driver = _started_driver(tmp_path)
     decide(driver, (proc_exit("node=a", 0),))
     decide(driver, (terminal_note("node=a"),))  # type: ignore[arg-type]
     decide(driver, (proc_exit("node=a/verify", 0),))
     decide(driver, (integrated_note("node=a"),))  # type: ignore[arg-type]
     assert driver.state.status("a") == "passed"
-    with pytest.raises(ValueError, match="已合并回滚未实现"):
+    # 未携带旧根代次：明确拒绝
+    with pytest.raises(ValueError, match="expected_root_epoch"):
         driver.handle_op("rollback_node", _op_args())
+    result = driver.handle_op("rollback_node", _op_args(expected_root_epoch=1))
+    assert result["kind"] == "rollback_integrated"
+    assert result["phase"] == "pending"
+    assert result["checkpoint_id"] == "a-w1:scope_start:e1"
+
+
+def test_integrated_stale_epoch_checkpoint_rejected(tmp_path: Path) -> None:
+    """显式检查点内嵌代次与当前作用域不符：拒绝（前缀相同的旧代行不得放行）。"""
+    driver = _started_driver(tmp_path)
+    decide(driver, (proc_exit("node=a", 0),))
+    decide(driver, (terminal_note("node=a"),))  # type: ignore[arg-type]
+    decide(driver, (proc_exit("node=a/verify", 0),))
+    decide(driver, (integrated_note("node=a"),))  # type: ignore[arg-type]
+    assert driver.state.status("a") == "passed"
+    with pytest.raises(ValueError, match="当前代次的 scope_start 检查点"):
+        driver.handle_op(
+            "rollback_node",
+            _op_args(checkpoint_id="a-w1:scope_start:e2", expected_root_epoch=1),
+        )
+    assert driver.state.operations() == {}
 
 
 def test_missing_scope_rejected(tmp_path: Path) -> None:
@@ -245,25 +265,38 @@ def test_prepare_failure_fails_rebuilding_operation(tmp_path: Path) -> None:
     assert "重建工作区失败" in (op["error"] or "")
 
 
-def test_recovery_demotes_abandoning_phase(tmp_path: Path) -> None:
-    """恢复时进行中废弃相位退回登记态：崩溃窗内废弃是否已执行未知，重发幂等收尾。"""
+def test_rebuilding_terminal_state_completes_unmerged_chain(tmp_path: Path) -> None:
+    """终态化收尾（对齐批量链边界）：目标被失败传播置 skipped 且无新工作区时
+    操作按终态收尾记入操作记录，不悬挂。"""
     driver = _started_driver(tmp_path)
     driver.handle_op("rollback_node", _op_args())
     decide(driver)
-    assert _op_phase(driver) == "abandoning"
-    driver.prepare_recovery(running=True)
-    assert _op_phase(driver) == "pending"
+    decide(
+        driver,
+        (ScopeAbandoned(scope_id="a-w1", new_scope_epoch=2, context="node=a"),),  # type: ignore[arg-type]
+    )
+    assert _op_phase(driver) == "rebuilding"
+    # 失效计划落账后目标被失败传播置 skipped（无新工作区）
+    driver.state.set_node_status("a", "skipped")
+    decide(driver)
+    op = driver.handle_op("get_operation", {"operation_id": "co-1"})
+    assert op["phase"] == "succeeded"
+    assert op["terminal_finalized"] == {"a": "skipped"}
 
 
-def test_operations_persist_through_snapshot(tmp_path: Path) -> None:
-    """操作账随驱动快照持久化，恢复后幂等键可查。"""
+def test_rebuilding_workspace_ready_leaves_finalize_record_empty(tmp_path: Path) -> None:
+    """工作区就绪收尾：终态化记录为空，两种完成路径可区分。"""
     driver = _started_driver(tmp_path)
     driver.handle_op("rollback_node", _op_args())
     decide(driver)
-    blob = driver.snapshot()
-    assert blob["state"]["operations"]["co-1"]["phase"] == "abandoning"
-    restored = GraphState("g1", "wf", set(blob["state"]["nodes"]), initial_data=blob["state"])
-    assert restored.operation_by_client("co-1")["phase"] == "abandoning"
+    decide(
+        driver,
+        (ScopeAbandoned(scope_id="a-w1", new_scope_epoch=2, context="node=a"),),  # type: ignore[arg-type]
+    )
+    decide(driver, (_prepared("node=a", "a-w3", path="/tmp/ws2"),))  # type: ignore[arg-type]
+    op = driver.handle_op("get_operation", {"operation_id": "co-1"})
+    assert op["phase"] == "succeeded"
+    assert op["terminal_finalized"] == {}
 
 
 def test_unknown_operation_lookup_error(tmp_path: Path) -> None:

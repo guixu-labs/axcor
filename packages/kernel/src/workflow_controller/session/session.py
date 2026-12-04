@@ -510,6 +510,7 @@ class Session:
         provider_index = self._auth_rotator.resolve_available_provider(
             self.config.provider_index,
             runtime=getattr(self.config, "runtime", None),
+            recorded_home=self.config.codex_subscription_home,
         )
         if provider_index is None:
             raise RuntimeError("No available provider for session")
@@ -545,7 +546,9 @@ class Session:
     def resolve_query_binding(self) -> SubscriptionBinding | None:
         """Resolve and verify the typed provider binding for this session."""
         binding = (
-            self._auth_rotator.resolve_provider_binding(self.config.provider_index)
+            self._auth_rotator.resolve_provider_binding(
+                self.config.provider_index, recorded_home=self.config.codex_subscription_home
+            )
             if self._auth_rotator is not None and self.config.provider_index is not None
             else None
         )

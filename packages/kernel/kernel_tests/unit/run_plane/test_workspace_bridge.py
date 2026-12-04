@@ -37,12 +37,16 @@ from workflow_controller.plugin.run_driver import (
     FinishRun,
     ReadArtifact,
     RunAction,
+    TimerFired,
 )
 from workflow_controller.plugin.workspace import (
     AbandonScope,
     CommitScopeTerminal,
     IntegrateScope,
+    IntegrationLineRetracted,
     PrepareScopeWorkspace,
+    RetractIntegrationLine,
+    RetractTarget,
     ScopeAbandoned,
     ScopeIntegrated,
     ScopeIntegrationRejected,
@@ -152,7 +156,11 @@ class BridgeHarness:
         self.program.write_text("probe", encoding="utf-8")
 
     async def start(self, *, work_dir: Path | None = None) -> str:
-        """启动 run（不等待终态）；work_dir 须与建区动作携带的树配置根目录一致。"""
+        """启动 run（不等待终态，供运行中查询与 op 通道用例）。
+
+        work_dir 即工作区树的根目录：盘上树配置按它推导位置，须与建区
+        动作携带的树配置一致。
+        """
         run = await self.coord.start_run(
             RunConfig(format="probe@1", work_dir=str(work_dir) if work_dir is not None else None),
             self.program,
@@ -820,6 +828,216 @@ async def test_run_api_rollback_op_channel_and_operation_lookup(tmp_path: Path) 
         )
 
 
+async def test_run_api_batch_rollback_op_channel(tmp_path: Path) -> None:
+    """request_run_rollback_nodes 经驱动 op 转发；显式检查点先核对核验。"""
+    from workflow_controller.api.run_api import RunAPI
+
+    def plan(driver: ProbeDriver) -> list[RunAction] | None:
+        return []  # 保持运行供 op 通道用例
+
+    probe = OpProbeDriver(plan)
+    h = BridgeHarness(tmp_path, plan, driver=probe)
+    run_id = await h.start()
+    api = RunAPI(h.coord)
+
+    result = await api.request_run_rollback_nodes(
+        run_id,
+        targets=[
+            {"node_id": "a", "expected_epoch": 1},
+            {"node_id": "b", "expected_epoch": 2, "scope_id": "b-w1"},
+        ],
+        client_op_id="co-11",
+        expected_root_epoch=2,
+        reason="批量回滚",
+    )
+    assert result == {"operation_id": "co-11", "phase": "pending"}
+    assert probe.ops[0][0] == "rollback_nodes"
+    forwarded = probe.ops[0][1]["targets"]
+    assert [t["node_id"] for t in forwarded] == ["a", "b"]
+    assert forwarded[1]["expected_epoch"] == 2
+    assert forwarded[1]["scope_id"] == "b-w1"
+    assert probe.ops[0][1]["expected_root_epoch"] == 2
+
+    # 显式给出的检查点不在 run 账上：明确拒绝
+    with pytest.raises(ValueError, match="检查点不存在"):
+        await api.request_run_rollback_nodes(
+            run_id,
+            targets=[{"node_id": "a", "expected_epoch": 1, "checkpoint_id": "nope"}],
+            client_op_id="co-12",
+        )
+    # 空目标集：明确拒绝
+    with pytest.raises(ValueError, match="targets"):
+        await api.request_run_rollback_nodes(run_id, targets=[], client_op_id="co-13")
+
+    await h.coord.stop_run(run_id)
+
+
+def _retraction_plan(
+    work_root: Path,
+    retract_targets: tuple[RetractTarget, ...],
+    *,
+    retry_with_valid_target: bool = False,
+) -> Callable[[ProbeDriver], list[RunAction] | None]:
+    """双写者集成后发回退动作的计划；被拒后可再发一次只含 node-a 的合法回退。"""
+
+    def plan(driver: ProbeDriver) -> list[RunAction] | None:
+        if _notes_of(driver, IntegrationLineRetracted):
+            return None
+        failures = _notes_of(driver, WorkspaceActionFailed)
+        if failures:
+            if not retry_with_valid_target or len(failures) > 1:
+                return None
+            # 被拒后再发一次只含 node-a 的合法回退
+            targets = (RetractTarget("node-a", "node-a:scope_start:e1"),)
+            client_op_id = "op-retract-2"
+        else:
+            targets = retract_targets
+            client_op_id = "op-retract-1"
+        integrated = _notes_of(driver, ScopeIntegrated)
+        if len(integrated) >= 2 or failures:
+            return [
+                RetractIntegrationLine(
+                    targets=targets,
+                    expected_root_epoch=1,
+                    client_op_id=client_op_id,
+                    context="node=a",
+                )
+            ]
+        terminals = _notes_of(driver, ScopeTerminalCommitted)
+        if len(terminals) >= 2:
+            return [
+                IntegrateScope(scope_id="node-a", client_op_id="op-i1", context="node=a"),
+                IntegrateScope(scope_id="node-b", client_op_id="op-i2", context="node=b"),
+            ]
+        prepared = _notes_of(driver, ScopeWorkspacePrepared)
+        if len(prepared) >= 2:
+            for note in prepared:
+                (Path(note.workspace_path) / f"{note.scope_id}.md").write_text(
+                    f"from-{note.scope_id}\n", encoding="utf-8"
+                )
+            return [
+                CommitScopeTerminal(scope_id="node-a", client_op_id="op-t1", context="node=a"),
+                CommitScopeTerminal(scope_id="node-b", client_op_id="op-t2", context="node=b"),
+            ]
+        return [
+            PrepareScopeWorkspace(
+                config=_tree_config(work_root),
+                scope_key="node-a",
+                client_op_id="op-p1",
+                context="node=a",
+            ),
+            PrepareScopeWorkspace(
+                config=_tree_config(work_root),
+                scope_key="node-b",
+                client_op_id="op-p2",
+                context="node=b",
+            ),
+        ]
+
+    return plan
+
+
+def _two_writer_root(tmp_path: Path) -> Path:
+    """带基线文件的用户现场根目录（双写者回退用例共用）。"""
+    work_root = tmp_path / "root"
+    work_root.mkdir()
+    (work_root / "base.md").write_text("base\n", encoding="utf-8")
+    return work_root
+
+
+async def test_integration_retract_retreats_line_and_preserves_sibling(tmp_path: Path) -> None:
+    """已合并回滚经桥执行：线回退到目标基线、同基线兄弟保留、根代次 +1。"""
+    work_root = _two_writer_root(tmp_path)
+    plan = _retraction_plan(work_root, (RetractTarget("node-a", "node-a:scope_start:e1"),))
+
+    h = BridgeHarness(tmp_path, plan)
+    run_id = await h.start_and_finish()
+
+    retracted = _notes_of(h.driver, IntegrationLineRetracted)
+    assert len(retracted) == 1
+    assert retracted[0].new_root_epoch == 2
+    assert {scope for scope, _epoch in retracted[0].invalidated} == {"node-a"}
+    assert retracted[0].preserved == ("node-b",)
+    # 根检出：目标产出撤回、保留者产出在盘
+    assert not (work_root / "node-a.md").exists()
+    assert (work_root / "node-b.md").read_text(encoding="utf-8") == "from-node-b\n"
+    assert not _notes_of(h.driver, WorkspaceActionFailed)
+    # 私有仓在场
+    assert (work_root / ".workflow-controller" / "scopes" / run_id / "repo.git").is_dir()
+
+
+async def test_integration_retract_missing_checkpoint_rejected_zero_change(tmp_path: Path) -> None:
+    """回退目标未在检查点账登记：明确拒绝且零改动（同根代次的合法回退随后成功）。"""
+    work_root = _two_writer_root(tmp_path)
+    plan = _retraction_plan(
+        work_root,
+        (RetractTarget("node-a", "node-a:scope_start:missing"),),
+        retry_with_valid_target=True,
+    )
+
+    h = BridgeHarness(tmp_path, plan)
+    await h.start_and_finish()
+
+    failures = _notes_of(h.driver, WorkspaceActionFailed)
+    assert len(failures) == 1
+    assert failures[0].action == "RetractIntegrationLine"
+    assert "未在作用域记录登记" in failures[0].error
+    # 拒绝零改动：同根代次（仍为 1）的合法回退随后成功
+    retracted = _notes_of(h.driver, IntegrationLineRetracted)
+    assert len(retracted) == 1
+    assert {scope for scope, _epoch in retracted[0].invalidated} == {"node-a"}
+    assert retracted[0].new_root_epoch == 2
+
+
+async def test_multi_target_retract_executes_through_bridge(tmp_path: Path) -> None:
+    """多目标回退经桥执行：两个目标一并失效换代、根代次 +1、产出全部撤回。"""
+    work_root = _two_writer_root(tmp_path)
+    plan = _retraction_plan(
+        work_root,
+        (
+            RetractTarget("node-a", "node-a:scope_start:e1"),
+            RetractTarget("node-b", "node-b:scope_start:e1"),
+        ),
+    )
+
+    h = BridgeHarness(tmp_path, plan)
+    await h.start_and_finish()
+
+    retracted = _notes_of(h.driver, IntegrationLineRetracted)
+    assert len(retracted) == 1
+    assert retracted[0].new_root_epoch == 2
+    assert {scope for scope, _epoch in retracted[0].invalidated} == {"node-a", "node-b"}
+    assert retracted[0].preserved == ()
+    assert not (work_root / "node-a.md").exists()
+    assert not (work_root / "node-b.md").exists()
+    assert (work_root / "base.md").read_text(encoding="utf-8") == "base\n"
+    assert not _notes_of(h.driver, WorkspaceActionFailed)
+
+
+async def test_multi_target_retract_second_target_unregistered_rejected(tmp_path: Path) -> None:
+    """第二目标检查点未登记：整体拒绝且零改动（双目标产物原样）。"""
+    work_root = _two_writer_root(tmp_path)
+    plan = _retraction_plan(
+        work_root,
+        (
+            RetractTarget("node-a", "node-a:scope_start:e1"),
+            RetractTarget("node-b", "node-b:scope_start:missing"),
+        ),
+    )
+
+    h = BridgeHarness(tmp_path, plan)
+    await h.start_and_finish()
+
+    failures = _notes_of(h.driver, WorkspaceActionFailed)
+    assert len(failures) == 1
+    assert failures[0].action == "RetractIntegrationLine"
+    assert "node-b:scope_start:missing" in failures[0].error
+    assert not _notes_of(h.driver, IntegrationLineRetracted)
+    # 零改动：两位目标的集成产出仍在根检出
+    assert (work_root / "node-a.md").read_text(encoding="utf-8") == "from-node-a\n"
+    assert (work_root / "node-b.md").read_text(encoding="utf-8") == "from-node-b\n"
+
+
 async def test_read_artifact_resolves_node_scope_workspace(tmp_path: Path) -> None:
     """产物读取按发起方节点的活动作用域解析基准目录；没有活动作用域时回落根检出。"""
     work_root = tmp_path / "root"
@@ -872,3 +1090,200 @@ async def test_read_artifact_resolves_node_scope_workspace(tmp_path: Path) -> No
         ("node=a", "from-root"),
     ]
     assert not _notes_of(h.driver, WorkspaceActionFailed)
+
+
+def _drop_workspace_tree(h: BridgeHarness, run_id: str) -> None:
+    """让内存里的工作区树运行时离场（模拟重启后树只在盘上）。"""
+    h.coord._workspace_trees.pop(run_id).close()
+
+
+async def _start_run_until_scopes(
+    tmp_path: Path,
+    plan: Callable[[ProbeDriver], list[RunAction] | None],
+    work_root: Path,
+    scope_ids: set[str],
+) -> tuple[BridgeHarness, str]:
+    """按计划建区，等指定节点作用域建成且各闸门回到运行后返回装配与 run_id（run 仍在运行）。
+
+    子作用域行在父闸门静止段内落账，行可见不等于建区收尾；闸门状态是进程内
+    瞬态，重建树一律归运行，调用方的重建前后逐字段比对只有在静止段退出后
+    采样才成立。
+    """
+    h = BridgeHarness(tmp_path, plan)
+    run_id = await h.start(work_dir=work_root)
+    deadline = asyncio.get_running_loop().time() + 30.0
+    while asyncio.get_running_loop().time() < deadline:
+        rows = await h.coord.list_run_scopes(run_id)
+        if scope_ids <= {s["scope_id"] for s in rows} and all(
+            s["gate_state"] == "running" for s in rows
+        ):
+            return h, run_id
+        await asyncio.sleep(0.02)
+    raise AssertionError("节点作用域未在限期内建立")
+
+
+def _node_retry_plan(work_root: Path) -> Callable[[ProbeDriver], list[RunAction] | None]:
+    """节点重试路径的计划：建 node-a → 废弃 → 换键重建 node-a2，之后挂住 run。"""
+
+    def plan(driver: ProbeDriver) -> list[RunAction] | None:
+        prepared = _notes_of(driver, ScopeWorkspacePrepared)
+        if len(prepared) >= 2:
+            return []  # 挂住 run 供查询
+        if _notes_of(driver, ScopeAbandoned):
+            return [
+                PrepareScopeWorkspace(
+                    config=_tree_config(work_root),
+                    scope_key="node-a2",
+                    client_op_id="op-2",
+                    owner_ref="a",
+                    context="node=a",
+                )
+            ]
+        if prepared:
+            return [
+                AbandonScope(
+                    scope_id="node-a",
+                    expected_scope_epoch=1,
+                    client_op_id="op-abandon",
+                    context="node=a",
+                )
+            ]
+        return [
+            PrepareScopeWorkspace(
+                config=_tree_config(work_root),
+                scope_key="node-a",
+                client_op_id="op-1",
+                owner_ref="a",
+                context="node=a",
+            )
+        ]
+
+    return plan
+
+
+def _prepare_then_hold(work_root: Path) -> Callable[[ProbeDriver], list[RunAction] | None]:
+    """建 node-a 后挂住 run 的计划（供运行中查询与读取）。"""
+
+    def plan(driver: ProbeDriver) -> list[RunAction] | None:
+        if _notes_of(driver, ScopeWorkspacePrepared):
+            return []
+        return [
+            PrepareScopeWorkspace(
+                config=_tree_config(work_root),
+                scope_key="node-a",
+                client_op_id="op-1",
+                owner_ref="a",
+                context="node=a",
+            )
+        ]
+
+    return plan
+
+
+async def test_list_run_scopes_rebuilds_tree_left_only_on_disk(tmp_path: Path) -> None:
+    """树只在盘上而 run 仍在运行：作用域查询重建树，返回的行与重启前逐字段一致。"""
+    work_root = tmp_path / "root"
+    work_root.mkdir()
+    h, run_id = await _start_run_until_scopes(
+        tmp_path, _node_retry_plan(work_root), work_root, {"node-a", "node-a2"}
+    )
+    try:
+        before = await h.coord.list_run_scopes(run_id)
+        _drop_workspace_tree(h, run_id)
+        assert await h.coord.list_run_scopes(run_id) == before
+        scopes = {s["scope_id"]: (s["owner_ref"], s["state"], s["scope_epoch"]) for s in before}
+        assert scopes == {
+            f"{run_id}-root": (None, "active", 1),
+            "node-a": ("a", "discarded", 2),
+            "node-a2": ("a", "active", 1),
+        }
+    finally:
+        await h.coord.stop_run(run_id)
+
+
+async def test_read_artifact_rebuilds_tree_left_only_on_disk(tmp_path: Path) -> None:
+    """树只在盘上：产物读取先按持久化配置重建树，再从节点作用域工作区读出。"""
+    work_root = tmp_path / "root"
+    work_root.mkdir()
+    (work_root / "probe.txt").write_text("from-root\n", encoding="utf-8")
+    h, run_id = await _start_run_until_scopes(
+        tmp_path, _prepare_then_hold(work_root), work_root, {"node-a"}
+    )
+    try:
+        node_workspace = next(
+            s["workspace_path"]
+            for s in await h.coord.list_run_scopes(run_id)
+            if s["scope_id"] == "node-a"
+        )
+        (Path(node_workspace) / "probe.txt").write_text("from-scope\n", encoding="utf-8")
+
+        def read_once(driver: ProbeDriver) -> list[RunAction] | None:
+            """读回执到达前发一次读取，之后沿用挂起计划。"""
+            if _notes_of(driver, ArtifactRead):
+                return []
+            return [ReadArtifact(path="probe.txt", context="node=a")]
+
+        h.driver._plan = read_once
+        _drop_workspace_tree(h, run_id)
+        h.coord.notify_run(run_id, TimerFired(timer_id="poke"))
+        deadline = asyncio.get_running_loop().time() + 30.0
+        while asyncio.get_running_loop().time() < deadline:
+            if _notes_of(h.driver, ArtifactRead):
+                break
+            await asyncio.sleep(0.02)
+        else:
+            raise AssertionError("产物读取回执未在限期内到达")
+        reads = _notes_of(h.driver, ArtifactRead)
+        assert [(n.exists, n.value) for n in reads] == [(True, "from-scope")]
+        assert run_id in h.coord._workspace_trees  # 树已重建
+    finally:
+        await h.coord.stop_run(run_id)
+
+
+async def test_prepare_after_drop_rejects_tree_config_mismatch(tmp_path: Path) -> None:
+    """树只在盘上时建区携带异配置：显式失败，不以新配置解释既有私有仓。"""
+    work_root = tmp_path / "root"
+    work_root.mkdir()
+    (work_root / "base.md").write_text("base\n", encoding="utf-8")
+    altered = WorkspaceTreeConfig(root_dir=str(work_root), writer_local=("other/**",))
+    h = BridgeHarness(tmp_path, _prepare_then_hold(work_root))
+    run_id = await h.start(work_dir=work_root)
+    try:
+        deadline = asyncio.get_running_loop().time() + 30.0
+        while asyncio.get_running_loop().time() < deadline:
+            if _notes_of(h.driver, ScopeWorkspacePrepared):
+                break
+            await asyncio.sleep(0.02)
+        else:
+            raise AssertionError("首个建区回执未在限期内到达")
+
+        def altered_plan(driver: ProbeDriver) -> list[RunAction] | None:
+            """携带异配置的建区计划：失败回执到达后挂住 run。"""
+            if _notes_of(driver, WorkspaceActionFailed):
+                return []
+            return [
+                PrepareScopeWorkspace(
+                    config=altered,
+                    scope_key="node-b",
+                    client_op_id="op-2",
+                    context="node=b",
+                )
+            ]
+
+        h.driver._plan = altered_plan
+        _drop_workspace_tree(h, run_id)
+        h.coord.notify_run(run_id, TimerFired(timer_id="poke"))
+        deadline = asyncio.get_running_loop().time() + 30.0
+        while asyncio.get_running_loop().time() < deadline:
+            if _notes_of(h.driver, WorkspaceActionFailed):
+                break
+            await asyncio.sleep(0.02)
+        else:
+            raise AssertionError("异配置建区未在限期内回失败")
+        failures = _notes_of(h.driver, WorkspaceActionFailed)
+        assert [f.action for f in failures] == ["PrepareScopeWorkspace"]
+        assert "树配置" in failures[0].error
+        assert len(_notes_of(h.driver, ScopeWorkspacePrepared)) == 1  # 未再建区
+        assert run_id not in h.coord._workspace_trees  # 未以异配置重建树
+    finally:
+        await h.coord.stop_run(run_id)

@@ -673,8 +673,18 @@ async def test_codex_subscription_activation_pins_home_for_resume(tmp_path, monk
         SubscriptionBinding(home)
     )
     await orchestrator.stop_session(session.id)
+    rotator.resolve_provider_binding.side_effect = lambda index, *, recorded_home=None: (
+        SubscriptionBinding(home if recorded_home else tmp_path / "shared-codex")
+    )
     await orchestrator.resume_session(session.id)
     assert driver.validate_session_hooks.await_count == 2
+    assert driver.validate_session_hooks.await_args.kwargs["provider_binding"] == (
+        SubscriptionBinding(home)
+    )
+    rotator.resolve_provider_binding.assert_called_with(0, recorded_home=str(home))
+    assert rotator.ensure_provider_capability.await_args.kwargs["provider_binding"] == (
+        SubscriptionBinding(home)
+    )
     await orchestrator.stop_session(session.id)
     driver.validate_session_hooks.side_effect = ValueError("hook trust required")
     with pytest.raises(ValueError, match="hook trust required"):
@@ -682,6 +692,7 @@ async def test_codex_subscription_activation_pins_home_for_resume(tmp_path, monk
     assert session.state is SessionState.STOPPED
     assert session.id not in getattr(orchestrator, "_loops")
 
+    rotator.resolve_provider_binding.side_effect = None
     rotator.resolve_provider_binding.return_value = None
     with pytest.raises(ValueError, match="different authentication configuration"):
         await orchestrator.resume_session(session.id)
@@ -749,7 +760,7 @@ async def test_codex_fresh_restart_rebinds_subscription_home(
     rotator = MagicMock()
     rotator.get_provider_count.return_value = 2
     rotator.get_default_provider_index.return_value = None
-    rotator.resolve_provider_binding.side_effect = lambda index: (
+    rotator.resolve_provider_binding.side_effect = lambda index, *, recorded_home=None: (
         SubscriptionBinding(home) if index == 1 else None
     )
     rotator.ensure_provider_capability = AsyncMock()
