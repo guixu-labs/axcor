@@ -102,7 +102,7 @@ markers = [
     "slow: marks tests as slow (deselect with -m 'not slow')",
     "integration: marks integration tests",
     "e2e: end-to-end tests (deselect with '-m \"not e2e\"')",
-    "live_llm: tests that spawn a real claude subprocess; skipped unless --live is passed",
+    "live_llm: tests that call a real external LLM (api cost); skipped unless --live is passed",
     "reviewer_recall: marks tests that call real claude.CMD reviewer (api cost)",
 ]
 

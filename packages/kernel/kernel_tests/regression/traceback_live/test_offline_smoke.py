@@ -14,20 +14,15 @@
 
 """离线确定性冒烟：脚本化假模型驱动同一个捆绑 CLI，走完整产品链路。
 
-不触网、不需要凭证。与真实模型用例同打 live_llm 标记：本机 --live 实跑，
-CI 的实模任务一并执行。
+不触网、不需要凭证，随默认套件执行：本机 pytest 直跑，CI 在每个 PR 上实测。
 """
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-import pytest
-
 from . import smoke_scenarios as scenarios
 from .live_plane import live_plane, report
-
-pytestmark = pytest.mark.live_llm
 
 # 离线场景都是秒级，等待上界收窄以便挂死时尽快暴露
 OFFLINE_WAIT_S = 120.0
