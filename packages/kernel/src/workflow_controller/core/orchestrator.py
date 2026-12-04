@@ -1243,7 +1243,9 @@ class Orchestrator:
         original_config = session.config.model_copy(deep=True)
         original_native_id = session.native_session_id
         config = original_config.model_copy(deep=True)
-        snapshots_changed = self._fill_session_snapshots(config, fresh=fresh)
+        snapshots_changed = await self._ensure_session_snapshots(
+            session, fresh=fresh, staged=config
+        )
         binding = await self._validate_session_provider_bindings(
             config, original_native_id, fresh=fresh
         )
@@ -1418,14 +1420,13 @@ class Orchestrator:
         session.config.model = model
         await self.pool.persist(session)
 
-    async def _ensure_session_snapshots(self, session: Session, *, fresh: bool = False) -> None:
-        if self._fill_session_snapshots(session.config, fresh=fresh):
-            await self.pool.persist(session)
-
-    def _fill_session_snapshots(self, config: SessionConfig, *, fresh: bool) -> bool:
-        """Resolve default provider and reviewer configuration without persisting it."""
+    async def _ensure_session_snapshots(
+        self, session: Session, *, fresh: bool = False, staged: SessionConfig | None = None
+    ) -> bool:
+        """Resolve defaults, leaving their persistence to activation when staged."""
         from workflow_controller.driver.factory import resolve_runtime
 
+        config = staged if staged is not None else session.config
         changed = False
         runtime = resolve_runtime(config.runtime or self.config.runtime)
         if not fresh and config.codex_subscription_home and runtime != "codex_cli":
@@ -1471,6 +1472,8 @@ class Orchestrator:
                 )
                 config.reviewer.model = provider.model or ""
             changed = True
+        if changed and staged is None:
+            await self.pool.persist(session)
         return changed
 
     async def _validate_session_provider_bindings(
