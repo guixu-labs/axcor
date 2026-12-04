@@ -233,6 +233,25 @@ async def test_resume_without_native_session_id_reprompts_initial_even_with_feed
     assert prompts == ["创建 output/agent-2.txt"]
 
 
+async def test_resume_with_pending_feedback_uses_feedback_prompt(monkeypatch) -> None:
+    """暂停窗口内入队的框架反馈在恢复轮必须进入下一轮 prompt。"""
+    engine = _engine()
+    prompts: list[str] = []
+    session = FakeSession(prompts, [[]])
+    session.current_iteration = 3
+    session.native_session_id = "native-fake"
+    session._resume_next = True
+
+    async def poll_feedback_prompt() -> str | None:
+        return "reviewer 反馈：请重写输出"
+
+    monkeypatch.setattr(session, "poll_feedback_prompt", poll_feedback_prompt)
+
+    await getattr(engine, "_run_iteration")(session)
+
+    assert prompts == ["reviewer 反馈：请重写输出"]
+
+
 async def test_resume_after_zero_event_cancel_reprompts_initial(monkeypatch) -> None:
     """首轮取消零事件 → 恢复轮重发初始 prompt（而非无上下文的「请继续」）。"""
     engine = _engine()

@@ -553,7 +553,7 @@ class SingleLoopEngine:
                 # feedback 优先会整段丢弃初始 prompt，新会话拿不到任务指令。
                 feedback = None
                 prompt = self._render_session_prompt(session, 1, None)
-            elif gate_fb or manual:
+            elif gate_fb or manual or feedback_prompt:
                 prompt = self._render_session_prompt(session, iteration, feedback)
             elif reprompt:
                 # 首轮取消且零事件：sdk 会话无任务上下文，重发初始 prompt 锚定任务
