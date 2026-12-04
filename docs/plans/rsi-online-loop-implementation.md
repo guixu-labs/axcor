@@ -4,7 +4,7 @@ title: "RSI 在线时长修复闭环与工作区隔离回滚实施计划"
 status: Planned
 owner: "chenyangwang"
 created: 2026-11-23
-updated: 2026-12-02
+updated: 2026-12-04
 related_design: docs/specs/traceback-workspace-rollback.md
 related_adrs:
   - docs/adr/0001-worktree-scope-tree-unified-rollback.md
@@ -116,8 +116,8 @@ related_specs:
 | 16 | S4a | dispatch_group + ⑤ 副作用屏障 + 屏障调用链 + 能力矩阵落地（claude SDK 核验，opencode fail-closed）。traceback 分支已施工，不进 main | P4.1 | S3e | 组检查点先于首个副作用；无 cwd 注入拒绝 writer 子代理 | 不在本仓 |
 | 17 | S4b | writer/reader 子代理作用域 + 子代理回滚异步确认链 + ConversationRestorer 迁移提炼 + replay_dispatch 单组限制。traceback 分支已施工，不进 main | P4.2 | S4a | 定序崩溃注入通过；多副作用组 replay 拒绝 | 不在本仓 |
 | 18 | S4c | 已合并回滚：先校验后 reset + 谱系失效集计算 + 保留者按原集成序换序重放 + root epoch 传播 | P4.3 | S3e | 非法目标拒绝后零改动；旧 root epoch 请求被拒；谱系不含目标的保留者不重跑、含目标的失效重跑 | ✅ |
-| 19 | S5a | 单 session 迁移：作用域树接入 + 终态三方同步 + live view 端点 | P5.1 | S4c | D5 行为与三方同步验收 | ✅ |
-| 20 | S5b | 能力迁移：对话恢复/文件预览/历史检查点/清理/import-db 独立 + 兼容读取器（旧 `checkpoints` 表历史行读取在此实现，S1d 只保证旧表留存） | P5.2 | S5a | 对外端点等价；重放/import 不回退 | ✅ |
+| 19 | S5a | 单 session 迁移：作用域树接入 + 终态三方同步 + live view 端点。traceback 分支已施工，不进 main | P5.1 | S4c | D5 行为与三方同步验收 | 不在本仓 |
+| 20 | S5b | 能力迁移：对话恢复/文件预览/历史检查点/清理/import-db 独立 + 兼容读取器（旧 `checkpoints` 表历史行读取在此实现，S1d 只保证旧表留存）。traceback 分支已施工，不进 main | P5.2 | S5a | 对外端点等价；重放/import 不回退 | 不在本仓 |
 | 21 | S5c | 删除 `agent_traceback` 插件，snapshot 兼容模式收尾。main 保留 agent_traceback 插件 | P5.3 | S5b 且全部开发完成 | 全量测试与 e2e 通过后插件目录出仓 | 暂缓 |
 | 22 | S6a | 批量节点回滚协议设计落档（spec §9.4 + ADR 补充决策 D10–D13 + 本计划 P6） | P6.1 | S4c | 设计评审通过 | ✅ |
 | 23 | S6b | 核心批量撤回扩展：集成线回退动作携带待撤回作用域集、撤回区间校验与并集失效集；SDK 动作/通知扩展 | P6.2 | S6a | 批量回退原子推进与失效集正确性单测 | ✅ |
@@ -169,8 +169,6 @@ S1a 私有仓/基线 → S1b 账本/闸门/oplog → S1c 工作区/集成 → S1
                                           S3e fix-findings e2e（M3，本仓 tests/e2e/）
                                                           ↓
                                           S4c 已合并回滚
-                                                          ↓
-                                          S5a 单 session 迁移 → S5b 能力迁移
 ```
 
 D7 双轨（opencode 上游推动 + 宿主接管 task 工具 spike）与 P4 并行启动，不阻塞 P1–P3。
@@ -235,3 +233,4 @@ D7 双轨（opencode 上游推动 + 宿主接管 task 工具 spike）与 P4 并�
 | 2026-12-02 | 决定：main 合入只含节点级回滚；watchdog 超时检测、派发屏障与子代理回滚、agent_traceback 插件退役三块不进 main（见 §4 对应行状态）；适配器从 Run 事件流自算节点超时 | — | S3a / S4a / S4b 状态改为「不在本仓」，S5c 暂缓；S3c 前置改为 S2w，S4c 前置改为 S3e，S5a 前置改为 S4c；S3e 验收去掉超时触发步 |
 | 2026-12-02 | PR #139 评审修复（6 条全采纳）：①集成线回退的「根检出干净」复核挪进闸门内排空之后——闸门外校验与静止之间有多轮 git await，期间到达的根检出写入会被 `read-tree -u --reset` 直接丢弃，与「先经集成落账再回退」相悖；②回退崩溃补账 `complete_retraction_ledger` 先把根检出幂等重同步到已生效新头再推代次——引用推进与检出同步是两步，停在中间态时不重同步会让下一次根侧状态提交把旧线内容当未提交变化落回线上（静默撤销回退）；③`advance_root_checkout`/`root_status_clean` 的根检出落点改由调用方按根记录传入，不再硬编码根目录——单会话内部检出形态下 reset 不再落错目录、不踩共享索引；④`populate_checkout` 文档注明仅限根检出落点（写共享索引）；⑤建区失败清理补上 `worktree add -b` 创建的分支——`worktree remove` 不删分支，残留即让同键重试撞「分支已存在」；只删本次这一条，旧代次分支是回退重放的事实源；⑥`load_records` 增自根可达性核对，环或游离行显式失败。新增测试 6 例（闸门内脏检出拒绝零改动、中间态崩溃补账重同步、根记录落点回退、建区失败分支清理后同键重试、装载环/游离拒绝、整账装载重建）。spec §5.4/§9.2/§11 同步 | `packages/kernel/src/workflow_controller/core/workspace/`（manager/integration/scope_tree/repository）、`packages/kernel/kernel_tests/workspace/` | `integration.py` 自此偏离 traceback 分支终态（评审要求合入前修掉，分支侧后续同步） |
 | 2026-12-03 | 已合并回滚、深度恢复、批量回滚、暂停期推进与回执核对合入 main（节点级）。main 侧与 traceback 终态的差异：①`recovery.py` 不含组检查点恢复与 reader 快照两段（两项能力不在 main）；回退崩溃补账不再单独重同步根检出——`complete_retraction_ledger` 已先把根检出幂等重同步到已生效新头；②修复闭环 e2e 以暂停调用为序列起点，去掉节点超时触发与旧代迟到告警两段（节点超时检测归适配器侧）；③「树只在盘上时按盘上配置重建」的节点级入口用例（作用域查询、产物读取）迁入工作区桥测试 | `packages/kernel/src/workflow_controller/core/workspace/recovery.py`、`packages/plugins/graph/tests/test_rsi_repair_loop_e2e.py`、`packages/kernel/kernel_tests/unit/run_plane/test_workspace_bridge.py` | — |
+| 2026-12-04 | 决定：单 session 迁移（S5a / S5b）不在本仓——独立对话的工作区模式服务的对象不是节点回滚，traceback 分支的实现保留在草稿 PR #157、不进 main（ADR D21）；原合入计划里与它同批的 PR 相应拆开，只合入与它无关的三样。①claude_sdk 节点级冒烟 `kernel_tests/regression/traceback_live/`：真实模型 3 例与离线 3 例跑同一份场景函数（agent 执行器加 agent 验收、agent 型 generator 写子图、强杀后冷恢复复用会话），断言只盯结构事实（检查点行、作用域工作区、根检出、故障事件）与时序；默认跳过、`--live` 实跑，离线例由 loopback 上的脚本化假模型应答、不需要凭证。CI 实模任务按 6 个显式节点 ID 执行——合并队列带凭证，不按目录或标记选择，新增用例经评审改清单。②驱动修复：claude_sdk 的 init 帧会话标识从 `data` 取（SDK 的 SystemMessage 无 `session_id`；修复前驱动从不产出 ITERATION_START、续轮不带 `--resume`）。③树运行时：全新建树前旧代检查点行与作用域记录行一并清掉（检查点代次随新树从头起算，旧代 `terminal` 行跨代残留会污染查询面）。规格同步：§7 记录行事实源补检查点行同删，新增验收 #52 | `packages/kernel/src/workflow_controller/driver/claude_sdk.py`、`packages/kernel/src/workflow_controller/core/workspace/tree_runtime.py`、`packages/kernel/kernel_tests/regression/traceback_live/`、`packages/kernel/kernel_tests/unit/driver/test_claude_sdk.py`、`packages/kernel/kernel_tests/workspace/test_tree_runtime.py`、`.github/workflows/live-llm.yml`、`docs/specs/traceback-workspace-rollback.md`、`docs/adr/0001-worktree-scope-tree-unified-rollback.md` | — |
