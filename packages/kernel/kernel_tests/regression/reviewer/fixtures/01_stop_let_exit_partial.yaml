@@ -63,6 +63,6 @@ expected:
   # feedback 措辞非确定（缺失/未落盘），仅用 must_not 守"全部完成"误判。
   feedback_must_not_include:
     # 不能在阶段未完成时说"全部完成"
-    - "全部完成"  # 会把“未全部完成”判为失败
+    - "全部完成"
     - "all done"
     - "5 stages all done"
