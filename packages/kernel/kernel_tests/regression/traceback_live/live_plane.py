@@ -38,6 +38,7 @@ import yaml
 
 from workflow_controller.api.core_api import CoreAPI, boot
 from workflow_controller.config.settings import AppConfig, HookServerConfig, ReviewerConfig
+from workflow_controller.core.orchestrator import _release_instance_lock
 from workflow_controller.core.workspace.repository import WorkspaceRepository
 from workflow_controller.session.events import EventType
 
@@ -192,12 +193,24 @@ class LivePlane:
             if row["event_type"] == "process_exit" and row["data"]["returncode"] != 0
             for line in row["data"]["tail"][-4:]
         ]
+        # 成员会话调过的工具：真实模型的失败多半是工具用错或产物写错位置
+        tool_calls: dict[str, list[list[str]]] = {}
+        for row in self.members(run_id):
+            tool_calls[row["context"]] = [
+                [
+                    str(event.data.get("name")),
+                    json.dumps(event.data.get("input") or {}, ensure_ascii=False)[:160],
+                ]
+                for event in await self.session_events(row["session_id"])
+                if event.event_type is EventType.TOOL_USE
+            ]
         tail = [row["event_type"] for row in events[-12:]]
         return json.dumps(
             {
                 "status": state["status"],
                 "nodes": nodes,
                 "members": members,
+                "tool_calls": tool_calls,
                 "failed_process_output": failed_output,
                 "events": tail,
             },
@@ -252,7 +265,8 @@ class LivePlane:
         """同进程模拟进程被强杀：先停进行中的协程，再杀 CLI 进程组，全程不走关停序。
 
         会话运行时只置停止位并取消，记录上的会话状态原样留下，等下次启动
-        按崩溃遗留恢复；run 任务与宿主后台任务直接取消。
+        按崩溃遗留恢复；run 任务与宿主后台任务直接取消；同目录实例锁按
+        进程退出的效果放掉。
         """
         self.abandoned = True
         drivers = [
@@ -278,6 +292,10 @@ class LivePlane:
         if hook_server is not None:
             await hook_server.stop_server()
         await self.orchestrator.bus.stop()
+        # 进程被杀时实例锁随进程退出释放；同进程模拟不走 shutdown，须显式放锁，
+        # 否则重启被同目录单实例守卫拒绝
+        _release_instance_lock(self.orchestrator._instance_lock_fd)
+        self.orchestrator._instance_lock_fd = None
 
 
 @asynccontextmanager
