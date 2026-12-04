@@ -554,7 +554,7 @@ class ReviewerInterceptor:
 
         session_obj = self._host.get_session(mig_session_id)
         if session_obj is not None and decision.feedback:
-            await session_obj.inject_prompt(decision.feedback)
+            await session_obj.inject_feedback(decision.feedback)
             logger.info(
                 "stop_hook: injected reviewer feedback for %s (len=%d)",
                 mig_session_id[:12],
@@ -601,6 +601,6 @@ class ReviewerInterceptor:
             self._host.bump_stop_block_count(block_key)
             session_obj = self._host.get_session(mig_session_id)
             if session_obj is not None and decision.feedback:
-                await session_obj.inject_prompt(decision.feedback)
+                await session_obj.inject_feedback(decision.feedback)
             return {"decision": "block", "reason": decision.feedback}
         return None

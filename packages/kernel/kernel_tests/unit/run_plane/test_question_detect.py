@@ -185,3 +185,42 @@ async def test_false_skips_question_detection():
     engine, session, bus = _setup(question_detect=False)
     await _run(engine, session)
     assert "unanswered_question" not in _reasons(bus)
+
+
+async def test_framework_feedback_does_not_release_question_wait():
+    engine, session, bus = _setup(question_detect=None)
+    waiting = asyncio.Event()
+    prompts: list[str] = []
+
+    async def query(prompt: str, iteration: int = 1):
+        prompts.append(prompt)
+        if iteration == 1:
+            yield _question_event(session.id)
+
+    session.query = query  # type: ignore[method-assign]
+
+    async def observe(event):
+        if event.data.get("reason") == "unanswered_question":
+            waiting.set()
+
+    async def inject_feedback() -> None:
+        await waiting.wait()
+        await session.inject_feedback("reviewer says continue")
+
+    bus.emit.side_effect = observe
+    await engine.take_over(session)
+    task = asyncio.create_task(engine.run())
+    try:
+        await asyncio.wait_for(waiting.wait(), timeout=2)
+        injector = asyncio.create_task(inject_feedback())
+        await asyncio.sleep(0.1)
+        assert not task.done()
+        await session.inject_prompt("human reply")
+        await asyncio.wait_for(injector, timeout=2)
+        await asyncio.wait_for(task, timeout=2)
+    finally:
+        if not task.done():
+            engine.request_stop()
+            await asyncio.wait_for(task, timeout=2)
+    assert len(prompts) == 2
+    assert "human reply" in prompts[1]
