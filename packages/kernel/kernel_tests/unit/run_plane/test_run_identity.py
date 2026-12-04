@@ -1692,6 +1692,19 @@ class TestRunApi:
         with pytest.raises(RunApiNotFoundError):
             await api.stop("ghost")
 
+    async def test_live_view_rejection_translated_to_api_error(self):
+        """实时视图入参拒绝（路径越界/超限）翻译为 ValueError 系 API 错误。"""
+        from workflow_controller.api.run_api import RunAPI, RunApiLiveViewRefusedError
+        from workflow_controller.core.session_workspace import SessionWorkspaceError
+
+        class _RefusingCoord:
+            async def get_session_live_view(self, session_id, path):
+                raise SessionWorkspaceError(f"实时视图路径越界：{path}")
+
+        api = RunAPI(_RefusingCoord())
+        with pytest.raises(RunApiLiveViewRefusedError, match="路径越界"):
+            await api.get_session_live_view("s1", "../escape")
+
 
 class TestSessionControlPredicates:
     """SO 谓词原语：组控只消费谓词，字段取值语义收进 session 平面。"""

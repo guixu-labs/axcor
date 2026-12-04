@@ -1310,6 +1310,22 @@ class RunCoordinator:
             rows = [row for row in rows if row.scope_id == scope_id]
         return [checkpoint_to_dict(row) for row in rows]
 
+    # ── 单会话工作区查询与残留清理面 ────────────────────────────
+
+    async def get_session_live_view(
+        self, session_id: str, path: str | None = None
+    ) -> dict[str, Any]:
+        """单会话托管工作区的只读实时视图（编排器会话宿主承载）。"""
+        return await self._orch.get_session_live_view(session_id, path)
+
+    async def list_session_workspace_checkpoints(self, session_id: str) -> list[dict[str, Any]]:
+        """单会话树的检查点查询。"""
+        return await self._orch.list_session_workspace_checkpoints(session_id)
+
+    async def reap_workspace_residue(self) -> dict[str, Any]:
+        """显式触发一轮工作区残留清理（启动期自动清理的手动等价物）。"""
+        return await self._orch.reap_workspace_residue()
+
     # ── 成员 session 管理（成员始终为 session）─────────────────────
 
     async def pause_run_session(self, run_id: str, session_id: str) -> None:

@@ -83,7 +83,9 @@ from workflow_controller.core.reviewer_runner import DriverReviewerRunner
 from workflow_controller.core.reviewer_service import ReviewerService
 from workflow_controller.core.runs import RunKind, RunNotFoundError, RunStore
 from workflow_controller.core.session_run_affiliation import SessionRunAffiliationService
+from workflow_controller.core.session_workspace import SessionWorkspaceHost
 from workflow_controller.core.subagent_tracker import SubagentTracker
+from workflow_controller.core.workspace.residue_reaper import WorkspaceResidueReaper
 from workflow_controller.driver.hooks import (
     CodexHookConfigWriter,
     DriverHooks,
@@ -132,6 +134,7 @@ class Orchestrator:
     _loops: dict[str, SingleLoopEngine]
     _loop_tasks: dict[str, asyncio.Task[None]]
     _restarting_sessions: set[str]
+    _continuing_sessions: set[str]
     _single_loop: SingleLoopEngine | None
     _hook_server: HookServer | None
     _reviewer: ReviewerService | None
@@ -169,9 +172,27 @@ class Orchestrator:
         self._affiliation: SessionRunAffiliationService | None = (
             None  # 懒建（affiliation 属性），随 run_store
         )
+
+        # 单会话工作区宿主：工作区模式的会话树、终态同步与实时视图
+        async def _async_pool_get(session_id: str) -> Session | None:
+            """池的会话查询是同步的，包成宿主要求的异步端口。"""
+            return self.pool.get(session_id)
+
+        self._session_workspaces = SessionWorkspaceHost(
+            checkpoint_db_path=lambda: self.run_store.db_path,
+            resolve_session=_async_pool_get,
+            persist_session=self.pool.persist,
+        )
         # 激活后挂靠钩子：显式归属在 _runtime_lock 临界区内落账的唯一通道
         self._post_attach_hook: Callable[[Session], Awaitable[None]] | None = None
         self.register_post_attach_hook(self._attach_on_activate)
+        # 工作区残留 TTL 清理器：崩溃残留树与过期记录行的后备
+        self._residue_reaper = WorkspaceResidueReaper(
+            checkpoint_db_path=lambda: self.run_store.db_path,
+            list_sessions=self.pool.list_sessions,
+        )
+        # 启动期清理任务（后台跑一轮，不阻塞启动）
+        self._residue_reaper_task: asyncio.Task[None] | None = None
         self.auth_rotator = auth_rotator
         self._limit_detector: LimitDetector | None = None
         self._reviewer_runner: DriverReviewerRunner | None = None
@@ -180,6 +201,11 @@ class Orchestrator:
     def plugin_registry(self) -> PluginRegistry:
         """插件注册表（组合根直配注入 run 平面用，只读）。"""
         return self._plugin_registry
+
+    @property
+    def session_workspaces(self) -> SessionWorkspaceHost:
+        """单会话工作区宿主（实时视图与会话检查点查询的入口）。"""
+        return self._session_workspaces
 
     @property
     def hook_server_active(self) -> bool:
@@ -202,6 +228,19 @@ class Orchestrator:
     def default_project_dir(self) -> Path:
         """守护进程存储标识（启动期定格，run 根等记录路径的家）。"""
         return self._default_project_dir
+
+    async def _run_residue_reaper(self) -> None:
+        """启动期残留清理任务体：异常只记日志。"""
+        try:
+            await self._residue_reaper.reap()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning("启动期残留清理失败（不影响启动）", exc_info=True)
+
+    async def reap_workspace_residue(self) -> dict[str, Any]:
+        """显式触发一轮工作区残留清理（启动期自动清理的手动等价物）。"""
+        return await self._residue_reaper.reap()
 
     @property
     def run_store(self) -> RunStore:
@@ -363,6 +402,8 @@ class Orchestrator:
 
         await self._maybe_start_reviewer()
         self._register_reviewer_interceptors()
+        # 残留清理后台跑一轮（池已装载，会话存活可判定；不阻塞启动）
+        self._residue_reaper_task = asyncio.create_task(self._run_residue_reaper())
 
     async def switch_session_provider(self, session_id: str) -> int:
         if self.auth_rotator is None:
@@ -424,6 +465,9 @@ class Orchestrator:
         隐式归属连行带 run 同事务回收；显式 run 的成员行是调用方的记录，
         不连坐删（只清 sessions 表行）。删除即清账，不等 boot 回退。
         """
+        # 单会话托管工作区随删除整树回收（对已同步树为幂等空操作）
+        with contextlib.suppress(Exception):
+            await self._session_workspaces.cleanup_session(session_id)
         # 直查 _affiliation 而非属性：未铸过归属时不触记录（懒建纪律）。
         if self._affiliation is None:
             return
@@ -932,13 +976,20 @@ class Orchestrator:
         session = self.pool.get(session_id)
         if session is None:
             raise ValueError(f"session {session_id} 不在池内，无法续跑")
-        await self.stop_session(session_id)
-        await self.pool.resume(session_id)
-        session.settle_active()
-        session.active_seconds = 0.0
-        if prompt:
-            await self.pool.inject_prompt(session_id, prompt)
-        await self.resume_session(session_id)
+        # 续跑窗内的停止是瞬态：工作区终态收尾跳过（会话将继续）
+        self._continuing_sessions.add(session_id)
+        try:
+            await self.stop_session(session_id)
+            await self.pool.resume(session_id)
+            session.settle_active()
+            session.active_seconds = 0.0
+            if prompt:
+                await self.pool.inject_prompt(session_id, prompt)
+            await self.resume_session(session_id)
+        finally:
+            self._continuing_sessions.discard(session_id)
+            # 窗内跳过的收尾在此复评：续跑挂起失败不再把收尾永久挂起
+            await self._finalize_stranded_session_workspace(session_id)
 
     # ── prompt overlay registry — delegates to OverlayRegistry ─────────
     # (opencode-only; SDK/CLI get empty via DriverHooks.get_overlays.)
@@ -965,11 +1016,23 @@ class Orchestrator:
                         session.state,
                         session.state,
                     )
+            # 窗内跳过的收尾在此复评：重激活挂起失败不再把收尾永久挂起
+            await self._finalize_stranded_session_workspace(session_id)
 
     async def inject_prompt(self, session_id: str, prompt: str) -> None:
         """成员定向注入薄原语（注入 + 手工操作留痕）。"""
         await self.pool.inject_prompt(session_id, prompt)
         await self.bus.emit(_build_manual_prompt_event(session_id, prompt))
+
+    async def get_session_live_view(
+        self, session_id: str, path: str | None = None
+    ) -> dict[str, Any]:
+        """单会话托管工作区的只读实时视图（目录树或单文件内容）。"""
+        return await self._session_workspaces.live_view(session_id, path)
+
+    async def list_session_workspace_checkpoints(self, session_id: str) -> list[dict[str, Any]]:
+        """单会话树的检查点查询。"""
+        return await self._session_workspaces.list_checkpoints(session_id)
 
     async def apply_session_overrides(self, session_id: str, overrides: Mapping[str, Any]) -> None:
         """成员配置部分更新（新 attempt 上下文刷新用），改后即持久化。"""
@@ -1091,6 +1154,12 @@ class Orchestrator:
                 await step()
             except Exception:
                 logger.exception("run-plane shutdown step failed; continuing")
+        # 0.5 启动期残留清理任务收尾（未结束即取消，防关停期仍在扫盘）
+        if self._residue_reaper_task is not None:
+            self._residue_reaper_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._residue_reaper_task
+            self._residue_reaper_task = None
         # 1. Stop every per-session runtime before stopping drivers.
         runtime_tasks = list(self._loop_tasks.values())
         for loop in list(self._loops.values()):
@@ -1186,6 +1255,57 @@ class Orchestrator:
             on_query_start=self._subagents.clear_session,
         )
 
+    async def _maybe_finalize_session_workspace(self, session_id: str) -> None:
+        """会话终局的单会话工作区收尾：终态同步并回收（瞬时窗口跳过）。
+
+        重启窗与超时续跑窗内的终态是瞬态（会话将继续），不在此时收尾；
+        收尾失败保留托管终态待查（异常留痕，不影响会话结局）。
+        """
+        if session_id in self._restarting_sessions or session_id in self._continuing_sessions:
+            return
+        if not self._session_workspaces.owns(session_id):
+            return
+        session = self.pool.get(session_id)
+        if session is None or session.state not in (
+            SessionState.COMPLETED,
+            SessionState.STOPPED,
+            SessionState.FAILED,
+        ):
+            return
+        try:
+            await self._session_workspaces.finalize_session(session_id)
+        except Exception:
+            logger.exception("会话 %s 工作区终态收尾失败，托管终态保留待查", session_id)
+
+    async def _finalize_stranded_session_workspace(self, session_id: str) -> None:
+        """窗口关闭后滞留终态且无运行时任务的会话补一次收尾复评。
+
+        重激活失败（stop 之后 resume/activate 抛错）时会话停在终态且不再
+        有运行时任务触发收尾；已挂起新运行时则终局由其自身收尾，跳过。
+        """
+        task = self._loop_tasks.get(session_id)
+        if task is not None and not task.done():
+            return
+        await self._maybe_finalize_session_workspace(session_id)
+
+    async def _session_workspace_enabled(self, session: Session) -> bool:
+        """单会话工作区模式判定：开关在且非 run 成员（隐式归属除外）。"""
+        config = session.config.traceback
+        if config is None or not config.enabled:
+            return False
+        if self._session_workspaces.owns(session.id):
+            return True  # 已接入的会话重激活：接续同一棵托管树
+        if self._affiliation is None:
+            return True
+        affiliation = self._affiliation.resolve(session.id)
+        if affiliation is None:
+            return True
+        try:
+            kind = (await self.run_store.get(affiliation.run_id)).kind
+        except RunNotFoundError:
+            return False  # 归属 run 已不在账：按 run 平面管辖处理，不在会话侧建树
+        return kind == RunKind.IMPLICIT
+
     async def _run_session_runtime(
         self,
         session_id: str,
@@ -1196,6 +1316,7 @@ class Orchestrator:
             await loop.run()
         finally:
             await self._close_file_change_contexts(session_id)
+            await self._maybe_finalize_session_workspace(session_id)
             async with self._runtime_lock:
                 if self._loops.get(session_id) is loop:
                     self._loops.pop(session_id, None)
@@ -1240,6 +1361,10 @@ class Orchestrator:
         await self._ensure_session_snapshots(session, fresh=fresh)
         binding = await self._validate_session_provider_bindings(session, fresh=fresh)
         subscription_home = str(binding.home) if binding is not None else None
+        # 单会话工作区接入：cwd 指向托管工作区须先于驱动挂钩；
+        # 未开启 traceback 的会话零变化
+        if await self._session_workspace_enabled(session):
+            await self._session_workspaces.prepare_session(session)
         project_dir = Path(session.config.cwd)
         driver = self._refresh_runtime_hooks(session.config.runtime, project_dir)
         # 状态迁移事件接线：钩子随激活安装，session 终身有效（去激活后仍可发射）
@@ -1542,6 +1667,9 @@ class Orchestrator:
                 await reviewer.stop()
         self._overlays.clear_subagent_hint(session.id)
         self._overlays.clear_session_instruction(session.id)
+        # 激活失败（含建区失败）：半成品托管树一并回收
+        with contextlib.suppress(Exception):
+            await self._session_workspaces.cleanup_session(session.id)
         self.pool.remove(session.id)
         # 创建入口铸的归属随 sessions 表行同事务回滚；显式段激活前未落账，discard 幂等。
         # 直查 _affiliation 而非属性：未铸过归属时不触记录（懒建纪律）。
@@ -2396,6 +2524,8 @@ class Orchestrator:
         self._loop_tasks = {}
         # session 平面重启窗（stop→重激活）：窗口内终态为瞬态，收尾判定据此短路
         self._restarting_sessions = set()
+        # 超时续跑窗（stop→resume）：窗口内终态同样为瞬态，工作区不收尾
+        self._continuing_sessions = set()
         self._runtime_lock = asyncio.Lock()
         self._single_loop = None
         self._hook_server = None

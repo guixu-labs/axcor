@@ -17,7 +17,8 @@
 树运行时把私有仓、作用域记录、检查点记录、操作日志、集成协调器与
 管理器装配为一件可执行单元；树随首个工作区动作惰性建立，并承载
 生命周期检查点落账。私有仓已存在时（重开或崩溃后）经深度恢复从记
-录表重建记录，对不上账显式失败。
+录表重建记录，对不上账显式失败。Graph run 与单会话共用本装配，差别
+只在根检出落点。
 """
 
 from __future__ import annotations
@@ -150,7 +151,11 @@ def tree_manifest_of(config: WorkspaceTreeConfig) -> WorkspaceManifest:
 
 
 class WorkspaceTreeRuntime:
-    """一棵作用域树的运行时装配：管理器、作用域记录与检查点记录的就绪形态。"""
+    """一棵作用域树的运行时装配：管理器、作用域记录与检查点记录的就绪形态。
+
+    Graph run 的根检出是根目录本身；单会话树的根检出在树目录内的子目录，
+    原目录运行期间保持基线。
+    """
 
     def __init__(
         self,
@@ -158,14 +163,17 @@ class WorkspaceTreeRuntime:
         tree_id: str,
         checkpoints: CheckpointStore,
         *,
+        root_checkout_subdir: str | None = None,
         drain_background_writers: BackgroundDrainHook | None = None,
     ) -> None:
         """按配置装配私有仓、清单、协调器、管理器与记录。
 
-        冲突档位词面校验失败即抛错（转失败通知），不静默取默认。
+        冲突档位词面校验失败即抛错（转失败通知），不静默取默认；
+        root_checkout_subdir 非空即单会话形态，根检出落树目录内的该子目录。
         """
         repository = WorkspaceRepository(Path(config.root_dir), tree_id=tree_id)
         self.repository = repository
+        self.tree_dir = repository.tree_dir
         self.root_scope_id = f"{tree_id}-root"
         # 作用域记录与检查点记录同库：行随动作落表，重开或崩溃后据此重建
         self.checkpoints = checkpoints
@@ -178,19 +186,33 @@ class WorkspaceTreeRuntime:
         self.scope_tree = scope_tree
         self.oplog = oplog
         self.integration = integration
+        self.manifest = tree_manifest_of(config)
         self.manager = WorkspaceManager(
             repository=repository,
             scope_tree=scope_tree,
             oplog=oplog,
-            manifest=tree_manifest_of(config),
+            manifest=self.manifest,
             integration_coordinator=integration,
             drain_background_writers=drain_background_writers,
             claims_enforce=config.claims_enforce,
         )
         self.retain_after_merge = config.retain_after_merge
         self._config = config
+        self._root_checkout_subdir = root_checkout_subdir
         # 深度恢复结论（仅经恢复路径建立时非空，供日志与观测）
         self.recovery_report: WorkspaceRecoveryReport | None = None
+
+    @property
+    def root_checkout_dir(self) -> Path:
+        """根检出落点：Graph run 为根目录，单会话为树目录内的子目录。"""
+        if self._root_checkout_subdir is not None:
+            return self.tree_dir / self._root_checkout_subdir
+        return self.repository.root_dir
+
+    @property
+    def session_shaped(self) -> bool:
+        """是否单会话形态（根检出在树目录内、原目录保持基线）。"""
+        return self._root_checkout_subdir is not None
 
     def close(self) -> None:
         """释放检查点记录与作用域记录的连接（树运行时离场时调用）。"""
@@ -228,9 +250,17 @@ class WorkspaceTreeRuntime:
                 )
             return
         persist_tree_config(self.repository.tree_dir, self._config)
-        # 全新建树前清掉同根的残留记录行（上一棵树回收后留在表里的）
+        # 全新建树前清掉同根的残留记录行（上一棵树回收后留在表里的）；
+        # 检查点行同删：其代次随新树从头起算，旧代行会跨代污染查询面
+        await self.checkpoints.delete_for_tree(self.root_scope_id)
         await self.ledger.delete_for_tree()
-        await self.manager.initialize_root(scope_id=self.root_scope_id)
+        refs = await self.manager.initialize_root(
+            scope_id=self.root_scope_id,
+            root_workspace_dir=self.root_checkout_dir if self.session_shaped else None,
+        )
+        if self.session_shaped:
+            # 单会话形态：集成线检出落在树目录内，原目录保持基线不动
+            await self.integration.populate_checkout(self.root_checkout_dir, refs.integration_head)
 
     async def record_lifecycle_checkpoint(
         self,

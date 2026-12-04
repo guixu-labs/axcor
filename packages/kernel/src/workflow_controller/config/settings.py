@@ -98,6 +98,26 @@ class SessionReviewerConfig(BaseModel):
         return _migrate_thinking_enabled(data)
 
 
+class SessionTracebackConfig(BaseModel):
+    """单会话 traceback 工作区模式配置（内核侧配置通道）。
+
+    词面与工作流侧 traceback 段对齐：未携带或 ``enabled`` 关闭的会话
+    行为不变；snapshot 模式由 agent_traceback 插件提供，本通道只管
+    workspace 模式。
+    """
+
+    enabled: bool = True
+    # 模式仅支持 workspace：snapshot 模式在插件侧，显式拒绝防旧配置误配
+    mode: str = "workspace"
+    conflict_policy: str = "git_merge"
+    retain_after_merge: bool = False
+    merge: list[str] = []
+    writer_local: list[str] = []
+    shared_readonly: list[str] = []
+    shared_exclusive: list[str] = []
+    external: list[str] = []
+
+
 class SessionConfig(BaseModel):
     name: str
     role: str = "worker"
@@ -149,6 +169,9 @@ class SessionConfig(BaseModel):
     # labels 里的 run_id 是给消费者免 join 的冗余，归属判定以 run_id 为准。
     run_id: str | None = None
     labels: dict[str, str] = {}
+    # 单会话 traceback 工作区模式开关（None = 未开启，行为逐字不变）：
+    # 开启后原目录只做基线导入，会话工作在托管工作区，终态经三方同步写回
+    traceback: SessionTracebackConfig | None = None
 
 
 class HookServerConfig(BaseModel):
