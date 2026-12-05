@@ -219,7 +219,7 @@ class AppConfig(BaseModel):
     agents_path: str = ""
     # 用户可见品牌名（侧边栏标识、浏览器标签标题、Swagger 标题、CLI help 头），空值回落默认。
     brand_name: str = DEFAULT_BRAND_NAME
-    runtime: str = "claude_sdk"  # claude_sdk (SDK) | claude_cli | opencode | codex_cli
+    runtime: str = "claude_sdk"  # claude_sdk | claude_cli | opencode | codex_cli | dsh
     cli_wrapper: str = ""  # Claude CLI / OpenCode 可选命令前缀
     model: str = ""  # model name (e.g. "alibaba-cn/deepseek-v4-pro" for opencode)
     loop: LoopConfig = LoopConfig()  # 顶层 loop（evaluator / max_iterations，yaml 可配）

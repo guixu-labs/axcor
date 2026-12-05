@@ -54,6 +54,10 @@ def get_provider_env_builder(runtime: str) -> ProviderEnvBuilder:
         from workflow_controller.driver.opencode import OpenCodeDriver
 
         return OpenCodeDriver.provider_env_builder
+    if runtime == "dsh":
+        from workflow_controller.driver.dsh import DshDriver
+
+        return DshDriver.provider_env_builder
     from workflow_controller.driver.protocol import Driver
 
     return Driver.provider_env_builder
@@ -75,6 +79,7 @@ def create_driver(
     - claude_cli: Claude CLI (subprocess, supports OAuth via CLAUDE_CODE_OAUTH_TOKEN)
     - opencode: opencode CLI (subprocess; GLM / third-party endpoints)
     - codex_cli: OpenAI Codex CLI (subprocess `codex exec --json`)
+    - dsh: DeepSeek Harness headless CLI (subprocess, optional runtime binary)
     """
     resolved = resolve_runtime(runtime)
     cli_wrapper = kwargs.pop("cli_wrapper", "")
@@ -106,6 +111,13 @@ def create_driver(
         if cli_wrapper == "cpx":
             kwargs["command_prefix"] = ["cpx"]
         return CodexCLIDriver(**kwargs)
+    if resolved == "dsh":
+        if cli_wrapper:
+            raise ValueError("dsh does not support cli_wrapper")
+        from workflow_controller.driver.dsh import DshDriver
+
+        return DshDriver(**kwargs)
     raise ValueError(
-        f"Unknown runtime: {resolved!r}. Supported: claude_sdk, claude_code, claude_cli, opencode, codex_cli"
+        f"Unknown runtime: {resolved!r}. Supported: claude_sdk, claude_code, claude_cli, "
+        "opencode, codex_cli, dsh"
     )

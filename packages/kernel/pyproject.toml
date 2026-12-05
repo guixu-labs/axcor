@@ -44,6 +44,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+dsh = [
+    "deepseek-harness-runtime-bin>=0.2.2rc2,<0.3",
+]
 dev = [
     "import-linter>=2.13,<3",
     "pytest>=8.0",

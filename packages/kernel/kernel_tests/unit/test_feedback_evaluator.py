@@ -293,6 +293,52 @@ class TestFeedbackEvaluatorLLMCall:
         assert result.feedback == "Add error handling"
 
     @pytest.mark.asyncio
+    async def test_evaluate_uses_owning_session_runtime_for_dsh(self) -> None:
+        """The evaluator query must retain the owning DSH session's launch settings."""
+        response = '{"is_complete": true, "progress": 1.0, "summary": "done", "feedback": null}'
+
+        class FakeDriver:
+            async def query_for_evaluation(self, prompt, **kwargs):
+                yield _make_assistant_event(response, iteration=1)
+
+        evaluator = FeedbackEvaluator(
+            runtime="dsh",
+            provider_index=0,
+        )
+        with patch(
+            "workflow_controller.driver.factory.create_driver",
+            return_value=FakeDriver(),
+        ) as create:
+            result = await evaluator.evaluate([_make_assistant_event()], {}, 1)
+
+        assert result.is_complete is True
+        create.assert_called_once_with(
+            "dsh",
+            cli_wrapper="",
+        )
+
+    @pytest.mark.asyncio
+    async def test_dsh_evaluator_waits_for_iteration_end(self) -> None:
+        """DSH step completion must not truncate evaluator text before iteration end."""
+        response = '{"is_complete": true, "progress": 1.0, "summary": "done", "feedback": null}'
+
+        class FakeDriver:
+            async def query_for_evaluation(self, prompt, **kwargs):
+                yield _make_result_event()
+                yield _make_assistant_event(response, iteration=1)
+                yield _make_event(EventType.ITERATION_END, {"reason": "completed"}, iteration=1)
+
+        evaluator = FeedbackEvaluator(runtime="dsh")
+        with patch(
+            "workflow_controller.driver.factory.create_driver",
+            return_value=FakeDriver(),
+        ):
+            result = await evaluator.evaluate([_make_assistant_event()], {}, 1)
+
+        assert result.is_complete is True
+        assert result.summary == "done"
+
+    @pytest.mark.asyncio
     async def test_evaluate_falls_back_on_llm_failure(self) -> None:
         evaluator = FeedbackEvaluator()
 

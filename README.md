@@ -108,6 +108,7 @@ examples/  conf/  docs/
 - [docs/specs/reviewer-task-goal-live-update.md](docs/specs/reviewer-task-goal-live-update.md) — Reviewer 任务目标会话内更新设计
 - [docs/release-process.md](docs/release-process.md) — 发布流程与版本策略
 - [docs/opencode-file-provenance.md](docs/opencode-file-provenance.md) — OpenCode 文件归因指南
+- [docs/specs/dsh-runtime.md](docs/specs/dsh-runtime.md) — DSH headless runtime 配置、事件映射、pause/resume 与能力矩阵
 
 ## 许可证
 

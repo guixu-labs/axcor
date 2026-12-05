@@ -184,22 +184,30 @@ def _resolve_evaluator(
     if evaluator_name == "always_complete":
         return AlwaysCompleteEvaluator()
 
-    if evaluator_name == "feedback":
+    def feedback_evaluator() -> FeedbackEvaluator:
         reviewer = session_config.reviewer
-        fb_eval = FeedbackEvaluator(
-            model=reviewer.model if reviewer else None,
-            provider_index=reviewer.provider_index if reviewer else None,
+        reviewer_active = reviewer is not None and reviewer.enabled
+        provider_index = session_config.provider_index
+        model = session_config.model
+        if reviewer_active and reviewer.provider_index is not None:
+            provider_index = reviewer.provider_index
+        if reviewer_active and reviewer.model:
+            model = reviewer.model
+        return FeedbackEvaluator(
+            model=model,
+            provider_index=provider_index,
+            runtime=session_config.runtime,
+            cli_wrapper=session_config.cli_wrapper,
         )
+
+    if evaluator_name == "feedback":
+        fb_eval = feedback_evaluator()
         if auth_rotator is not None:
             fb_eval.set_auth_rotator(auth_rotator)
         return fb_eval
 
     if session_config.loop.max_iterations > 0 and evaluator_name is None:
-        reviewer = session_config.reviewer
-        fb_eval = FeedbackEvaluator(
-            model=reviewer.model if reviewer else None,
-            provider_index=reviewer.provider_index if reviewer else None,
-        )
+        fb_eval = feedback_evaluator()
         if auth_rotator is not None:
             fb_eval.set_auth_rotator(auth_rotator)
         return fb_eval

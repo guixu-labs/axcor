@@ -2,7 +2,7 @@
 
 ## 概览
 
-Workflow Controller 是一个**领域无关的 AI Agent 调度框架**，核心是 **Loop Engine + LLM Reviewer** 反馈回路（Ralph Loop：Worker → Reviewer → feedback → Worker）。它通过 **Driver 抽象层**运行 agent（Claude Code SDK 进程内 / Claude CLI 子进程 / opencode CLI 子进程 / Codex CLI 子进程；CLI 类 runtime 支持 GLM 等第三方端点），并在其上提供**可接管控制面**（实时看 / 暂停 / 改 / 继续）。
+Workflow Controller 是一个**领域无关的 AI Agent 调度框架**，核心是 **Loop Engine + LLM Reviewer** 反馈回路（Ralph Loop：Worker → Reviewer → feedback → Worker）。它通过 **Driver 抽象层**运行 agent（Claude Code SDK 进程内 / Claude CLI 子进程 / opencode CLI 子进程 / Codex CLI 子进程 / DeepSeek Harness headless CLI 子进程；CLI 类 runtime 支持 GLM 等第三方端点），并在其上提供**可接管控制面**（实时看 / 暂停 / 改 / 继续）。
 
 > `ops` = operations（调度执行），非 operator。框架不绑定任何领域语义阶段；领域知识靠 plugin / skill / agent / prompt 注入。算子生成是其首个应用场景，但同一个框架可驱动代码迁移、文档工程等任意长 horizon agent 任务。
 

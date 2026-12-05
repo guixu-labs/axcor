@@ -20,7 +20,9 @@ from workflow_controller.driver import factory
 from workflow_controller.driver.claude_cli import ClaudeCLIDriver
 from workflow_controller.driver.claude_sdk import ClaudeSDKDriver
 from workflow_controller.driver.codex_cli import CodexCLIDriver
+from workflow_controller.driver.dsh import DshDriver
 from workflow_controller.driver.opencode import OpenCodeDriver
+from workflow_controller.session.events import EventType
 
 
 @pytest.fixture(autouse=True)
@@ -69,8 +71,35 @@ def test_env_var_overrides_everything(monkeypatch):
 
 def test_unknown_runtime_raises():
     factory.set_config_runtime("bogus")
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="dsh"):
         factory.create_driver(None)
+
+
+def test_dsh_runtime_returns_dsh_driver():
+    driver = factory.create_driver("dsh")
+    assert isinstance(driver, DshDriver)
+
+
+def test_dsh_provider_env_builder_is_registered() -> None:
+    assert factory.get_provider_env_builder("dsh") is DshDriver.provider_env_builder
+
+
+def test_dsh_rejects_cli_wrapper():
+    with pytest.raises(ValueError, match="does not support cli_wrapper"):
+        factory.create_driver("dsh", cli_wrapper="cpx")
+
+
+async def test_dsh_missing_runtime_is_actionable(tmp_path, monkeypatch):
+    monkeypatch.setenv("DSH_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("DSH_BIN", str(tmp_path / "missing-dsh"))
+    driver = factory.create_driver("dsh")
+    events = [
+        event async for event in driver.query("hello", session_id="wfc-test", cwd=str(tmp_path))
+    ]
+    assert events[-1].event_type == EventType.ITERATION_END
+    assert any(
+        event.event_type == EventType.ERROR and "dsh" in event.data["error"] for event in events
+    )
 
 
 def test_resolve_runtime_priority(monkeypatch):

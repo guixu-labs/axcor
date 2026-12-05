@@ -1,0 +1,157 @@
+---
+type: design
+title: "DSH Headless Runtime Driver 设计"
+status: Draft
+created: 2026-12-01
+updated: 2026-12-03
+---
+
+# DSH Headless Runtime Driver 设计
+
+> 为 Workflow Controller 增加正式 `runtime: dsh`。该 runtime 通过 `dsh --profile headless --json` 子进程执行，不调用 `dsh web`、claw Web UI，也不依赖本地 DSH 源码 checkout。
+
+## 1. 目标与非目标
+
+目标：
+
+- `create_driver("dsh")` 返回 `DshDriver`，`runtime: dsh` 可创建并运行 Session。
+- 每个 WFC query 启动一次 headless DSH 进程并消费其 NDJSON 事件流。
+- 首次运行由 DSH 创建持久化 Session；从 `session` 事件读取 id，后续 iteration / WFC resume 使用 `--session-id` 继续。
+- 支持 DSH headless 的 sandbox mode，并固定 approval policy。
+- 把 headless NDJSON 映射为现有 WFC Event。
+- 未安装 DSH runtime 时，仅选择 `runtime: dsh` 失败，且错误可操作。
+
+非目标：
+
+- 不调用 `dsh web`、不爬 Web UI、不调用其他 runtime 的 CLI 冒充 DSH。
+- 不实现 headless 不提供的实时审批响应通道。
+- 不实现工具进程 checkpoint，也不保证暂停时正在执行的工具可精确恢复。
+- 不改变现有 Claude、OpenCode、Codex driver 的行为。
+
+## 2. 执行方式
+
+DshDriver 使用公开 headless CLI：
+
+```bash
+dsh --profile headless \
+  --patch <provider-model-patch.yml> \
+  --json \
+  [--session-id <dsh-session-id>] \
+  -
+```
+
+实际参数顺序由 launcher 语法决定；prompt 通过 stdin 发送。
+
+- `--json` 输出 newline-delimited JSON。
+- `session` 事件携带本次运行的 DSH Session id。
+- `--session-id` 恢复已有持久化 Session；未知 id 会失败。
+- sandbox mode 通过子进程环境 `DSH_PERMISSION_MODE` 选择。
+- approval policy 通过 profile patch 固定为 `never`。
+- headless 没有实时审批响应通道，因此不能用 WFC reviewer 动态回答单次工具审批。
+- 进程退出码 0 且最终原因 `completed` 才视为本轮成功。
+
+## 3. 配置
+
+DSH 启动位置不进入 AppConfig、SessionConfig 或 config API，统一由运行
+Workflow Controller 的进程环境提供：
+
+| 环境变量 | 默认值 | 含义 |
+|---|---|---|
+| `DSH_HOME` | 空 | 必填；必须是隔离路径 |
+| `DSH_BIN` | 空 | 可选 `dsh` 可执行文件；空时从 PATH 解析 `dsh` |
+
+插件侧可以使用 `WFC_DSH_HOME` / `WFC_DSH_BIN` 作为 bridge 启动变量，但 bridge
+必须在启动 DSH driver 前把它们归一化为 `DSH_HOME` / `DSH_BIN`。正常 worker、
+provider probe、FeedbackEvaluator 和 graph session 都读取同一组进程环境变量，
+不得再通过 config API、SessionConfig 或 driver 参数传递 DSH 路径。
+
+DSH 的 `DEEPSEEK_*` provider 环境变量由 DSH 专属 `ProviderEnvBuilder`
+过滤，不加入通用 driver env 白名单。FeedbackEvaluator 统一消费 driver
+事件流直到 `ITERATION_END`，不通过 runtime 字符串判断 DSH 的文本时序。
+
+模型统一使用通用 `model`。provider、profile 和 approval policy 由 driver 固定，首版不开放自定义。
+
+示例：
+
+```bash
+export DSH_HOME=/absolute/path/to/workflow-controller-dsh-home
+export DSH_BIN=/absolute/path/to/dsh
+```
+
+`DSH_HOME` 为空时，在启动进程前失败。不得隐式使用 `~/.dsh`。
+
+每次 query 写一个临时 profile patch：把 `agent-default-model.provider` 固定为 `deepseek-official` 并覆盖 `model`，同时把 `approval.policy` 固定为 `never`。patch 在进程启动前写入、进程结束后删除。
+
+## 4. 参数能力矩阵
+
+| WFC 参数 | 状态 | 行为 |
+|---|---|---|
+| `cwd` | 支持 | 作为 headless 子进程 cwd |
+| `model` | 支持 | 写入 agent-default-model profile patch |
+| `provider` | 固定 | 首版固定 `deepseek-official`，暂不开放自定义 provider route |
+| `permission_mode` | 支持 | 映射到 `DSH_PERMISSION_MODE` sandbox mode |
+| approval policy | 固定 | profile patch 固定为 `never`，没有实时审批回调 |
+| `system_prompt` | 不支持，启动前报错 | headless CLI 无 per-query system prompt 入口 |
+| `agent_name` | 不支持，启动前报错 | headless profile 无 agent preset 选择入口 |
+| `allowed_tools` / `disallowed_tools` | 不支持，兼容忽略 | 工具面由 DSH profile 决定；普通调用和 provider probe 的通用提示都不作为强制限制 |
+| `max_turns` | 不支持，兼容忽略 | headless 无 per-run turn cap；普通调用和 provider probe 的通用提示都不作为强制限制 |
+| `hooks` | 不支持 | headless 是单向 NDJSON 观察流，不能回写 PreToolUse / Stop / gate 决策 |
+| `cli_wrapper` | 不支持，启动前报错 | DSH headless 不允许 `cpx` 等前缀 |
+
+permission mode 映射：
+
+| WFC mode | DSH sandbox mode |
+|---|---|
+| 空 | 不传，使用 profile 默认 |
+| `bypassPermissions` | `danger-full-access` |
+| `read-only` / `plan` | `read-only` |
+| `workspace-write` / `default` / `acceptEdits` | `workspace-write` |
+| `auto` | 不支持，启动前报错 |
+
+其他值在启动前报错。
+
+## 5. Headless NDJSON 事件映射
+
+| Headless 事件 | WFC Event | 说明 |
+|---|---|---|
+| `session` | `ITERATION_START` | `data.session_id` 填 DSH Session id |
+| WFC prompt | `USER_MESSAGE` | 启动进程前发出 |
+| `text` | `ASSISTANT_MESSAGE` | text block |
+| `thinking` | `ASSISTANT_MESSAGE` | thinking block |
+| `tool_call` | `TOOL_USE` + `TOOL_CALL` | 保留 callId / tool / input |
+| `tool_result` | `TOOL_RESULT` | status error / result / structured error 进入现有字段 |
+| `status phase=step_end` | `STEP_FINISH` | 有 usage 时归一化到现有 usage 字段 |
+| `status phase=turn_end` | `ITERATION_END` | reason=error 时先发 ERROR |
+| `final` | 最终边界 | 若前面没有 turn_end，则补一次 ITERATION_END |
+| `error` | `ERROR` + `ITERATION_END` | 进程或协议级错误 |
+
+`turn_end` 与 `final` 必须去重，一轮只发一个 `ITERATION_END`。
+
+## 6. Pause / Resume 语义
+
+- Pause/stop 终止 headless 子进程，query generator 结束，不发 ERROR。
+- Graph 节点由现有 paused/stopped 语义落 `stopped`，不落 `failed`。
+- Resume 启动新的 headless 进程并传 `--session-id <native_session_id>`。
+- DSH 会话上下文由 `dsh_home` + Session id 恢复；工具调用进程不恢复。
+- shell/process 节点恢复后可能重新执行，必须依赖幂等命令或落盘标记。
+- 如果 Session 不存在，headless 在任务开始前报错；driver 发 ERROR + ITERATION_END，并保留明确诊断。
+
+## 7. 打包与依赖
+
+- `workflow-controller-kernel[dsh]` 安装 `deepseek-harness-runtime-bin`，不强制安装 SDK。
+- 默认通过 PATH 查找 `dsh`；`DSH_BIN` 可覆盖。
+- Provider probe 与正常 worker 使用同一进程环境中的 `DSH_HOME` / `DSH_BIN`。
+- `DEEPSEEK_*` env 白名单保持在 DSH 专属能力内；evaluator 统一消费到 `ITERATION_END`，不新增 runtime 特判。
+- 首版只支持 DSH `headless` profile 和 `deepseek-official` provider route；自定义 provider/profile 待后续扩展。
+- 未安装 DSH runtime 时，只有选择 `runtime: dsh` 才报可操作错误。
+- wheel 安装后通过已安装的 `dsh` 入口运行，不依赖 `/tmp` 或本地源码 checkout。
+
+## 8. 测试与验收
+
+- factory：`dsh` 返回 `DshDriver`，缺 DSH 可执行文件错误清晰。
+- NDJSON 映射：session、text、thinking、tool call/result、step_end、turn_end、final、error。
+- 生命周期：正常 completed、stop 无 ERROR、kill 幂等、非零退出收尾。
+- Resume：首次捕获 session id；后续 query 传 `--session-id`；同 `dsh_home`。
+- 参数：system_prompt、agent_name、未知 permission mode、cli_wrapper fail-closed；max_turns 和工具 allowlist 作为兼容提示忽略。
+- Graph：agent pause → stopped，resume → running/completed，已 passed 节点不重跑。
+- 有 DSH runtime 时执行 `dsh --profile headless --json` smoke test；无模型凭据时使用本地 mock model，不伪造外部模型通过。
