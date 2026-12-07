@@ -4,7 +4,7 @@ title: "ADR-0001：采用 git worktree 写者作用域树实现工作区隔离�
 status: Accepted
 owner: "chenyangwang"
 created: 2026-11-23
-updated: 2026-12-02
+updated: 2026-12-04
 related_specs:
   - docs/specs/traceback-workspace-rollback.md
   - docs/specs/rsi-online-repair-loop.md
@@ -97,6 +97,14 @@ Accepted（2026-11-23）。协议于 2026-11-24 冻结（S0a 三轮评审落档�
 | 决策 | 选择 |
 |---|---|
 | D20 落地范围 | **main 落地节点级回滚**：子代理级回滚与派发屏障的决策保留但暂不实施；watchdog 超时检测不在本仓，由 RSI 适配器从 Run 事件流自算；`agent_traceback` 插件暂不删除（snapshot 模式与子代理级对话恢复仍只有插件实现），与内核工作区功能按配置约定互斥并存 |
+
+### 补充决策（2026-12-04）：单 session 迁移不在本仓
+
+需求方确认 main 只做 Graph 的节点级回滚。单 session 迁移（独立对话的工作区模式：会话配置 `traceback` 通道、会话宿主、D5 终态三方同步与 live view）在 `traceback` 分支上已施工，但它服务的对象不是节点回滚，不进 main；Graph run 平面与 graph 插件对它零引用，可整体不搬。决策如下：
+
+| 决策 | 选择 |
+|---|---|
+| D21 单 session 迁移 | **不在本仓**：D1「单 session 文件态」与 D5「终态同步」保留为设计记录、暂不实施；独立对话的 snapshot 模式与子代理级对话恢复继续由 `agent_traceback` 插件提供 |
 
 ## 被否决的方案
 

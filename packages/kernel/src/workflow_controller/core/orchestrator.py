@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import fcntl
 import logging
 import os
 import time
@@ -109,7 +110,7 @@ from workflow_controller.store.event_router import EventStoreRouter
 from workflow_controller.watchdog.core import WatchdogCore
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Mapping
+    from collections.abc import Awaitable, Callable, Iterable, Mapping
 
     from workflow_controller.core.auth_rotator import AuthRotator
     from workflow_controller.core.evaluator import Evaluator
@@ -118,7 +119,51 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-SESSION_DRAIN_TIMEOUT_S = 5.0  # 成员 runtime 任务停后的排空上限（D-state 等卡死形态的兜底等待）
+SESSION_DRAIN_TIMEOUT_S = 5.0  # 成员 runtime 任务停后的排空上限（D-state 等卡死形态的后备等待）
+
+# shutdown 时等 loop 正常退出的超时：超时后 fallback 强制停止驱动子进程，
+# 不再死等 query 结束（长 query 会卡住整个 shutdown 链路）。
+# 与 SESSION_DRAIN_TIMEOUT_S 不同：后者是 deactivate_session 对单个 session
+# runtime task 的后备等待（wait_for+shield，5s）；前者是 shutdown 对全部
+# runtime task 并发等待的正常退出窗口（给长 query 体面退出的机会，10s），
+# 超时后 pool.stop_all() 杀驱动断流，再用 SESSION_DRAIN_TIMEOUT_S 做最终回收。
+RUNTIME_GRACEFUL_DRAIN_S = 10.0
+RUNTIME_CANCEL_DRAIN_S = 1.0
+
+
+class InstanceAlreadyRunningError(RuntimeError):
+    """同目录已有 controller 实例运行，拒绝启动。"""
+
+
+def _consume_task_exceptions(tasks: Iterable[asyncio.Task[None]]) -> None:
+    """消费已完成 runtime task 的异常，避免事件循环关闭时重复告警。"""
+    for task in tasks:
+        if not task.cancelled():
+            task.exception()
+
+
+async def _drain_runtime_tasks(
+    tasks: Iterable[asyncio.Task[None]],
+    timeout: float,
+) -> set[asyncio.Task[None]]:
+    """有界等待 runtime task 并消费异常，返回仍未结束的 task。"""
+    task_set = set(tasks)
+    if not task_set:
+        return set()
+    done, pending = await asyncio.wait(task_set, timeout=timeout)
+    _consume_task_exceptions(done)
+    return pending
+
+
+def _release_instance_lock(instance_lock_fd: int | None) -> None:
+    """释放同目录 controller 实例锁。"""
+    if instance_lock_fd is None:
+        return
+    try:
+        fcntl.flock(instance_lock_fd, fcntl.LOCK_UN)
+    finally:
+        os.close(instance_lock_fd)
+
 
 # 等待重试的固定等待窗；可配化属后续任务，不随初版实现
 _WAIT_RETRY_SECONDS: int = 600
@@ -320,6 +365,18 @@ class Orchestrator:
             logger.info("Deactivated runtime for session %s", session.id)
 
     async def start(self) -> None:
+        # 同目录单实例守卫：flock 排他锁，进程退出（含 SIGKILL）时自动释放
+        lock_path = self._default_project_dir / ".workflow-controller" / "controller.lock"
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        self._instance_lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR)
+        try:
+            fcntl.flock(self._instance_lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(self._instance_lock_fd)
+            self._instance_lock_fd = None
+            raise InstanceAlreadyRunningError(
+                f"检测到 {self._default_project_dir} 下已有 controller 实例运行，拒绝启动"
+            ) from None
         # Load ghost sessions from events.db before anything else, so the UI
         # immediately shows historical sessions on restart.
         self.pool.load_sessions()
@@ -1086,43 +1143,76 @@ class Orchestrator:
             await self._restart_hook_server()
 
     async def shutdown(self) -> None:
-        # 0. run 平面先收尾：驱动收尾轮与 run 键进程终止先于 session 运行时停止
-        for step in self._shutdown_steps:
-            # 关停序的完整性优先于单步骤成败：留痕后继续，不让异常跳过
-            # pool.stop_all/插件卸载/bus 停止等后续收尾步骤
-            try:
-                await step()
-            except Exception:
-                logger.exception("run-plane shutdown step failed; continuing")
-        # 1. Stop every per-session runtime before stopping drivers.
-        runtime_tasks = list(self._loop_tasks.values())
-        for loop in list(self._loops.values()):
-            loop.request_stop()
-        if runtime_tasks:
-            await asyncio.gather(*runtime_tasks, return_exceptions=True)
-        self._loops.clear()
-        self._loop_tasks.clear()
-        self._single_loop = None
-        reviewers = list(self._session_reviewers.values())
-        self._session_reviewers.clear()
-        for reviewer in reviewers:
-            await reviewer.stop()
-        # 2. Cancel + drain the fire-and-forget decision-event emit pool.
-        if self._hook_decision_emitter is not None:
-            await self._hook_decision_emitter.shutdown()
-        # 3. Persist session state before shutdown so ghost sessions survive.
-        #    (_persist_session 已在每次状态变更时实时 UPSERT 到 events.db，
-        #    stop_all 会再 persist 一次终态。无需 _save_sessions 写 JSON。)
-        # 4. Kill worker subprocesses
-        await self.pool.stop_all()
-        # 5. Unload plugins + stop services
-        self._plugin_registry.unload_all()
-        if self._reviewer:
-            await self._reviewer.stop()
-            self._reviewer = None
-        if self._hook_server:
-            await self._hook_server.stop_server()
-        await self.bus.stop()
+        instance_lock_fd = self._instance_lock_fd
+        self._instance_lock_fd = None
+        try:
+            # 0. run 平面先收尾：驱动收尾轮与 run 键进程终止先于 session 运行时停止
+            for step in self._shutdown_steps:
+                # 关停序的完整性优先于单步骤成败：留痕后继续，不让异常跳过
+                # pool.stop_all/插件卸载/bus 停止等后续收尾步骤
+                try:
+                    await step()
+                except Exception:
+                    logger.exception("run-plane shutdown step failed; continuing")
+            # 1. 先停 per-session runtime（有限超时等 loop 正常退出），再停驱动子进程
+            runtime_tasks = list(self._loop_tasks.values())
+            pending: set[asyncio.Task[None]] = set()
+            for loop in list(self._loops.values()):
+                loop.request_stop()
+            if runtime_tasks:
+                pending = await _drain_runtime_tasks(runtime_tasks, RUNTIME_GRACEFUL_DRAIN_S)
+                if pending:
+                    logger.warning(
+                        "%d runtime task(s) did not exit within %ss; "
+                        "proceeding to force-stop driver subprocesses",
+                        len(pending),
+                        RUNTIME_GRACEFUL_DRAIN_S,
+                    )
+            self._loops.clear()
+            self._loop_tasks.clear()
+            self._single_loop = None
+            reviewers = list(self._session_reviewers.values())
+            self._session_reviewers.clear()
+            for reviewer in reviewers:
+                await reviewer.stop()
+            # 2. Cancel + drain the fire-and-forget decision-event emit pool.
+            if self._hook_decision_emitter is not None:
+                await self._hook_decision_emitter.shutdown()
+            # 3. Kill worker subprocesses + 落终态。
+            #    正常退出时幂等（已停止的 driver.stop/kill 为 no-op）；
+            #    超时 fallback 时强制停止驱动子进程 → query 流断裂 → loop 随即退出。
+            #    pool.stop_all 必须执行到，否则 sessions 表残留 state=running。
+            await self.pool.stop_all()
+            # 超时 fallback 后的有界回收：kill 断流后 task 通常毫秒级退出；
+            # 若仍有 task 卡在不可中断形态，取消并短回收，无法终结时告警放行
+            if pending:
+                pending = await _drain_runtime_tasks(pending, SESSION_DRAIN_TIMEOUT_S)
+                if pending:
+                    logger.warning(
+                        "%d runtime task(s) remained after %ss drain; cancelling",
+                        len(pending),
+                        SESSION_DRAIN_TIMEOUT_S,
+                    )
+                    for task in pending:
+                        task.cancel()
+                    pending = await _drain_runtime_tasks(pending, RUNTIME_CANCEL_DRAIN_S)
+                    if pending:
+                        logger.warning(
+                            "%d runtime task(s) remained after cancellation and %ss drain; "
+                            "continuing shutdown",
+                            len(pending),
+                            RUNTIME_CANCEL_DRAIN_S,
+                        )
+            # 4. Unload plugins + stop services
+            self._plugin_registry.unload_all()
+            if self._reviewer:
+                await self._reviewer.stop()
+                self._reviewer = None
+            if self._hook_server:
+                await self._hook_server.stop_server()
+            await self.bus.stop()
+        finally:
+            _release_instance_lock(instance_lock_fd)
 
     def generate_hook_config(self, project_dir: Path | None = None) -> None:
         """写入各 runtime 需要的本地 hook 配置。"""
@@ -2421,6 +2511,8 @@ class Orchestrator:
         self._restarting_sessions = set()
         self._runtime_lock = asyncio.Lock()
         self._single_loop = None
+        # 同目录单实例文件锁 fd（start 时获取，进程生命周期内持有）
+        self._instance_lock_fd: int | None = None
         self._hook_server = None
         self._reviewer = None
         self._session_reviewers = {}
