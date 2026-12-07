@@ -79,10 +79,6 @@ def _filter_dsh_env(env: dict[str, str]) -> dict[str, str]:
 class _DshProviderEnvBuilder(ProviderEnvBuilder):
     """Map WFC provider settings onto DSH's DeepSeek environment."""
 
-    def filter_env(self, env: dict[str, str]) -> dict[str, str]:
-        """Keep only the DSH credential protocol variables."""
-        return _filter_dsh_env(env)
-
     def apply_provider_settings(
         self, env: dict[str, str], settings: ProviderSettings
     ) -> dict[str, str]:

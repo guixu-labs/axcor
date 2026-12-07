@@ -25,6 +25,9 @@ _DRIVER_ENV_KEYS = (
     "ANTHROPIC_MODEL",
     "OPENCODE_CONFIG_CONTENT",
     "model_catalog_path",
+    "DEEPSEEK_API_KEY",
+    "DEEPSEEK_BASE_URL",
+    "DEEPSEEK_MODEL",
 )
 
 
@@ -61,10 +64,6 @@ class ProviderEnvBuilder:
             env["ANTHROPIC_MODEL"] = model
         return env
 
-    def filter_env(self, env: dict[str, str]) -> dict[str, str]:
-        """Keep the provider variables allowed by this driver's environment contract."""
-        return filter_driver_env(env)
-
     def _select_model(self, model: str, env: dict[str, str], host_env: dict[str, str]) -> str:
         """Fall back to the host model for a normal query."""
         return model or host_env.get("ANTHROPIC_MODEL", "")
@@ -81,14 +80,14 @@ class ProviderEnvBuilder:
         """Resolve the model before applying session environment overrides."""
         if for_provider_probe:
             env = self.apply_provider_settings({}, settings) if settings is not None else {}
-            return env.get("ANTHROPIC_MODEL") or requested_model, self.filter_env(env)
+            return env.get("ANTHROPIC_MODEL") or requested_model, filter_driver_env(env)
 
         env = {}
         if settings is not None:
             base_env = {
                 key: value for key, value in host_env.items() if key != "model_catalog_path"
             }
-            env = self.filter_env(self.apply_provider_settings(base_env, settings))
+            env = filter_driver_env(self.apply_provider_settings(base_env, settings))
         return self._select_model(requested_model, env, host_env), {**env, **(env_overrides or {})}
 
 

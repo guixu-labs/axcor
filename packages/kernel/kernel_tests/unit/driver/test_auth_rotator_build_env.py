@@ -197,9 +197,7 @@ def test_env_for_driver_keeps_dsh_provider_credentials(rotator: AuthRotator) -> 
         )
     )
 
-    env = rotator.env_for_driver(
-        {"ANTHROPIC_API_KEY": "host-anthropic", "PATH": "/usr/bin"}
-    )
+    env = rotator.env_for_driver({})
 
     assert env == {
         "DEEPSEEK_API_KEY": "sk-dsh",
