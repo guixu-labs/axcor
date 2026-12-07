@@ -217,8 +217,12 @@ class HookDecisionEmitter:
                 data["block_count"] = decision["block_count"]
             if "n_questions" in decision:
                 data["n_questions"] = decision["n_questions"]
+            if "truncated" in decision:
+                data["truncated"] = decision["truncated"]
             if "subagents" in decision:
                 data["subagents"] = decision["subagents"]
+            if "background_tasks" in decision:
+                data["background_tasks"] = decision["background_tasks"]
             if questions:
                 data["questions"] = self._summarize_questions(questions)
         else:
