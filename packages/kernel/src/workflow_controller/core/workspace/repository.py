@@ -35,9 +35,7 @@ __all__ = [
 ]
 
 import asyncio
-import contextlib
 import os
-import re
 import shutil
 import string
 import uuid
@@ -271,45 +269,11 @@ class WorkspaceRepository:
                 return None
             raise
 
-    async def tree_blob_entries(self, commit: str) -> dict[str, str]:
-        """列出一个提交树的全部 blob：路径 → blob 哈希（子模块等非 blob 项跳过）。"""
-        out = await self._run_repo_git(["ls-tree", "-r", "-z", commit])
-        entries: dict[str, str] = {}
-        for record in out.split("\0"):
-            if not record:
-                continue
-            meta, _, path = record.partition("\t")
-            fields = meta.split()
-            if len(fields) >= 3 and fields[1] == "blob":
-                entries[path] = fields[2]
-        return entries
-
-    async def blob_content(self, commit: str, path: str) -> bytes | None:
-        """提交内一个文件的内容；路径不在树内返回 None。"""
-        try:
-            return await self._run_repo_git_bytes(["cat-file", "blob", f"{commit}:{path}"])
-        except WorkspaceRepositoryError:
-            return None
-
     async def delete_scope_branch(self, scope_key: str) -> None:
         """删除作用域键对应的那一条分支；旧代次分支是回退重放的事实源，不在删除面。"""
         branch = self.scope_branch_for(scope_key)
         if await self.resolve_ref(f"refs/heads/{branch}") is not None:
             await self._run_repo_git(["branch", "-D", branch])
-
-    async def prune_scope_residue(self, workspace_dir: Path, scope_key: str) -> None:
-        """清理无账的半成品建区残留：工作树与同名分支（含代次后缀）一并移除。"""
-        if workspace_dir.exists():
-            with contextlib.suppress(WorkspaceRepositoryError):
-                await self._run_repo_git(["worktree", "remove", "--force", str(workspace_dir)])
-        prefix = self.scope_branch_for(scope_key)
-        out = await self._run_repo_git(
-            ["for-each-ref", "--format=%(refname:short)", f"refs/heads/{prefix}"]
-        )
-        pattern = re.compile(rf"^{re.escape(prefix)}(-e\d+)?$")
-        for branch in (line.strip() for line in out.splitlines()):
-            if branch and pattern.match(branch):
-                await self._run_repo_git(["branch", "-D", branch])
 
     async def _init_bare_repo(self) -> None:
         """初始化裸私有仓：禁 hooks、关换行归一、HEAD 指向集成线。"""
@@ -424,10 +388,6 @@ class WorkspaceRepository:
             stdin_text=stdin_text,
         )
 
-    async def _run_repo_git_bytes(self, args: Sequence[str]) -> bytes:
-        """私有仓级 git 调用，返回原始字节（文件内容读取用）。"""
-        return await self._run_git_bytes(args, git_dir=self.repo_dir)
-
     async def _run_workspace_git(self, workspace_path: Path, args: Sequence[str]) -> str:
         """作用域工作区内 git 调用（环境不带分离变量，由 .git 指针解析）。"""
         return await self._run_git(args, cwd=workspace_path)
@@ -452,15 +412,6 @@ class WorkspaceRepository:
         # stdout 可能再经 stdin 交给 git（ls-files 输出进 update-index/checkout）：
         # surrogateescape 保证非 UTF-8 路径字节可往返；stderr 仅供诊断，替换非法字节即可
         return stdout_bytes.decode("utf-8", "surrogateescape")
-
-    async def _run_git_bytes(
-        self,
-        args: Sequence[str],
-        *,
-        git_dir: Path | None = None,
-    ) -> bytes:
-        """执行 git 子进程并返回原始 stdout 字节（内容读取面）。"""
-        return await self._execute_git(args, env=_git_env(git_dir), cwd=None, stdin_bytes=None)
 
     async def _execute_git(
         self,
