@@ -44,7 +44,10 @@ from workflow_controller.driver.codex_catalog import (
     INVALID_MODEL_CATALOG_ERROR,
     validate_provider_catalog,
 )
-from workflow_controller.driver.codex_hook_trust import check_codex_hook_trust
+from workflow_controller.driver.codex_hook_trust import (
+    CodexHookResponseTooLargeError,
+    check_codex_hook_trust,
+)
 from workflow_controller.driver.codex_store import SubagentProgressMonitor
 from workflow_controller.driver.hooks import CodexHookConfigWriter
 from workflow_controller.driver.provider_env_builder import ProviderEnvBuilder
@@ -286,6 +289,7 @@ class _HookTrustFailure(Enum):
     CLI_UNAVAILABLE = "cli_unavailable"
     TIMED_OUT = "timed_out"
     UNSUPPORTED = "unsupported"
+    RESPONSE_TOO_LARGE = "response_too_large"
     UNTRUSTED = "untrusted"
     PREPARATION_FAILED = "preparation_failed"
 
@@ -493,6 +497,10 @@ class CodexCLIDriver(CLIDriverBase):
             raise ValueError(
                 "The Codex CLI does not support the experimental hooks/list API "
                 "or its required configuration interface. Upgrade the Codex CLI."
+            )
+        if failure is _HookTrustFailure.RESPONSE_TOO_LARGE:
+            raise ValueError(
+                "Codex app-server returned a response larger than 8 MiB while verifying project hook trust."
             )
         if failure is _HookTrustFailure.TIMED_OUT:
             raise ValueError(
@@ -719,6 +727,8 @@ class CodexCLIDriver(CLIDriverBase):
             return _HookTrustFailure.TIMED_OUT
         except (OSError, sqlite3.Error):
             return _HookTrustFailure.PREPARATION_FAILED
+        except CodexHookResponseTooLargeError:
+            return _HookTrustFailure.RESPONSE_TOO_LARGE
         except (ValueError, TypeError, KeyError):
             return _HookTrustFailure.UNSUPPORTED
         finally:

@@ -164,8 +164,9 @@ Codex Driver 遵循[统一的执行准备与查询生命周期](driver-execution
   query/session 相关信息只通过
   hook payload 或 invocation env 传递；`codex_cli.query()` 只接收注入的
   hooks 配置，A 不 import B。
-  跨重启或升级导致解释器路径变化时，旧 hooks 会按未知配置拒绝；确认工作区
-  无需保留后删除 `.codex/hooks.json` 并重启 Workflow Controller 重建。
+  启动命令切换 Python 别名时，若两个别名位于同一目录并指向同一文件，
+  复用原 hooks 命令和定义哈希。别名在不同目录或指向不同文件时，按未知配置拒绝；
+  确认无需保留原定义后可删除 `.codex/hooks.json`，由 Workflow Controller 重建。
 - B 的受管 hooks 按上文的执行准备接口登记授权，由 Codex 依据当前定义哈希实施信任检查。
 
 #### Stop 协议映射

@@ -1275,6 +1275,16 @@ async def test_subscription_activation_checks_hooks_with_same_sanitized_home_as_
         if event != "Stop" or trust_status != "missing"
     ]
     config = {"config": {"projects": {str(project): {"trust_level": "trusted"}}}, "layers": []}
+    if trust_status == "trusted":
+        config["layers"] = [
+            {
+                "name": {"type": "user"},
+                "version": "1",
+                "config": {
+                    "instructions": "x" * (80 * 1024),
+                },
+            }
+        ]
     inventory = {"data": [{"cwd": str(project), "errors": [], "hooks": listed_hooks}]}
 
     def app_server_process(results):
@@ -1358,6 +1368,101 @@ async def test_subscription_activation_checks_hooks_with_same_sanitized_home_as_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("authorization", ["first-use", "revoked", "explicitly-untrusted"])
+async def test_subscription_preparation_respects_disabled_project_layer(
+    monkeypatch, tmp_path, authorization
+):
+    """父目录信任不替代 Codex 实际禁用的项目层。"""
+    from workflow_controller.driver.authorization_history import record_authorizations
+
+    project = (tmp_path / "workspace").resolve()
+    home = tmp_path / "codex"
+    home.mkdir()
+    CodexHookConfigWriter().prepare(project)
+    projects = {str(project.parent): {"trust_level": "trusted"}}
+    if authorization == "revoked":
+        record_authorizations(home, "codex_cli", project, ("project",))
+    if authorization == "explicitly-untrusted":
+        projects[str(project)] = {"trust_level": "untrusted"}
+
+    layer = {"name": {"type": "project", "dotCodexFolder": str(project / ".codex")}}
+    disabled = {
+        "config": {"projects": projects},
+        "layers": [
+            {
+                **layer,
+                "disabledReason": (
+                    "To load project-local config, hooks, and exec policies, "
+                    f"add {project} as a trusted project in {home}/config.toml."
+                ),
+            },
+            {"name": {"type": "user"}, "version": "v1"},
+        ],
+    }
+    enabled = {
+        "config": {"projects": {**projects, str(project): {"trust_level": "trusted"}}},
+        "layers": [layer, {"name": {"type": "user"}, "version": "v2"}],
+    }
+    hooks = [
+        {
+            "sourcePath": str(project / ".codex" / "hooks.json"),
+            "eventName": event[0].lower() + event[1:],
+            "handlerType": "command",
+            "command": groups[0]["hooks"][0]["command"],
+            "enabled": True,
+            "trustStatus": "trusted",
+        }
+        for event, groups in CodexHookConfigWriter.build_config()["hooks"].items()
+    ]
+    inventory = {"data": [{"cwd": str(project), "errors": [], "hooks": hooks}]}
+    server = AsyncMock(returncode=0)
+    server.stdin = Mock()
+    server.stdin.drain = AsyncMock()
+    server.stdout = asyncio.StreamReader()
+    for request_id, result in (
+        (0, {}),
+        (2, disabled),
+        (3, {"version": "v2"}),
+        (4, inventory),
+        (6, enabled),
+        (7, inventory),
+    ):
+        server.stdout.feed_data((json.dumps({"id": request_id, "result": result}) + "\n").encode())
+    server.stdout.feed_eof()
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=server))
+    options = {
+        "provider_binding": SubscriptionBinding(home),
+        "env": {},
+        "hooks": DriverHooks(
+            session_id="s1",
+            runtime_hook_config_valid=lambda: True,
+            hook_server_base_url="http://127.0.0.1:18765",
+        ),
+    }
+    driver = CodexCLIDriver()
+
+    if authorization == "first-use":
+        await driver.prepare_execution(project, **options)
+    else:
+        with pytest.raises(ValueError, match="Could not verify Codex project hook trust"):
+            await driver.prepare_execution(project, **options)
+
+    requests = [json.loads(call.args[0]) for call in server.stdin.write.call_args_list]
+    writes = [request for request in requests if request["method"] == "config/batchWrite"]
+    if authorization == "first-use":
+        assert len(writes) == 1
+        assert writes[0]["params"]["edits"] == [
+            {
+                "keyPath": "projects",
+                "value": {str(project): {"trust_level": "trusted"}},
+                "mergeStrategy": "upsert",
+            }
+        ]
+    else:
+        assert not writes
+
+
+@pytest.mark.asyncio
 async def test_subscription_hook_check_reports_missing_codex_binary(monkeypatch, tmp_path):
     """codex 二进制缺失时提示安装/检查 PATH，而非误导为 hook 未信任。"""
     spawn = AsyncMock(side_effect=FileNotFoundError("codex"))
@@ -1381,13 +1486,23 @@ async def test_subscription_hook_check_reports_missing_codex_binary(monkeypatch,
 
 
 @pytest.mark.asyncio
-async def test_subscription_hook_check_reports_unsupported_codex_cli(monkeypatch, tmp_path):
-    """app-server 不支持实验性 hooks/list（无结果）时提示升级 Codex CLI。"""
+@pytest.mark.parametrize("oversized", [False, True], ids=["unsupported", "oversized-response"])
+async def test_subscription_hook_check_distinguishes_protocol_failures(
+    monkeypatch, tmp_path, oversized
+):
+    """区分缺失 RPC 响应与响应超限。"""
     app_server = AsyncMock()
     app_server.returncode = 0
     app_server.stdin = Mock()
     app_server.stdin.drain = AsyncMock()
     app_server.stdout = asyncio.StreamReader()
+    expected = "does not support the experimental hooks/list API"
+    if oversized:
+        app_server.stdout.feed_data(b'{"id":0,"result":{}}\n')
+        app_server.stdout.feed_data(
+            b'{"id":2,"result":{"config":"' + b"x" * (8 * 1024 * 1024) + b'"}}\n'
+        )
+        expected = "response larger than 8 MiB"
     app_server.stdout.feed_eof()
     spawn = AsyncMock(return_value=app_server)
     monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
@@ -1398,7 +1513,7 @@ async def test_subscription_hook_check_reports_unsupported_codex_cli(monkeypatch
     )
     driver = CodexCLIDriver(codex_bin="codex-old")
 
-    with pytest.raises(ValueError, match="does not support the experimental hooks/list API"):
+    with pytest.raises(ValueError, match=expected):
         await driver.prepare_execution(
             tmp_path,
             provider_binding=SubscriptionBinding(tmp_path / "codex-subscription"),

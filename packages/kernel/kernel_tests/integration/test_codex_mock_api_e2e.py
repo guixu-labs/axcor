@@ -29,6 +29,7 @@ from __future__ import annotations
 import http.server
 import json
 import shutil
+import sys
 import threading
 import tomllib
 from typing import TYPE_CHECKING
@@ -421,7 +422,14 @@ async def test_codex_rejects_revoked_stop_on_query_and_preparation(
         if subscription
         else {"ANTHROPIC_API_KEY": "mock", "ANTHROPIC_BASE_URL": "http://127.0.0.1:1"}
     )
+    bin_dir = tmp_path / "venv" / "bin"
+    bin_dir.mkdir(parents=True)
+    for alias in ("python", "python3"):
+        (bin_dir / alias).symlink_to(sys.executable)
+    monkeypatch.setattr(sys, "executable", str(bin_dir / "python3"))
     CodexHookConfigWriter().prepare(project)
+    hooks_file = project / ".codex" / "hooks.json"
+    original_hooks = hooks_file.read_bytes()
     hooks = DriverHooks(
         session_id="worker",
         runtime_hook_config_valid=lambda: True,
@@ -448,6 +456,13 @@ async def test_codex_rejects_revoked_stop_on_query_and_preparation(
         )
     config = home / "config.toml"
     original = config.read_text()
+    monkeypatch.setattr(sys, "executable", str(bin_dir / "python"))
+    CodexHookConfigWriter().prepare(project)
+    await CodexCLIDriver().prepare_execution(
+        project, env=env, hooks=hooks, provider_binding=binding
+    )
+    assert hooks_file.read_bytes() == original_hooks
+    assert config.read_text() == original
     stop = next(
         entry["trusted_hash"]
         for key, entry in tomllib.loads(original)["hooks"]["state"].items()

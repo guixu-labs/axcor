@@ -29,6 +29,32 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 
+_MAX_RPC_RESPONSE_BYTES = 8 * 1024 * 1024
+
+
+class CodexHookResponseTooLargeError(ValueError):
+    """The app-server sent a JSONL message beyond the hook preflight limit."""
+
+
+async def _read_app_server_line(stream: asyncio.StreamReader) -> bytearray:
+    """Read a bounded JSONL message across StreamReader buffer limits."""
+    response = bytearray()
+    while True:
+        try:
+            chunk = await stream.readuntil()
+        except asyncio.LimitOverrunError as exc:
+            if len(response) + exc.consumed > _MAX_RPC_RESPONSE_BYTES:
+                raise CodexHookResponseTooLargeError from exc
+            response.extend(await stream.readexactly(exc.consumed))
+            continue
+        except asyncio.IncompleteReadError as exc:
+            chunk = exc.partial
+        if len(response) + len(chunk) > _MAX_RPC_RESPONSE_BYTES:
+            raise CodexHookResponseTooLargeError
+        response.extend(chunk)
+        return response
+
+
 async def check_codex_hook_trust(
     proc: asyncio.subprocess.Process, project: Path, *, prepare_in: Path | None
 ) -> bool:
@@ -59,7 +85,7 @@ async def _send_app_server_request(
     await proc.stdin.drain()
     if "id" not in request:
         return {}
-    while line := await proc.stdout.readline():
+    while line := await _read_app_server_line(proc.stdout):
         message = json.loads(line)
         if isinstance(message, dict) and message.get("id") == request["id"]:
             result = message.get("result")
@@ -102,7 +128,7 @@ async def _list_project_hooks(
                 event in hooks
                 or event not in expected
                 or hook["handlerType"] != "command"
-                or hook["command"] != expected[event]
+                or not CodexHookConfigWriter.matches_command(hook["command"], expected[event])
                 or hook["enabled"] is not True
             ):
                 return None
@@ -126,8 +152,24 @@ async def _codex_trust_config(
     projects = result["config"].get("projects") or {}
     levels = [projects.get(str(path), {}).get("trust_level") for path in (cwd, *cwd.parents)]
     trust = False if "untrusted" in levels else True if "trusted" in levels else None
+    layers = result["layers"]
+    project_folder = str(cwd / ".codex")
+    disabled_reason = next(
+        (
+            layer.get("disabledReason")
+            for layer in layers
+            if layer["name"]["type"] == "project"
+            and layer["name"].get("dotCodexFolder") == project_folder
+        ),
+        None,
+    )
+    if disabled_reason:
+        missing_trust = disabled_reason.startswith(
+            f"To load project-local config, hooks, and exec policies, add {cwd} as a trusted project in "
+        )
+        trust = None if trust is not False and levels[0] is None and missing_trust else False
     version = next(
-        (layer["version"] for layer in result["layers"] if layer["name"]["type"] == "user"),
+        (layer["version"] for layer in layers if layer["name"]["type"] == "user"),
         None,
     )
     return trust, version
