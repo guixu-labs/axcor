@@ -1,4 +1,4 @@
-# 内核测试与接口约定同步施工设计
+# 内核可执行规范与基线同步设计
 
 ## 状态
 
@@ -11,7 +11,7 @@
 2. 需求与回归登记：采用棘轮策略，历史项不强制一次性补齐。
 3. HTTP 接口分工：OpenAPI 管结构，manifest 管语义。
 4. 行为等价豁免：通过 GitHub PR 标签 `test-sync: behavior-neutral` 执行。
-5. 弱断言检测：mutation testing 先试点报告，不作为合入门禁。
+5. 弱断言检测：coverage 与 mutation testing 移入后续可选扩展，不进入本施工目标。
 
 ## 背景
 
@@ -26,7 +26,11 @@
 
 ## 目标
 
-1. 内核行为变更能强制触发对应的测试、接口或文档更新。
+本设计融合两个主题：**Executable Spec** 与 **Snapshot / Approval Testing**。
+
+Executable Spec 把需求与历史缺陷回归登记为机器可读事实源，并让测试通过治理层与需求 ID 显式绑定可执行行为；Snapshot / Approval Testing 把可自动生成的结构面固化为提交基线，文档由基线渲染，漂移由 CI 拦截。
+
+1. 内核行为变更能在 PR 最终状态中强制触发对应的测试、接口或文档更新。
 2. 新测试优先复用共享测试台架，不再从零搭建同类环境。
 3. 旧测试有明确生命周期：继续维护、迁移为接口/场景测试，或登记后删除。
 4. OpenAPI 继续作为 HTTP 结构化接口事实源；manifest 只治理 OpenAPI 表达不了的接口语义。
@@ -38,7 +42,7 @@
 1. 不追求全仓一次性补齐需求 ID；从高风险生命周期链路开始。
 2. 不自动改写测试断言或验收期望。
 3. 不把所有私有函数测试一刀切禁止；实现级测试允许存在，但不作为共享资产。
-4. 不引入全仓强制 mutation testing；后续只按变更范围试点。
+4. 不把 coverage 或 mutation testing 纳入当前施工；二者仅作为后续可选扩展。
 5. 不改变内核公开 API 的兼容策略；本设计只补同步与治理机制。
 
 ## 测试分层与标记
@@ -53,12 +57,12 @@
 | Regression | 固定历史缺陷与真实故障形态 | fixture、离线 gateway、live 测试 | 默认高价值；须记录缺陷来源、触发条件与期望行为，live 与 offline 分离 |
 | Unclassified | 存量测试尚未治理分类；由缺少治理层标记隐式表示 | 无 | 仅限棘轮冻结的存量用例；nodeid 基线只减不增 |
 
-治理层固定为 4 个长期标记：`contract`、`scenario`、`implementation`、`regression`。未声明治理层标记即为隐式 `unclassified` 状态，不注册 pytest marker、不显式书写。仓库工具测试不参与内核治理层规则；只有当工具本身暴露稳定 CLI 或公开行为时，才按 `contract` 或 `scenario` 归类。
+治理层固定为 4 个长期标记：`contract`、`scenario`、`implementation`、`regression`。未声明治理层标记即为隐式 `unclassified` 状态，不注册 pytest marker、不显式书写。治理层规则只适用于内核行为测试；仓库工具测试默认不参与，只有当工具本身暴露稳定 CLI 或公开行为时，才按 `contract` 或 `scenario` 归类。
 
 层标记规则：
 
-1. 新增测试必须声明一个治理层标记。
-2. 修改测试时必须确认或修正治理层标记。
+1. 新增内核行为测试必须声明一个治理层标记；`tooling/` 中的仓库工具测试不要求。
+2. 修改内核行为测试时必须确认或修正治理层标记；修改仓库工具测试时不要求。
 3. 存量测试可以保持隐式 `unclassified`，不得按目录批量补标记。
 4. 架构门禁生成测试 inventory 并冻结 `unclassified` 的 nodeid 基线，只允许删除，不允许新增。
 5. 一个测试只能有一个治理层标记；`slow`、`integration`、`e2e`、`live_llm` 等运行属性标记可以并存。
@@ -89,11 +93,11 @@
 4. 创建 `RunCoordinator`
 5. 提供 `start_run()`、`await_terminal()`、`events()`、`members()` 等最小操作面
 
-施工时保持原测试语义不变，先做纯迁移。后续再把 `test_run_recovery.py`、`test_run_reload.py`、`test_run_identity.py` 等横向导入迁移到共享台架。
+施工时保持原测试语义不变，先做纯迁移。阶段 1 一并迁移 `test_run_reload.py`、`test_run_identity.py` 等既有测试文件互导；`test_run_recovery.py` 的装配代码也迁移到共享台架，测试语义不变。
 
 新增架构门禁：禁止 `test_*.py` 之间互相导入；共享代码只能从 support 文件导入。该规则用棘轮方式落地，先冻结既有违规，只减不增。
 
-### 2. 需求覆盖追踪与变更提示
+### 2. Executable Spec：需求覆盖追踪与变更提示
 
 新增机器可读需求登记文件 `docs/requirements/kernel.yaml`，需求与历史缺陷回归共用该文件，用 `kind` 区分。初始只登记高风险行为：
 
@@ -157,7 +161,7 @@ async def test_boot_recovers_unfinished_run():
 
 第一阶段采用棘轮：历史行为与历史缺陷不强制一次性登记，新增和修改的行为或回归测试必须绑定 ID。
 
-### 3. OpenAPI 与 manifest 分工
+### 3. Snapshot / Approval Testing：OpenAPI 与 manifest 分工
 
 当前 `manifest.yaml` 手工登记路由方法、路径和状态码。路由注册的真实事实源是 FastAPI 应用；这会形成结构面双写，路由增删、路径改写或参数变更时可能出现代码已变而 manifest 未同步。自定义 YAML 也难以表达 query 参数、request body、response schema、必填字段和枚举等结构信息。
 
@@ -174,6 +178,11 @@ OpenAPI 落地要求：
 2. 快照只覆盖内核正式路由面，排除调试与临时路由
 3. 接口测试比较当前生成结果与快照，失败时输出结构化 diff 摘要
 4. 路径、方法、请求/响应 schema、参数结构不在 manifest 中重复维护
+5. 快照生成器调用生产 `create_app()` 装配路由，不手写第二套路由表
+6. 装配后为 `app.state.api` 注入最小 CoreAPI 桩，仅满足路由模型解析，不触发 lifespan
+7. 插件 router 与调试路由不进入 OpenAPI 快照；只导出内核正式路由面
+8. 导出前过滤 `$ref` 指向的临时对象，递归设置 schema key、路径、方法与响应码为稳定排序
+9. JSON 使用固定缩进、UTF-8 与换行格式；排除 server URL、运行时端口等环境相关字段
 
 `manifest.yaml` 只保留 OpenAPI 无法治理的产品约定语义：
 
@@ -192,6 +201,14 @@ OpenAPI 的边界同样明确：它能发现结构漂移，不能证明实现返
 2. manifest 提供分类、事件词与行为要求
 3. 生成脚本合并渲染 `docs/api-contract.md`
 4. 同步测试拦截生成结果与人读文档漂移
+
+Snapshot / Approval Testing 边界：
+
+1. 可进入快照的对象必须可由单一来源确定性生成，例如 OpenAPI 结构、manifest 渲染结果与人读文档。
+2. 基线变化必须由开发者显式更新并提交；CI 只报告差异，不自动提交当前实现输出。
+3. 快照只锁定结构或形态，不自动认定新输出正确；输出正确性仍由接口测试和人工评审判断。
+4. 优先使用结构化基线；避免把完整业务对象或时间、路径、随机值直接写入快照。
+5. 生成前对可选字段、路径、schema key、事件名做稳定排序，避免无行为变化的噪声。
 
 ### 4. 变更敏感同步门禁
 
@@ -267,7 +284,9 @@ items:
 4. 架构门禁要求清单只减不增
 5. 不新增长期 `skip` 或 `xfail`；历史既有项单独冻结
 
-### 6. 覆盖与弱断言检测
+### 6. 后续可选扩展：覆盖与弱断言检测
+
+本节不属于当前施工目标；在主体机制稳定运行后再评估是否启用。
 
 第一阶段只引入按变更范围的 coverage 汇报：
 
@@ -282,13 +301,49 @@ items:
 3. 杀不掉 mutant 的测试列为弱断言候选
 4. 不直接阻断合入，先产出报告与修复建议
 
+## 质量指标
+
+先采用最小指标集衡量机制效果，指标只做周期性观察，不作为合入门禁。施工前采集一次基线，之后每 4 周统计一次。
+
+数据来源与产出：
+
+1. 新增与修改测试、治理层标记、`unclassified` 基线和 `test_*.py` 互导数来自 git diff 与测试源码静态扫描
+2. requirement / regression 绑定与 active requirement 覆盖来自 `kernel.yaml` 和 pytest collect 的测试元数据
+3. Run 平面台架复用率来自测试源码中 `RunPlaneHarness` 引用扫描
+4. 豁免率与合入后补测试数来自 GitHub PR 标签、PR 变更文件和合入后 14 天内的后续 PR 数据
+5. 指标由脚本汇总为 Markdown 报告，基线值随设计文档提交；报告只入仓，不加入 CI 阻断条件
+
+| 指标 | 目标 |
+|---|---|
+| 新增测试治理标记覆盖率 | 100% |
+| 新增 `unclassified` 数 | 0 |
+| Run 平面新测试台架复用率 | 100% |
+| `test_*.py` 互导数 | 0 |
+| `contract` / `scenario` requirement 绑定缺失数 | 0 |
+| active requirement 无测试数 | 逐步下降 |
+| behavior-neutral 豁免率 | 保持低位并观察 |
+| 合入后 14 天内补测试的行为变更 PR 数 | 逐步下降 |
+
+指标定义：
+
+1. 新增测试治理标记覆盖率 = 有治理层标记的新增测试数 / 可治理的新增测试总数。
+2. 新增 `unclassified` 数 = 不在基线中且缺少治理层标记的新增测试 nodeid 数。
+3. Run 平面新测试台架复用率 = 使用 `RunPlaneHarness` 的 Run 平面新增测试数 / Run 平面新增测试总数。
+4. `test_*.py` 互导数 = 测试文件之间的绝对或相对 import 数量。
+5. requirement 绑定缺失数 = `contract` / `scenario` 测试中缺失有效需求 ID 的数量。
+6. active requirement 无测试数 = 状态为 active 且没有绑定非 skip 测试的 requirement 数。
+7. behavior-neutral 豁免率 = 使用豁免标签的敏感路径 PR 数 / 命中敏感路径的 PR 总数。
+8. 合入后 14 天内补测试的行为变更 PR 数 = 合入时缺少测试同步，随后 14 天内追加测试的 PR 数。
+
+汇报结论按改善、无变化、恶化三分类，并记录下一步动作；不把测试行数或测试数量增长作为质量目标。
+
 ## 施工计划
 
 ### 阶段 1：测试台架迁移
 
 1. 新增 `kernel_tests/support/run_plane.py`
 2. 迁移 `FakeSO`、`FakeDriver`、`FakeFactory`、`Harness`
-3. `test_run_coordinator.py` 改为导入共享台架
+3. `test_run_coordinator.py` 与既有横向导入旧 helper 的 Run 平面测试改为导入共享台架
 4. 增加禁止测试文件互导的棘轮门禁
 5. 运行 Run 平面相关测试与架构测试
 
@@ -316,12 +371,10 @@ items:
 4. 增加 behavior-neutral 豁免约定
 5. 输出缺失同步面报告
 
-### 阶段 5：测试债务与弱断言治理
+### 阶段 5：测试债务治理
 
 1. 新增 `test_debt.yaml` 与只减不增门禁
 2. 迁移或删除第一批确认过时测试
-3. 试点按变更范围 coverage 报告
-4. 评估 mutation testing 成本后决定是否进入常规 CI
 
 ## 影响文件
 
@@ -347,7 +400,7 @@ items:
 
 ## 验收标准
 
-1. `RunPlaneHarness` 成为 Run 平面测试的唯一共享装配入口。
+1. `RunPlaneHarness` 成为新增 Run 平面测试的唯一共享装配入口；既有横向导入只减不增，阶段 1 内的既有互导清零。
 2. 不存在 `test_*.py` 之间的新横向导入；既有违规只减不增。
 3. 新增或修改的 `contract` / `scenario` 测试均绑定有效需求 ID。
 4. active 需求至少有一个非 skip 测试；测试引用的需求 ID 与需求登记的文档位置均有效。
@@ -367,4 +420,4 @@ items:
 | OpenAPI 快照产生大量噪声 | 快照只包含正式路由面；测试失败时输出结构化 diff 摘要 |
 | 变更门禁误伤重构 | 提供 behavior-neutral 豁免，并在报告中给出映射原因 |
 | 接口文档生成过度复杂 | 保持单一渲染入口；生成逻辑不超过 OpenAPI 与 manifest 合并 |
-| mutation testing 成本过高 | 只试点变更模块，先报告不阻断 |
+| coverage / mutation 扩展引入额外复杂度 | 保持为后续可选项，不进入当前施工目标与 CI 阻断条件 |
