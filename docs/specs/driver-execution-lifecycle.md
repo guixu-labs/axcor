@@ -1,6 +1,6 @@
 # Driver 执行准备与查询生命周期
 
-本文定义所有 Worker Driver 共同遵循的目标契约。Session 持有执行上下文与原生会话 ID，并为每轮创建新的 Driver。各 Driver 实现自身必需条件的准备、复查和执行，包括进程内与子进程运行时。没有额外权限或配置要求的 Driver 可以直接返回就绪，仍经过同一调用流程。
+本文定义所有 Worker Driver 共同遵循的执行约定。Session 持有执行上下文与原生会话 ID，并为每轮创建新的 Driver。各 Driver 实现自身必需条件的准备、复查和执行，包括进程内与子进程运行时。没有额外权限或配置要求的 Driver 可以直接返回就绪，仍经过同一调用流程。
 
 ## 公开接口
 
@@ -99,10 +99,10 @@ sequenceDiagram
 
 ## 迁移与验收
 
-- 所有 Worker Driver 接入统一入口。用 `prepare_execution()` 取代旧的 `validate_session_hooks()`，移除公开参数 `allow_hook_pretrust`。需要首次准备的直接调用迁移到 `prepare_and_query()`。当前无已知仓外调用，按一次性迁移处理。会话恢复与授权历史记录仅覆盖采用本契约后创建的会话。
+- 所有 Worker Driver 接入统一入口。用 `prepare_execution()` 取代旧的 `validate_session_hooks()`，移除公开参数 `allow_hook_pretrust`。需要首次准备的直接调用迁移到 `prepare_and_query()`。当前无已知仓外调用，按一次性迁移处理。会话恢复与授权历史记录仅覆盖采用本约定后创建的会话。
 - 已有的按轮授权写入应迁移到准备路径。具体信任机制由各 runtime 定义，包括 [Codex 的 hook 信任](codex-cli-runtime.md#执行准备与信任校验)。
 - 通过 Session 的启动与恢复入口验证成功、失败、取消及重试，通过公开 Driver 查询入口验证权限撤销后本轮未执行、直接调用的首次准备与后续复查，以及供应商探测无授权写入。已就绪的会话还需覆盖删除授权、重启服务后恢复失败。没有额外前置条件的 Driver 也应覆盖同一启动和查询入口。
 
 ## 范围外
 
-采用本契约前创建的会话，其授权记录回填与恢复兼容均在范围外。
+采用本约定前创建的会话，其授权记录回填与恢复兼容均在范围外。
