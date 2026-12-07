@@ -20,7 +20,7 @@
 实际测试形态也反映出这个问题：
 
 1. 内核测试约 5 万行，只有少数文件复用本地 helper；大量装配代码直接住在 `test_*.py` 中。
-2. Run 平面已有高质量测试台架雏形（`FakeSO`、`FakeDriver`、`Harness`），但位于 `test_run_coordinator.py`，其他测试只能复制或从测试文件横向导入。
+2. Run 平面已有局部共享雏形（`_run_plane_stubs.py` 中的 `StubBus`、`StubPool`、`PoolFactsMixin`），但 `FakeSO`、`FakeDriver`、`Harness` 仍住在 `test_run_coordinator.py`；多个 Run 平面测试只能横向导入测试文件，HTTP 平面还存在同形 stub 拷贝。
 3. 生产私有符号导入和 `monkeypatch.setattr` 数量较多。新测试倾向绕过公开接口重新搭桩，旧测试则随实现细节变化而过时。
 4. HTTP 接口约定已有单一事实源与文档生成机制，但尚未推广到 OpenAPI 结构面、需求行为、事件语义和测试资产复用。
 
@@ -85,6 +85,8 @@ Executable Spec 把需求与历史缺陷回归登记为机器可读事实源，�
 4. `RunPlaneHarness`
 5. 常用成员结局与通知构造器
 
+`unit/run_plane/_run_plane_stubs.py` 一并并入共享台架，迁移完成后删除该局部 stub 文件；`RunPlaneHarness` 与其依赖的 Stub 对象只保留这一处 Run 平面装配源。`http/_runs_api_stubs.py` 服务 HTTP 路由测试装配，不属于 Run 平面台架，后续由 HTTP 测试支撑专项处理。
+
 `RunPlaneHarness` 的职责：
 
 1. 创建临时 `RunStore` 与 `SessionRunAffiliationService`
@@ -114,7 +116,7 @@ id: RUN-RECOVERY-001
 kind: requirement
 title: 进程重启后恢复未终态 run
 status: active
-spec: docs/ARCHITECTURE.md#run-身份
+spec: docs/ARCHITECTURE.md#run-身份workflow-run-记账层
 layer: scenario
 ```
 
@@ -133,7 +135,7 @@ trigger:
   - controller 重启时存在未终态 run
 expected:
   - 重启后 run 不进入 completed
-spec: docs/ARCHITECTURE.md#run-身份
+spec: docs/ARCHITECTURE.md#run-身份workflow-run-记账层
 layer: regression
 ```
 
@@ -151,7 +153,7 @@ async def test_boot_recovers_unfinished_run():
 
 1. marker 中的需求 ID 必须存在且 `active`
 2. active 需求至少绑定一个非 skip 测试
-3. 需求引用的文档位置存在
+3. 需求引用的文档位置存在；`spec` 必须使用 Markdown 标题生成的完整 GitHub 标题标识，门禁按精确标识匹配，不做前缀匹配
 4. 不允许测试引用已删除或 inactive 的需求
 5. 登记文件没有孤儿记录
 6. `contract` 与 `scenario` 测试必须绑定需求 ID，`regression` 测试必须绑定回归 ID
@@ -390,18 +392,21 @@ items:
 修改：
 
 1. `packages/kernel/kernel_tests/unit/run_plane/test_run_coordinator.py`
-2. 横向导入旧 helper 的 Run 平面测试
-3. `packages/kernel/kernel_tests/contract/manifest.py`
-4. `packages/kernel/kernel_tests/contract/test_doc_sync.py`
-5. `scripts/generate_api_contract_doc.py`
-6. `docs/ARCHITECTURE.md`
-7. `.github/workflows/ci.yml`
-8. 根 `pyproject.toml` 的 pytest marker 注册
+2. `packages/kernel/kernel_tests/unit/run_plane/_run_plane_stubs.py`（迁入共享台架后删除）
+3. 横向导入旧 helper 的 Run 平面测试
+4. `packages/kernel/kernel_tests/contract/manifest.yaml`
+5. `packages/kernel/kernel_tests/contract/manifest.py`
+6. `packages/kernel/kernel_tests/contract/test_doc_sync.py`
+7. `scripts/generate_api_contract_doc.py`
+8. `docs/api-contract.md`（生成产物，随生成脚本更新）
+9. `docs/ARCHITECTURE.md`
+10. `.github/workflows/ci.yml`
+11. 根 `pyproject.toml` 的 pytest marker 注册
 
 ## 验收标准
 
-1. `RunPlaneHarness` 成为新增 Run 平面测试的唯一共享装配入口；既有横向导入只减不增，阶段 1 内的既有互导清零。
-2. 不存在 `test_*.py` 之间的新横向导入；既有违规只减不增。
+1. `RunPlaneHarness` 成为新增 Run 平面测试的唯一共享装配入口；阶段 1 内 Run 平面既有互导清零，`unit/run_plane/_run_plane_stubs.py` 删除。
+2. 不存在 `test_*.py` 之间的新横向导入；Run 平面以外既有互导由棘轮冻结，只减不增。
 3. 新增或修改的 `contract` / `scenario` 测试均绑定有效需求 ID。
 4. active 需求至少有一个非 skip 测试；测试引用的需求 ID 与需求登记的文档位置均有效。
 5. OpenAPI 快照、manifest、`docs/api-contract.md` 三者由生成与互锁测试保持一致。
