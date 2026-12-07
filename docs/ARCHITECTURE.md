@@ -395,6 +395,37 @@ class RunRecord:
 9. 等人口径不变——manual 队列/gate_question/NL 启发式三路径行为不动；
 10. 名册纪律——sessions 名册恒守护进程库；`_persist_session` 字段面是 ghost 恢复的唯一依据。
 
+## 工作区隔离与节点回滚
+
+> graph 插件的可选能力，由工作流 yaml 顶层 `traceback.enabled` 开启；关闭时 run 平面与 graph 插件的行为不变。
+
+**模型**：开启后每个可能写文件的节点（agent 成员与 bash 节点同径）拥有独立 git worktree，全部住在一棵写者作用域树里——集成根（集成线，根检出就是 `$WORK_DIR`）→ 节点主写者作用域（executor 与 verifier 共用）。核心只认识作用域；节点、验收、回滚代与 DAG 语义留在 graph 插件，两者经 SDK 的动作 / 通知协议交互。
+
+**分工**：
+
+| 部件 | 位置 | 职责 |
+|---|---|---|
+| 协议类型 | `plugin/workspace.py` | 建区 / 终态提交 / 集成 / 废弃 / 集成线回退动作与对应通知（数据类，JSON 可序列化） |
+| 作用域记录 | `core/workspace/scope_tree.py`、`scope_ledger.py` | 作用域树内存记录与 `scopes` 表读写：状态、两层代次、工作区引用、双基线 |
+| 工作区编排 | `core/workspace/manager.py` | worktree 生命周期、物化、闸门内提交、集成、废弃、回收 |
+| 集成协调 | `core/workspace/integration.py` | 串行集成、按路径构造集成树、两档冲突检测、集成线回退与换序重放 |
+| 私有仓 | `core/workspace/repository.py` | 私有仓布局、基线导入、分支与 worktree 操作（git 子进程出口之一，另一处是 `integration.py`） |
+| 路径策略 | `core/workspace/manifest.py`、`claims.py` | 集成策略 × 回滚策略两维清单；claims 登记与相交判定 |
+| 操作日志 | `core/workspace/oplog.py` | 三阶段 saga：意图先行、git 写后记新头、落账收尾；崩溃后三态核对，分叉即停 |
+| 检查点 | `core/checkpoints.py` | `scope_checkpoints` 表读写（`scope_start` / `terminal`） |
+| 树运行时 | `core/workspace/tree_runtime.py`、`recovery.py` | 每 run 一棵树的装配入口；崩溃后按盘上树配置与记录表重建 |
+| 闸门 | `core/workspace/gate.py` | 单作用域写入静止状态机 |
+
+**接线**：graph 驱动纯决策——节点出生先发 `PrepareScopeWorkspace`，建区回执到达才派 session / process（cwd 与 `WORK_DIR`、`WORKSPACE_DIR` 指向节点工作区）；executor 完成发 `CommitScopeTerminal`（落 `terminal` 检查点）后 verifier 才启动；验收通过进 `awaiting_integration`，`IntegrateScope` 回执才落 `passed`。RunCoordinator 是唯一执行者：首个工作区动作到达时惰性建树（`tree_id = run_id`，根作用域 `<run_id>-root`），动作经树执行，结果与失败一律通知回投；驱动的编排状态引用对核心不透明。检查点落账固定「编排状态版本先持久化 → 闸门内文件提交 → 检查点行 → 发布」。
+
+**集成与冲突**：节点集成只把 `merge` 路径的 diff 应用到集成线，`writer_local` 路径留在作用域分支与检查点里。冲突判定两档（`conflict_policy`）：`git_merge`（默认）三方合并干净即放行；`strict` 路径集重叠即拒绝。冲突发 run 键事件 `fault.workspace_conflict`；节点声明的 `writes` 在 `claims.enforce` 开启时做建区预检（拒绝发 `workspace.claim_rejected`）；闸门未能静止发 `fault.scope_quiesce_failed`。
+
+**回滚**：三类节点回滚链都是异步 op（`rollback_node`、`rollback_nodes`；应答通道只登记并返回 operation_id）——未合并 = 废弃目标作用域及后代、在当前集成头重建；已合并 = `RetractIntegrationLine` 回退集成线 + 保留者换序重放 + root epoch+1；批量 = 单 operation 整体推进。链在 Run 暂停期照常推进并完成，失败时 Run 保持暂停。`reload_definition` 只在暂停态受理，重读工作流定义并保留节点状态与产物。回执字段（实际重置集、逐目标还原方式等）供外部控制方核对。
+
+**接口面**：CoreAPI（`api/run_api.py`）提供作用域 / 检查点 / 操作查询、回滚受理与定义重载方法；内核 HTTP 已有 `POST /api/v1/runs/{id}/driver/op` 与 `GET /api/v1/runs/{id}/events`，专用路由由控制台发行包装配。run 键事件（`node_history`、`nodes_rollback`、`definition_reloaded` 与工作区故障事件）写入 `run_events`，不进 session 事件总线。
+
+**边界**：只到节点级——子代理级回滚、派发屏障、独立对话的工作区模式不在本仓，独立对话的快照与对话恢复继续由 `agent_traceback` 插件提供。隔离是协作式保证，不是安全沙箱。
+
 ## Event Store
 
 - **SQLite WAL 模式** — 允许 Web、Headless 并发读写

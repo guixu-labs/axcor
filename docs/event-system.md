@@ -503,7 +503,27 @@ SSE event_stream (sse_routes.py:48)
   → VirtualLog / SessionDetailView / WatchdogAlerts 渲染
 ```
 
-## 7. 已知问题与注意事项
+## 7. Run 平面事件（`run_events`）
+
+run 平面的事件不走 session 事件总线，写守护进程级单库里的 `run_events` 表（RunStore 管理 schema），按 run 聚合，经内核 HTTP `GET /api/v1/runs/{id}/events?cursor=&limit=` 增量读取（应答 `{events, next_cursor, limit}`，游标翻页；run 键事件与 run 名下成员会话的事件两表合并有序）。两类来源：
+
+- **驱动发出**：驱动的 `EmitEvent(event_type, data)` 动作由 RunHost 的 `emit_run_event` 落表。
+- **协调器发出**：工作区动作的故障与预检结果尽力落表（`_emit_run_event_best_effort`，落表失败只记日志，不影响动作回执）。
+
+| 事件 | 时机 | 数据要点 |
+|---|---|---|
+| `node_history` | 节点每次相位变化（`running` / `passed` / `failed` / `stopped`） | `graph_id`、`node_id`、`attempt`、`status`、`gen`、`started_at` / `finished_at`、执行会话与验收字段；`running` 且工作区已建区时带 `checkpoint: {kind: "git", ref, commit}`（本次尝试的 `scope_start` 检查点引用，可直接作回滚请求的 `checkpoint_id`） |
+| `node_state`、`graph_started` / `graph_paused` / `graph_resumed` / `graph_failed` 等按图状态命名的事件 | 节点与图状态变化 | `graph_id`、`node_id` + `status`；`graph_failed` 带失败节点列表 |
+| `projection_updated` | 驱动投影有变更 | 通知消费方重新读取 `GET /api/v1/runs/{id}/state` |
+| `node_rollback` / `nodes_rollback` | 回滚链落账 | 实际重置集 `reset`、`discarded`、`restored`、`new_gen`、`new_root_epoch`、`reason`；批量事件另带 `targets`、`merged_from`、`line_retracted_to`、`preserved` |
+| `definition_reloaded` | 暂停态重载工作流定义成功 | `workflow`、`added_nodes`、`yaml_path` |
+| `fault.workspace_conflict` | 节点集成冲突 | `scope_id`、`parent_scope_id`、`conflict_paths`、`base_commit`、`writer_head`、`parent_head` |
+| `fault.scope_quiesce_failed` | 工作区闸门未能静止、操作未执行 | `action`、`error` |
+| `workspace.claim_rejected` | `claims.enforce` 开启时节点建区被拒 | `scope_key`、`claims`、`conflicts[{holder_scope_id, claims}]` |
+
+`fault.*` 是 watchdog 的开放词表前缀（`watchdog/fault.py`）。上表两个 run 平面故障事件的产生源是协调器的工作区桥，不经检测规则，payload 是领域事实而非 `Alert` 序列化；外部适配器把它们与超时信号同级当作停止信号消费。`graph_paused` 与图终态事件在场是适配器自算节点累计超时的前提（暂停不计时）。
+
+## 8. 已知问题与注意事项
 
 1. **EventBus 无 unsubscribe**：`observe`/`intercept` 只 append，无移除 API。插件卸载后回调留在列表里，但回调内部检查 `_orchestrator is None` 后早返回，不会崩溃。
 2. **观察者串行阻塞**：`_process_observers` 单 task，同 type 观察者按注册顺序串行 await，一个慢观察者会阻塞后续事件（含其他观察者的事件）。watchdog/breather 的 `on_event` 都是纯内存操作，不会慢；自定义插件需注意。拦截器通道 inline 阻塞调用方，但控制事件频率低、链短。
