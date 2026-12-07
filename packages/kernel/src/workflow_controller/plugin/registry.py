@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING, Any
 
 import yaml
 
-from workflow_controller.plugin.base import FormatInterpreter, Plugin, PluginConfig
+from workflow_controller.plugin.base import Plugin, PluginConfig
 from workflow_controller.plugin.context import PluginServices
 
 if TYPE_CHECKING:
@@ -483,26 +483,8 @@ class PluginRegistry:
             None,
         )
 
-    def format_interpreters(self) -> dict[str, FormatInterpreter]:
-        """全部已装载插件的格式解释器合并表（ARCHITECTURE.md「Run 身份」）。
-
-        同一格式被多个插件登记 = 派发不明确（配置错误），当场报而不是静默
-        取一家——start_run 的去向不能取决于插件装载顺序。
-        """
-        merged: dict[str, FormatInterpreter] = {}
-        owner: dict[str, str] = {}
-        for p in self._plugins:
-            for fmt, interpreter in p.get_format_interpreters().items():
-                if fmt in merged:
-                    raise ValueError(
-                        f"格式 {fmt} 被多个插件登记（{owner[fmt]} 与 {p.config.name}），派发不明确"
-                    )
-                merged[fmt] = interpreter
-                owner[fmt] = p.config.name
-        return merged
-
     def run_driver_factories(self) -> dict[str, RunDriverFactory]:
-        """驱动工厂独立派发面：与解释器注册面分离，同款重名报错纪律。"""
+        """驱动格式派发表：合并各插件登记的 run 驱动工厂，同格式重复登记当场报错。"""
         merged: dict[str, RunDriverFactory] = {}
         owner: dict[str, str] = {}
         for p in self._plugins:

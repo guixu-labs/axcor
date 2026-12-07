@@ -83,14 +83,13 @@ class WorkspaceRecoveryError(RuntimeError):
 
 @dataclass
 class WorkspaceRecoveryReport:
-    """一次深度恢复的结论面：重建范围、核对结果与显式降级项。"""
+    """一次深度恢复的结论面：重建范围与核对结果。"""
 
     rebuilt_scope_ids: list[str] = field(default_factory=list)
     root_epoch: int = INITIAL_EPOCH
     abandoned_op_ids: list[str] = field(default_factory=list)
     completed_op_ids: list[str] = field(default_factory=list)
     claims_restored: list[str] = field(default_factory=list)
-    degraded: list[str] = field(default_factory=list)
 
 
 async def rebuild_workspace_tree(

@@ -19,12 +19,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from workflow_controller.config.settings import MIN_REVIEWER_MAX_TOKENS
-from workflow_controller.event.type_registry import EventTypeDef, EventTypeRegistry
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
     from workflow_controller.event.event_bus import EventBus
+    from workflow_controller.event.type_registry import EventTypeRegistry
     from workflow_controller.hooks.server import HookServer
     from workflow_controller.plugin.base import Plugin
     from workflow_controller.plugin.file_changes import FileChangeCapture
@@ -374,6 +374,3 @@ class PluginContext:
     # 由 PluginRegistry.load 注入，默认 = Path.cwd()
     work_dir: Path = field(default_factory=Path.cwd)
     services: PluginServices = field(default_factory=PluginServices)
-
-    def register_event_type(self, name: str, **kwargs: Any) -> None:
-        self.type_registry.register(EventTypeDef(name=name, **kwargs))

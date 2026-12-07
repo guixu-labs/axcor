@@ -761,10 +761,11 @@ async def test_retraction_syncs_root_record_checkout_location(tmp_path: Path) ->
     """根检出落点取根记录引用：单会话形态的内部目录被同步，原目录保持基线。"""
     root, repository, manager = build_workspace(tmp_path)
     internal = repository.tree_dir / "line"
+    internal.mkdir(parents=True)
     await manager.initialize_root(scope_id="sess-root", root_workspace_dir=internal)
     line_head = await manager.current_integration_head()
     assert line_head is not None
-    await IntegrationCoordinator(repository).populate_checkout(internal, line_head)
+    await IntegrationCoordinator(repository).advance_root_checkout(internal, line_head)
     orchestrator = FakeOrchestrator(manager, root_scope_id="sess-root")
 
     prepared = await orchestrator.prepare("node-a")

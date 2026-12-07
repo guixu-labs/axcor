@@ -220,12 +220,6 @@ class WorkspaceTreeRuntime:
                 oplog=self.oplog,
                 ledger=self.ledger,
             )
-            if self.recovery_report.degraded:
-                logger.warning(
-                    "工作区树 %s 深度恢复降级项：%s",
-                    self.root_scope_id,
-                    "；".join(self.recovery_report.degraded),
-                )
             return
         persist_tree_config(self.repository.tree_dir, self._config)
         # 全新建树前清掉同根的残留记录行（上一棵树回收后留在表里的）；
