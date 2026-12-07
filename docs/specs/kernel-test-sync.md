@@ -2,8 +2,16 @@
 
 ## 状态
 
-- 设计阶段：待评审，等待批准后施工
+- 设计阶段：已确认关键评审决策，等待批准后施工
 - 作用范围：`packages/kernel/kernel_tests/`、内核公开约定、`docs/ARCHITECTURE.md`、仓根架构门禁
+
+## 关键决策
+
+1. 推广策略：Run 平面优先迁移存量测试；所有新增或修改的内核测试与行为变更立即适用新标准，不做全仓一次性推广。
+2. 需求与回归登记：采用棘轮策略，历史项不强制一次性补齐。
+3. HTTP 接口分工：OpenAPI 管结构，manifest 管语义。
+4. 行为等价豁免：通过 GitHub PR 标签 `test-sync: behavior-neutral` 执行。
+5. 弱断言检测：mutation testing 先试点报告，不作为合入门禁。
 
 ## 背景
 
@@ -360,13 +368,3 @@ items:
 | 变更门禁误伤重构 | 提供 behavior-neutral 豁免，并在报告中给出映射原因 |
 | 接口文档生成过度复杂 | 保持单一渲染入口；生成逻辑不超过 OpenAPI 与 manifest 合并 |
 | mutation testing 成本过高 | 只试点变更模块，先报告不阻断 |
-
-## 评审确认点
-
-1. 是否接受从 Run 平面开始，而不是全仓一次性推广？
-2. 是否接受需求 ID 初始采用棘轮策略？
-3. 是否接受 OpenAPI 管结构、manifest 管语义的分工？
-4. behavior-neutral 豁免是否通过 GitHub PR 标签执行？
-5. mutation testing 是否先只做报告、不作为合入门禁？
-
-以上问题确认后，再进入阶段 1 施工。
