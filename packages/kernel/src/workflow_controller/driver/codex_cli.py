@@ -45,6 +45,7 @@ from workflow_controller.driver.codex_catalog import (
     validate_provider_catalog,
 )
 from workflow_controller.driver.codex_hook_trust import (
+    CodexHookResponseIncompleteError,
     CodexHookResponseTooLargeError,
     CodexHookVersionConflictError,
     check_codex_hook_trust,
@@ -733,6 +734,8 @@ class CodexCLIDriver(CLIDriverBase):
         except TimeoutError:
             return _HookTrustFailure.TIMED_OUT
         except (OSError, sqlite3.Error):
+            return _HookTrustFailure.PREPARATION_FAILED
+        except CodexHookResponseIncompleteError:
             return _HookTrustFailure.PREPARATION_FAILED
         except CodexHookResponseTooLargeError:
             return _HookTrustFailure.RESPONSE_TOO_LARGE

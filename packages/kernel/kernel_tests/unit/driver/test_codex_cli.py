@@ -1616,6 +1616,183 @@ async def test_subscription_hook_check_reports_version_conflict_as_retryable(mon
         )
 
 
+def _hook_trust_server(monkeypatch, responses):
+    """Return a fake app-server preloaded with (id, full JSON-RPC message) responses."""
+    server = AsyncMock(returncode=0)
+    server.stdin = Mock()
+    server.stdin.drain = AsyncMock()
+    server.stdout = asyncio.StreamReader()
+    for request_id, message in responses:
+        server.stdout.feed_data((json.dumps({"id": request_id, **message}) + "\n").encode())
+    server.stdout.feed_eof()
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=server))
+    return server
+
+
+def _subscription_hooks() -> DriverHooks:
+    return DriverHooks(
+        session_id="session-1",
+        runtime_hook_config_valid=lambda: True,
+        hook_server_base_url="http://127.0.0.1:18765",
+    )
+
+
+def _trusted_hook_inventory(project: Path) -> dict:
+    hooks = [
+        {
+            "sourcePath": str(project / ".codex" / "hooks.json"),
+            "eventName": event[0].lower() + event[1:],
+            "handlerType": "command",
+            "command": groups[0]["hooks"][0]["command"],
+            "enabled": True,
+            "trustStatus": "trusted",
+        }
+        for event, groups in CodexHookConfigWriter.build_config()["hooks"].items()
+    ]
+    return {"data": [{"cwd": str(project), "errors": [], "hooks": hooks}]}
+
+
+def _config_write_requests(server: Mock) -> list[dict]:
+    requests = [json.loads(call.args[0]) for call in server.stdin.write.call_args_list]
+    return [request for request in requests if request["method"] == "config/batchWrite"]
+
+
+@pytest.mark.asyncio
+async def test_subscription_ancestor_untrusted_does_not_override_own_trust(monkeypatch, tmp_path):
+    """祖先目录 untrusted 不否决工作区自身的显式 trusted（与 Codex CLI 实测一致）。"""
+    project = (tmp_path / "workspace").resolve()
+    CodexHookConfigWriter().prepare(project)
+    config = {
+        "config": {
+            "projects": {
+                str(project.parent): {"trust_level": "untrusted"},
+                str(project): {"trust_level": "trusted"},
+            }
+        },
+        "layers": [{"name": {"type": "user"}, "version": "v1"}],
+    }
+    inventory = _trusted_hook_inventory(project)
+    server = _hook_trust_server(
+        monkeypatch,
+        (
+            (0, {"result": {}}),
+            (2, {"result": config}),
+            (4, {"result": inventory}),
+            (6, {"result": config}),
+            (7, {"result": inventory}),
+        ),
+    )
+
+    await CodexCLIDriver(codex_bin="codex-test").prepare_execution(
+        project,
+        provider_binding=SubscriptionBinding(tmp_path / "codex-subscription"),
+        env={},
+        hooks=_subscription_hooks(),
+    )
+
+    assert _config_write_requests(server) == []
+
+
+@pytest.mark.asyncio
+async def test_subscription_hook_check_keeps_non_version_write_errors_generic(
+    monkeypatch, tmp_path
+):
+    """config/batchWrite 的非版本冲突错误不归类为可重试的版本冲突。"""
+    project = (tmp_path / "workspace").resolve()
+    CodexHookConfigWriter().prepare(project)
+    config = {
+        "config": {"projects": {}},
+        "layers": [{"name": {"type": "user"}, "version": "v1"}],
+    }
+    _hook_trust_server(
+        monkeypatch,
+        (
+            (0, {"result": {}}),
+            (2, {"result": config}),
+            (3, {"error": {"code": -32600, "message": "config write rejected"}}),
+        ),
+    )
+
+    with pytest.raises(ValueError, match="does not support the experimental hooks/list API"):
+        await CodexCLIDriver(codex_bin="codex-test").prepare_execution(
+            project,
+            provider_binding=SubscriptionBinding(tmp_path / "codex-subscription"),
+            env={},
+            hooks=_subscription_hooks(),
+        )
+
+
+@pytest.mark.asyncio
+async def test_subscription_preparation_rolls_back_project_trust_on_invalid_hooks(
+    monkeypatch, tmp_path
+):
+    """首次授权后 hook 清单校验失败时，回滚本次新增的项目信任。"""
+    project = (tmp_path / "workspace").resolve()
+    CodexHookConfigWriter().prepare(project)
+    config = {
+        "config": {"projects": {}},
+        "layers": [{"name": {"type": "user"}, "version": "v1"}],
+    }
+    invalid_inventory = {"data": [{"cwd": str(project), "errors": ["unreadable"], "hooks": []}]}
+    server = _hook_trust_server(
+        monkeypatch,
+        (
+            (0, {"result": {}}),
+            (2, {"result": config}),
+            (3, {"result": {"version": "v2"}}),
+            (4, {"result": invalid_inventory}),
+            (9, {"result": {"version": "v3"}}),
+        ),
+    )
+
+    with pytest.raises(ValueError, match="Could not verify Codex project hook trust"):
+        await CodexCLIDriver(codex_bin="codex-test").prepare_execution(
+            project,
+            provider_binding=SubscriptionBinding(tmp_path / "codex-subscription"),
+            env={},
+            hooks=_subscription_hooks(),
+        )
+
+    writes = _config_write_requests(server)
+    assert [write["params"]["edits"][0] for write in writes] == [
+        {
+            "keyPath": "projects",
+            "value": {str(project): {"trust_level": "trusted"}},
+            "mergeStrategy": "upsert",
+        },
+        {
+            "keyPath": f"projects.{project}",
+            "value": {},
+            "mergeStrategy": "replace",
+        },
+    ]
+
+
+@pytest.mark.asyncio
+async def test_app_server_line_maps_truncated_large_line_to_incomplete_error():
+    """大响应行中途 EOF 映射为可诊断的失败，而不是裸 IncompleteReadError 逃逸。"""
+
+    class _TruncatedReader:
+        async def readuntil(self):
+            raise asyncio.LimitOverrunError("separator not found", 3)
+
+        async def readexactly(self, n):
+            raise asyncio.IncompleteReadError(b"abc", 3)
+
+    from workflow_controller.driver import codex_hook_trust
+
+    with pytest.raises(codex_hook_trust.CodexHookResponseIncompleteError):
+        await codex_hook_trust._read_app_server_line(_TruncatedReader())
+
+
+def test_confirmed_authorizations_treats_empty_history_db_as_first_use(tmp_path):
+    """建库与建表之间崩溃留下的零字节库按无授权处理，而不是永久失败。"""
+    from workflow_controller.driver.authorization_history import confirmed_authorizations
+
+    (tmp_path / ".workflow-controller-authorization.sqlite3").write_bytes(b"")
+    assert confirmed_authorizations(tmp_path, "codex_cli", tmp_path) == set()
+
+
 @pytest.mark.asyncio
 async def test_subscription_hook_check_reports_timeout_as_retryable(monkeypatch, tmp_path):
     """探测超时不归入「CLI 不支持」，提示缓慢启动/瞬时挂起并建议重试激活。"""

@@ -31,6 +31,7 @@ result back. This keeps the reviewer decision logic in one place
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import os
@@ -196,7 +197,8 @@ class CodexHookConfigWriter:
         if existing == expected:
             return True
         try:
-            for event, groups in expected["hooks"].items():
+            normalized = copy.deepcopy(expected)
+            for event, groups in normalized["hooks"].items():
                 expected_hook = groups[0]["hooks"][0]
                 command = existing["hooks"][event][0]["hooks"][0]["command"]
                 if not self.matches_command(command, expected_hook["command"]):
@@ -204,7 +206,7 @@ class CodexHookConfigWriter:
                 expected_hook["command"] = command
         except (TypeError, KeyError, IndexError):
             return False
-        return bool(existing == expected)
+        return bool(existing == normalized)
 
     def prepare(self, project_dir: Path) -> None:
         """仅在配置缺失或已是 managed 格式时写入。"""

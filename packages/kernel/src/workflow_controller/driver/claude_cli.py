@@ -588,14 +588,18 @@ def _check_claude_workspace(
                 if not isinstance(entry, dict):
                     raise ValueError("Claude CLI workspace trust entry is invalid")
                 trust.append(entry.get("hasTrustDialogAccepted"))
-            if False in trust:
+            # 工作区自身的条目是权威的：Claude Code 的信任沿父目录继承并覆盖整棵
+            # 子树，目录自身条目对该目录即最终判定；祖先的 false 不否决自身显式
+            # 信任，祖先的 true 也不能替代自身缺失的信任。
+            own, inherited = trust[0], trust[1:]
+            if own is False or (own is not True and False in inherited):
                 raise ValueError("Claude CLI workspace trust was explicitly denied")
             if not prepare:
-                if True not in trust:
+                if own is not True and True not in inherited:
                     raise ValueError("Claude CLI workspace trust is required")
                 return
             known = confirmed_authorizations(config_dir, "claude_cli", workspace)
-            if True not in trust:
+            if own is not True and True not in inherited:
                 if _WORKSPACE_PERMISSION in known:
                     raise ValueError("Claude CLI workspace trust was removed")
                 projects.setdefault(str(workspace), {})["hasTrustDialogAccepted"] = True

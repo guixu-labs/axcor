@@ -1002,6 +1002,38 @@ async def test_claude_preparation_preserves_denied_or_invalid_configuration(
     assert config.read_text() == existing.replace("$PROJECT", str(tmp_path.resolve()))
 
 
+def test_claude_workspace_own_trust_overrides_ancestor_denial(tmp_path):
+    """工作区自身的 hasTrustDialogAccepted=true 是权威的，祖先的 false 不否决。"""
+    import workflow_controller.driver.claude_cli as claude_cli
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    settings = workspace / ".claude" / "settings.json"
+    settings.parent.mkdir()
+    settings.write_text('{"permissions": {"allow": ["Read"]}}')
+    home = tmp_path / "home"
+    home.mkdir()
+    config = home / ".claude.json"
+    config.write_text(
+        json.dumps(
+            {
+                "projects": {
+                    str(tmp_path): {"hasTrustDialogAccepted": False},
+                    str(workspace): {"hasTrustDialogAccepted": True},
+                }
+            }
+        )
+    )
+    env = {"HOME": str(home)}
+
+    # 准备与每轮复查都不因祖先的 false 而失败
+    claude_cli._check_claude_workspace(workspace, env, managed_hooks=False, prepare=True)
+    claude_cli._check_claude_workspace(workspace, env, managed_hooks=False, prepare=False)
+
+    data = json.loads(config.read_text())
+    assert data["projects"][str(workspace)]["hasTrustDialogAccepted"] is True
+
+
 @pytest.mark.asyncio
 async def test_prepared_claude_workspace_cannot_be_retrusted_after_revocation(
     tmp_path, monkeypatch

@@ -35,13 +35,17 @@ def confirmed_authorizations(directory: Path, runtime: str, project: Path) -> se
         return set()
     # Open read-only so an unreadable or corrupt store cannot be mistaken for first use.
     with closing(sqlite3.connect(f"{database.as_uri()}?mode=ro", uri=True)) as conn:
-        return {
-            row[0]
-            for row in conn.execute(
+        try:
+            rows = conn.execute(
                 "SELECT permission FROM authorization WHERE runtime = ? AND project = ?",
                 (runtime, str(project)),
             )
-        }
+        except sqlite3.OperationalError as exc:
+            # 建库与建表之间进程被杀会留下零字节库；缺表按首次使用处理，避免永久失败。
+            if "no such table" in str(exc):
+                return set()
+            raise
+        return {row[0] for row in rows}
 
 
 def record_authorizations(
