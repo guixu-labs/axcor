@@ -566,6 +566,7 @@ def _check_claude_workspace(
                 entry.get(key)
                 for entry in settings
                 for key in (
+                    "env",
                     "permissions",
                     "mcpServers",
                     "enabledMcpjsonServers",

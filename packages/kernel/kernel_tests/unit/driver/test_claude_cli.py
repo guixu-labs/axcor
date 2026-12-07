@@ -990,7 +990,7 @@ async def test_claude_preparation_preserves_denied_or_invalid_configuration(
     """Preparation must leave denied or unreadable config untouched."""
     settings = tmp_path / ".claude" / "settings.json"
     settings.parent.mkdir()
-    settings.write_text('{"permissions":{"allow":["Read"]}}')
+    settings.write_text('{"env":{"PROJECT_FLAG":"value"}}')
     config = tmp_path / ".claude.json"
     config.write_text(existing.replace("$PROJECT", str(tmp_path.resolve())))
 

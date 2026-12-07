@@ -1368,7 +1368,9 @@ async def test_subscription_activation_checks_hooks_with_same_sanitized_home_as_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("authorization", ["first-use", "revoked", "explicitly-untrusted"])
+@pytest.mark.parametrize(
+    "authorization", ["first-use", "revoked", "explicitly-untrusted", "unknown-disable-reason"]
+)
 async def test_subscription_preparation_respects_disabled_project_layer(
     monkeypatch, tmp_path, authorization
 ):
@@ -1392,11 +1394,13 @@ async def test_subscription_preparation_respects_disabled_project_layer(
             {
                 **layer,
                 "disabledReason": (
-                    "To load project-local config, hooks, and exec policies, "
+                    "Project configuration disabled by policy"
+                    if authorization == "unknown-disable-reason"
+                    else "To load project-local config, hooks, and exec policies, "
                     f"add {project} as a trusted project in {home}/config.toml."
                 ),
             },
-            {"name": {"type": "user"}, "version": "v1"},
+            {"name": {"type": "user"}, "version": "v1", "config": {"projects": projects}},
         ],
     }
     enabled = {
@@ -1580,7 +1584,7 @@ async def test_subscription_hook_check_reports_version_conflict_as_retryable(mon
                     "id": 2,
                     "result": {
                         "config": {"projects": {}},
-                        "layers": [{"name": {"type": "user"}, "version": "v1"}],
+                        "layers": [{"name": {"type": "user"}, "version": "v1", "config": {}}],
                     },
                 }
             )
@@ -1702,7 +1706,7 @@ async def test_subscription_hook_check_keeps_non_version_write_errors_generic(
     CodexHookConfigWriter().prepare(project)
     config = {
         "config": {"projects": {}},
-        "layers": [{"name": {"type": "user"}, "version": "v1"}],
+        "layers": [{"name": {"type": "user"}, "version": "v1", "config": {}}],
     }
     _hook_trust_server(
         monkeypatch,
@@ -1723,29 +1727,43 @@ async def test_subscription_hook_check_keeps_non_version_write_errors_generic(
 
 
 @pytest.mark.asyncio
-async def test_subscription_preparation_rolls_back_project_trust_on_invalid_hooks(
-    monkeypatch, tmp_path
+@pytest.mark.parametrize("failure", ["inventory", "verification", "malformed"])
+async def test_subscription_preparation_restores_user_trust_tables_after_failure(
+    monkeypatch, tmp_path, failure
 ):
-    """首次授权后 hook 清单校验失败时，回滚本次新增的项目信任。"""
-    project = (tmp_path / "workspace").resolve()
+    """Restore project and hook tables after failed preparation, including malformed RPCs."""
+    project = (tmp_path / "workspace.with-dot").resolve()
     CodexHookConfigWriter().prepare(project)
-    config = {
-        "config": {"projects": {}},
-        "layers": [{"name": {"type": "user"}, "version": "v1"}],
+    original = {
+        "projects": {str(project): {"existing": "keep"}},
+        "hooks": {"state": {"another:hook.with-dot": {"trusted_hash": "keep"}}},
     }
+    config = {
+        "config": original,
+        "layers": [{"name": {"type": "user"}, "version": "v1", "config": original}],
+    }
+    inventory = _trusted_hook_inventory(project)
+    for hook in inventory["data"][0]["hooks"]:
+        hook.update(trustStatus="untrusted", key=hook["eventName"], currentHash="new")
     invalid_inventory = {"data": [{"cwd": str(project), "errors": ["unreadable"], "hooks": []}]}
-    server = _hook_trust_server(
-        monkeypatch,
-        (
-            (0, {"result": {}}),
-            (2, {"result": config}),
-            (3, {"result": {"version": "v2"}}),
-            (4, {"result": invalid_inventory}),
-            (9, {"result": {"version": "v3"}}),
-        ),
-    )
+    responses = [
+        (0, {"result": {}}),
+        (2, {"result": config}),
+        (3, {"result": {"version": "v2"}}),
+        (4, {"result": invalid_inventory if failure == "inventory" else inventory}),
+    ]
+    if failure != "inventory":
+        responses.extend(
+            [
+                (5, {"result": {"version": "v3"}}),
+                (6, {"result": config if failure == "verification" else {}}),
+            ]
+        )
+    responses.append((9, {"result": {"version": "v4"}}))
+    server = _hook_trust_server(monkeypatch, responses)
 
-    with pytest.raises(ValueError, match="Could not verify Codex project hook trust"):
+    error = "does not support the experimental" if failure == "malformed" else "Could not verify"
+    with pytest.raises(ValueError, match=error):
         await CodexCLIDriver(codex_bin="codex-test").prepare_execution(
             project,
             provider_binding=SubscriptionBinding(tmp_path / "codex-subscription"),
@@ -1754,17 +1772,12 @@ async def test_subscription_preparation_rolls_back_project_trust_on_invalid_hook
         )
 
     writes = _config_write_requests(server)
-    assert [write["params"]["edits"][0] for write in writes] == [
-        {
-            "keyPath": "projects",
-            "value": {str(project): {"trust_level": "trusted"}},
-            "mergeStrategy": "upsert",
-        },
-        {
-            "keyPath": f"projects.{project}",
-            "value": {},
-            "mergeStrategy": "replace",
-        },
+    assert [write["id"] for write in writes] == ([3, 9] if failure == "inventory" else [3, 5, 9])
+    rollback = writes[-1]["params"]
+    assert rollback["expectedVersion"] == ("v2" if failure == "inventory" else "v3")
+    assert rollback["edits"] == [
+        {"keyPath": table, "value": original[table], "mergeStrategy": "replace"}
+        for table in (["projects"] if failure == "inventory" else ["projects", "hooks"])
     ]
 
 
@@ -1783,6 +1796,18 @@ async def test_app_server_line_maps_truncated_large_line_to_incomplete_error():
 
     with pytest.raises(codex_hook_trust.CodexHookResponseIncompleteError):
         await codex_hook_trust._read_app_server_line(_TruncatedReader())
+
+    reader = asyncio.StreamReader(limit=4)
+    reader.feed_data(b'{"truncated":')
+    reader.feed_eof()
+    with pytest.raises(codex_hook_trust.CodexHookResponseIncompleteError):
+        await codex_hook_trust._read_app_server_line(reader)
+
+    reader = asyncio.StreamReader()
+    reader.feed_data(b'{"truncated":')
+    reader.feed_eof()
+    with pytest.raises(codex_hook_trust.CodexHookResponseIncompleteError):
+        await codex_hook_trust._read_app_server_line(reader)
 
 
 def test_confirmed_authorizations_treats_empty_history_db_as_first_use(tmp_path):
