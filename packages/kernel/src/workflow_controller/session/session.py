@@ -92,6 +92,7 @@ class Session:
         self._active_since: float | None = None
 
         self._manual_prompt_queue: asyncio.Queue[str] = asyncio.Queue()
+        self._feedback_prompt_queue: asyncio.Queue[str] = asyncio.Queue()
         self.waiting_for_auto_reply_fallback = False
         self._stop_requested: bool = False
         # 标记下次 query 是暂停后的恢复轮。
@@ -387,11 +388,24 @@ class Session:
         self._reset_execution_segment()
 
     async def inject_prompt(self, prompt: str) -> None:
+        while not self._feedback_prompt_queue.empty():
+            self._feedback_prompt_queue.get_nowait()
         await self._manual_prompt_queue.put(prompt)
+
+    async def inject_feedback(self, feedback: str) -> None:
+        """程序化反馈入队（FIFO，不释放问句停等）。"""
+        await self._feedback_prompt_queue.put(feedback)
 
     async def poll_manual_prompt(self) -> str | None:
         try:
             return self._manual_prompt_queue.get_nowait()
+        except asyncio.QueueEmpty:
+            return None
+
+    async def poll_feedback_prompt(self) -> str | None:
+        """非阻塞读取框架反馈（仅供下一轮 prompt 消费）。"""
+        try:
+            return self._feedback_prompt_queue.get_nowait()
         except asyncio.QueueEmpty:
             return None
 

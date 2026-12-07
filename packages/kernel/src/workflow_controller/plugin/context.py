@@ -61,6 +61,7 @@ class PluginServices:
     session_pauser: Callable[[str], Awaitable[None]] | None = None
     session_resumer: Callable[[str], Awaitable[None]] | None = None
     prompt_injector: Callable[[str, str], Awaitable[None]] | None = None
+    feedback_injector: Callable[[str, str], Awaitable[None]] | None = None
     session_done_waiter: Callable[..., Awaitable[bool]] | None = None
     session_persister: Callable[..., Awaitable[None]] | None = None
     subagent_tracker: Callable[[str], dict[str, Any]] | None = None
@@ -174,6 +175,12 @@ class PluginServices:
         if self.prompt_injector is None:
             raise RuntimeError("prompt injection service is not available")
         await self.prompt_injector(session_id, prompt)
+
+    async def inject_feedback(self, session_id: str, feedback: str) -> None:
+        """向插件目标 session 注入程序化反馈。"""
+        if self.feedback_injector is None:
+            raise RuntimeError("feedback injection service is not available")
+        await self.feedback_injector(session_id, feedback)
 
     async def wait_session_done(
         self,

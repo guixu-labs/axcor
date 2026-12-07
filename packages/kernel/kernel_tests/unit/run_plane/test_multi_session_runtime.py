@@ -697,6 +697,7 @@ async def test_codex_subscription_activation_pins_home_for_resume(tmp_path, monk
         await orchestrator.continue_session(session.id, "continue after timeout")
     assert session.state is SessionState.STOPPED
     assert await session.poll_manual_prompt() is None
+    assert await session.poll_feedback_prompt() is None
 
     rotator.get_default_provider_index.return_value = 3
     driver.prepare_execution.side_effect = asyncio.CancelledError

@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -142,3 +143,27 @@ class TestPreToolUseHookExtractor:
         assert HookDecisionEmitter.extract_auq_questions({}) == []
         assert HookDecisionEmitter.extract_auq_questions({"questions": "not a list"}) == []
         assert HookDecisionEmitter.extract_auq_questions({"questions": []}) == []
+
+
+class TestEmitTruncatedPassthrough:
+    """emit 白名单必须透传 truncated，否则前端收不到截断标记。"""
+
+    @staticmethod
+    async def test_truncated_field_survives_emit() -> None:
+        """emit(dict) 路径把 truncated 拷贝到事件 data。"""
+        bus = MagicMock()
+        bus.emit = AsyncMock()
+        emitter = HookDecisionEmitter(bus)
+        await emitter.emit(
+            "s1",
+            "pretool_hook_llm",
+            {
+                "action": "block_with_feedback",
+                "feedback": "option-a",
+                "rationale": "fallback",
+                "n_questions": 1,
+                "truncated": True,
+            },
+        )
+        event = bus.emit.call_args.args[0]
+        assert event.data["truncated"] is True

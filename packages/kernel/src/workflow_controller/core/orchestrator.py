@@ -996,7 +996,7 @@ class Orchestrator:
             """Start a new execution segment after runtime preparation succeeds."""
             await self.pool.resume(session_id)
             if prompt:
-                await self.pool.inject_prompt(session_id, prompt)
+                await self.pool.inject_feedback(session_id, prompt)
 
         await self._activate_session(session, prepare=resume_with_prompt)
 
@@ -1030,6 +1030,10 @@ class Orchestrator:
         """成员定向注入薄原语（注入 + 手工操作留痕）。"""
         await self.pool.inject_prompt(session_id, prompt)
         await self.bus.emit(_build_manual_prompt_event(session_id, prompt))
+
+    async def inject_feedback(self, session_id: str, feedback: str) -> None:
+        """程序化下一轮反馈注入薄原语（不留人工操作事件）。"""
+        await self.pool.inject_feedback(session_id, feedback)
 
     async def apply_session_overrides(self, session_id: str, overrides: Mapping[str, Any]) -> None:
         """成员配置部分更新（新 attempt 上下文刷新用），改后即持久化。"""

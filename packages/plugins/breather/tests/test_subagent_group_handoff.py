@@ -65,6 +65,7 @@ def services_for(orch):
         start_session=getattr(orch, "start_session_with_config", AsyncMock()),
         wait_session_done=getattr(orch, "wait_session_done", AsyncMock(return_value=True)),
         inject_prompt=getattr(pool, "inject_prompt", AsyncMock()),
+        inject_feedback=getattr(pool, "inject_feedback", AsyncMock()),
         persist_session=getattr(pool, "_persist_session", AsyncMock()),
         default_runtime=lambda: getattr(getattr(orch, "config", None), "runtime", "opencode"),
         read_main_context=read_main_context,
@@ -155,7 +156,7 @@ def _group_handoff_orch(
         stop_session=AsyncMock(),
         event_router=router,
         pool=SimpleNamespace(
-            inject_prompt=injected or AsyncMock(), _persist_session=persist or AsyncMock()
+            inject_feedback=injected or AsyncMock(), _persist_session=persist or AsyncMock()
         ),
         _subagents=SimpleNamespace(
             interrupt_all=interrupted or AsyncMock(), in_flight=lambda _id: agents
@@ -1106,7 +1107,7 @@ def test_group_handoff_aborts_when_parent_pause_times_out(tmp_path: Path) -> Non
             resume_session=AsyncMock(),
             stop_session=AsyncMock(),
             event_router=router,
-            pool=SimpleNamespace(inject_prompt=AsyncMock(), _persist_session=AsyncMock()),
+            pool=SimpleNamespace(inject_feedback=AsyncMock(), _persist_session=AsyncMock()),
             _subagents=SimpleNamespace(interrupt_all=interrupted, in_flight=lambda _id: {}),
         )
         plugin = SimpleNamespace(
@@ -1158,7 +1159,7 @@ def test_group_handoff_aborts_when_handoff_agent_pause_times_out(tmp_path: Path)
             stop_session=AsyncMock(),
             event_router=router,
             wait_session_done=AsyncMock(side_effect=[True, False, False]),
-            pool=SimpleNamespace(inject_prompt=AsyncMock(), _persist_session=AsyncMock()),
+            pool=SimpleNamespace(inject_feedback=AsyncMock(), _persist_session=AsyncMock()),
             _subagents=SimpleNamespace(interrupt_all=interrupted, in_flight=lambda _id: {}),
         )
         orch.start_session_with_config = start
