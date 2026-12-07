@@ -118,18 +118,12 @@ class FeedbackEvaluator:
         model: str | None = None,
         max_feedback_chars: int = 2000,
         provider_index: int | None = None,
-        runtime: str | None = None,
-        cli_wrapper: str = "",
     ) -> None:
         self._model = model
         self._max_feedback_chars = max_feedback_chars
         self._summaries: dict[str, str] = {}
         self._auth_rotator: AuthRotator | None = None
         self._provider_index = provider_index
-        # The evaluator is a separate driver query, not a normal Session.query.
-        # Preserve the owning session's runtime and DSH launch settings.
-        self._runtime = runtime
-        self._cli_wrapper = cli_wrapper
 
     @staticmethod
     def _token_value(usage: Any, key: str) -> int:
@@ -334,10 +328,7 @@ class FeedbackEvaluator:
             else {}
         )
 
-        driver = create_driver(
-            self._runtime,
-            cli_wrapper=self._cli_wrapper,
-        )
+        driver = create_driver()
         binding = (
             self._auth_rotator.resolve_provider_binding(self._provider_index)
             if self._auth_rotator is not None and self._provider_index is not None
@@ -353,13 +344,6 @@ class FeedbackEvaluator:
             ):
                 if event.event_type == EventType.STEP_FINISH:
                     _warn_step_error(event)
-                    # The evaluation query asks for max_turns=1, but DSH
-                    # headless has no per-query turn/step cap. Its agent loop can
-                    # run multiple steps, and STEP_FINISH marks each step end,
-                    # not the final evaluation response. Wait for ITERATION_END
-                    # so final text emitted after the last step is not dropped.
-                    if self._runtime != "dsh":
-                        break
                 elif event.event_type == EventType.ITERATION_END:
                     break
                 elif event.event_type == EventType.ASSISTANT_MESSAGE:

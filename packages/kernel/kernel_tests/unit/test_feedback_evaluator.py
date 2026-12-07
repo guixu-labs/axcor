@@ -293,18 +293,17 @@ class TestFeedbackEvaluatorLLMCall:
         assert result.feedback == "Add error handling"
 
     @pytest.mark.asyncio
-    async def test_evaluate_uses_owning_session_runtime_for_dsh(self) -> None:
-        """The evaluator query must retain the owning DSH session's launch settings."""
+    async def test_evaluate_uses_configured_driver_runtime(self, monkeypatch) -> None:
+        """Feedback evaluation uses the globally configured driver runtime."""
         response = '{"is_complete": true, "progress": 1.0, "summary": "done", "feedback": null}'
+        monkeypatch.setenv("WORKFLOW_CONTROLLER_DRIVER", "dsh")
 
         class FakeDriver:
             async def query_for_evaluation(self, prompt, **kwargs):
                 yield _make_assistant_event(response, iteration=1)
+                yield _make_event(EventType.ITERATION_END, {"reason": "completed"}, iteration=1)
 
-        evaluator = FeedbackEvaluator(
-            runtime="dsh",
-            provider_index=0,
-        )
+        evaluator = FeedbackEvaluator(provider_index=0)
         with patch(
             "workflow_controller.driver.factory.create_driver",
             return_value=FakeDriver(),
@@ -312,14 +311,11 @@ class TestFeedbackEvaluatorLLMCall:
             result = await evaluator.evaluate([_make_assistant_event()], {}, 1)
 
         assert result.is_complete is True
-        create.assert_called_once_with(
-            "dsh",
-            cli_wrapper="",
-        )
+        create.assert_called_once_with()
 
     @pytest.mark.asyncio
-    async def test_dsh_evaluator_waits_for_iteration_end(self) -> None:
-        """DSH step completion must not truncate evaluator text before iteration end."""
+    async def test_evaluator_waits_for_iteration_end(self) -> None:
+        """STEP_FINISH must not truncate evaluator text before iteration end."""
         response = '{"is_complete": true, "progress": 1.0, "summary": "done", "feedback": null}'
 
         class FakeDriver:
@@ -328,7 +324,7 @@ class TestFeedbackEvaluatorLLMCall:
                 yield _make_assistant_event(response, iteration=1)
                 yield _make_event(EventType.ITERATION_END, {"reason": "completed"}, iteration=1)
 
-        evaluator = FeedbackEvaluator(runtime="dsh")
+        evaluator = FeedbackEvaluator()
         with patch(
             "workflow_controller.driver.factory.create_driver",
             return_value=FakeDriver(),

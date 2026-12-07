@@ -71,6 +71,22 @@ DSH 的 `DEEPSEEK_*` provider 环境变量由 DSH 专属 `ProviderEnvBuilder`
 
 模型统一使用通用 `model`。provider、profile 和 approval policy 由 driver 固定，首版不开放自定义。
 
+### 3.1 Reviewer / FeedbackEvaluator 配置
+
+FeedbackEvaluator 不在 `orchestrator_helpers.py` 里透传 Session runtime；它沿用
+全局 driver runtime（由 start 时的 `set_config_runtime(runtime)` 决定），并从
+Session 的 `reviewer` 快照读取 model/provider。DSH 插件通过 graph run params 注入
+以下 reviewer 配置：
+
+- `reviewer_enabled`：控制语义 ReviewerService；DSH 测试可设为 `false`，同时保留下面的 model/provider 给 FeedbackEvaluator；
+- `reviewer_model`：DSH 模型名，缺省取本次 run 的 model；
+- `reviewer_provider_index`：绑定 DSH-managed provider，避免 reviewer 误用其他 provider；
+- `reviewer_task_goal`：可选语义目标。
+
+这样 `_resolve_evaluator` 保持上游实现，DSH 的 reviewer 选择完全由配置驱动。
+FeedbackEvaluator 消费所有 driver 事件直到 `ITERATION_END`，避免 DSH 多 step
+输出在 `STEP_FINISH` 被截断。
+
 示例：
 
 ```bash
