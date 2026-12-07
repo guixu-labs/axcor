@@ -36,6 +36,10 @@ class CodexHookResponseTooLargeError(ValueError):
     """The app-server sent a JSONL message beyond the hook preflight limit."""
 
 
+class CodexHookVersionConflictError(ValueError):
+    """Codex rejected a versioned trust write; another activation updated the config first."""
+
+
 async def _read_app_server_line(stream: asyncio.StreamReader) -> bytearray:
     """Read a bounded JSONL message across StreamReader buffer limits."""
     response = bytearray()
@@ -87,11 +91,20 @@ async def _send_app_server_request(
         return {}
     while line := await _read_app_server_line(proc.stdout):
         message = json.loads(line)
-        if isinstance(message, dict) and message.get("id") == request["id"]:
-            result = message.get("result")
-            if isinstance(result, dict):
-                return result
-            break
+        if not isinstance(message, dict) or message.get("id") != request["id"]:
+            continue
+        error = message.get("error")
+        if isinstance(error, dict):
+            detail = json.dumps(error, ensure_ascii=False)[:200]
+            if request.get("method") == "config/batchWrite":
+                raise CodexHookVersionConflictError(
+                    f"Codex rejected the versioned trust write: {detail}"
+                )
+            raise ValueError(f"Codex app-server error: {detail}")
+        result = message.get("result")
+        if isinstance(result, dict):
+            return result
+        break
     raise ValueError("Codex app-server did not return a result")
 
 
@@ -149,10 +162,20 @@ async def _codex_trust_config(
             "params": {"cwd": str(cwd), "includeLayers": True},
         },
     )
-    projects = result["config"].get("projects") or {}
-    levels = [projects.get(str(path), {}).get("trust_level") for path in (cwd, *cwd.parents)]
+    config = result.get("config")
+    layers = result.get("layers")
+    if not isinstance(config, dict) or not isinstance(layers, list):
+        raise ValueError("Codex config/read returned an invalid configuration")
+    projects = config.get("projects") or {}
+    if not isinstance(projects, dict):
+        raise ValueError("Codex project trust configuration is invalid")
+    levels = []
+    for path in (cwd, *cwd.parents):
+        entry = projects.get(str(path), {})
+        if not isinstance(entry, dict):
+            raise ValueError("Codex project trust entry is invalid")
+        levels.append(entry.get("trust_level"))
     trust = False if "untrusted" in levels else True if "trusted" in levels else None
-    layers = result["layers"]
     project_folder = str(cwd / ".codex")
     disabled_reason = next(
         (

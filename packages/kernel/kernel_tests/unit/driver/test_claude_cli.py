@@ -1045,6 +1045,36 @@ async def test_prepared_claude_workspace_cannot_be_retrusted_after_revocation(
         )
 
 
+@pytest.mark.asyncio
+async def test_claude_preparation_fails_closed_when_trust_config_vanishes_before_verify(
+    tmp_path, monkeypatch
+):
+    """原子写后、回读前配置被并发移除时，仍按信任准备失败处理，而非 KeyError 逃逸。"""
+    import workflow_controller.driver.claude_cli as claude_cli
+
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    home = tmp_path / "home"
+    home.mkdir()
+    cfg = home / ".claude.json"
+    settings = tmp_path / ".claude" / "settings.json"
+    settings.parent.mkdir()
+    settings.write_text('{"permissions": {"allow": ["Read"]}}')
+
+    real_write = claude_cli._atomic_write_json
+
+    def write_then_remove(path, data):
+        real_write(path, data)
+        path.unlink()  # 模拟并发替换：回读得到 {}，projects 条目缺失
+
+    monkeypatch.setattr(claude_cli, "_atomic_write_json", write_then_remove)
+    with pytest.raises(ValueError, match="workspace trust"):
+        await ClaudeCLIDriver().prepare_execution(
+            tmp_path, env={"HOME": str(home)}, hooks=None, provider_binding=None
+        )
+
+    assert not cfg.exists()
+
+
 async def _no_trust_write_query_events(
     monkeypatch, tmp_path, *, cwd=None, for_provider_probe=False
 ) -> list:

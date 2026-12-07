@@ -1525,6 +1525,98 @@ async def test_subscription_hook_check_distinguishes_protocol_failures(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["config-not-object", "project-entry-scalar"])
+async def test_subscription_hook_check_maps_malformed_config_to_unsupported(
+    monkeypatch, tmp_path, kind
+):
+    """畸形 config/read 响应按不支持映射，而不是让 AttributeError 逃逸。"""
+    project = tmp_path.resolve()
+    if kind == "config-not-object":
+        config_read = {"config": "not-an-object"}
+    else:
+        config_read = {"config": {"projects": {str(project): "scalar"}}, "layers": []}
+    app_server = AsyncMock()
+    app_server.returncode = 0
+    app_server.stdin = Mock()
+    app_server.stdin.drain = AsyncMock()
+    app_server.stdout = asyncio.StreamReader()
+    app_server.stdout.feed_data(b'{"id":0,"result":{}}\n')
+    app_server.stdout.feed_data((json.dumps({"id": 2, "result": config_read}) + "\n").encode())
+    app_server.stdout.feed_eof()
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=app_server))
+    hooks = DriverHooks(
+        session_id="session-1",
+        runtime_hook_config_valid=lambda: True,
+        hook_server_base_url="http://127.0.0.1:18765",
+    )
+    driver = CodexCLIDriver(codex_bin="codex-old")
+
+    with pytest.raises(ValueError, match="does not support the experimental hooks/list API"):
+        await driver.prepare_execution(
+            project,
+            provider_binding=SubscriptionBinding(tmp_path / "codex-subscription"),
+            env={},
+            hooks=hooks,
+        )
+
+
+@pytest.mark.asyncio
+async def test_subscription_hook_check_reports_version_conflict_as_retryable(monkeypatch, tmp_path):
+    """重叠激活的版本化写入冲突按可重试失败报告，而不是误导为 CLI 不支持。"""
+    from workflow_controller.driver.hooks import CodexHookConfigWriter
+
+    project = (tmp_path / "workspace").resolve()
+    CodexHookConfigWriter().prepare(project)
+    app_server = AsyncMock()
+    app_server.returncode = 0
+    app_server.stdin = Mock()
+    app_server.stdin.drain = AsyncMock()
+    app_server.stdout = asyncio.StreamReader()
+    app_server.stdout.feed_data(b'{"id":0,"result":{}}\n')
+    app_server.stdout.feed_data(
+        (
+            json.dumps(
+                {
+                    "id": 2,
+                    "result": {
+                        "config": {"projects": {}},
+                        "layers": [{"name": {"type": "user"}, "version": "v1"}],
+                    },
+                }
+            )
+            + "\n"
+        ).encode()
+    )
+    app_server.stdout.feed_data(
+        (
+            json.dumps(
+                {
+                    "id": 3,
+                    "error": {"code": "VersionMismatch", "message": "expected v1, got v2"},
+                }
+            )
+            + "\n"
+        ).encode()
+    )
+    app_server.stdout.feed_eof()
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=app_server))
+    hooks = DriverHooks(
+        session_id="session-1",
+        runtime_hook_config_valid=lambda: True,
+        hook_server_base_url="http://127.0.0.1:18765",
+    )
+    driver = CodexCLIDriver(codex_bin="codex-test")
+
+    with pytest.raises(ValueError, match="another activation updated the same configuration"):
+        await driver.prepare_execution(
+            project,
+            provider_binding=SubscriptionBinding(tmp_path / "codex-subscription"),
+            env={},
+            hooks=hooks,
+        )
+
+
+@pytest.mark.asyncio
 async def test_subscription_hook_check_reports_timeout_as_retryable(monkeypatch, tmp_path):
     """探测超时不归入「CLI 不支持」，提示缓慢启动/瞬时挂起并建议重试激活。"""
     from workflow_controller.driver import codex_cli

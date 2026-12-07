@@ -600,16 +600,18 @@ def _check_claude_workspace(
                     raise ValueError("Claude CLI workspace trust was removed")
                 projects.setdefault(str(workspace), {})["hasTrustDialogAccepted"] = True
                 _atomic_write_json(config, data)
+                written = _read_claude_json(config).get("projects")
+                written_entry = written.get(str(workspace)) if isinstance(written, dict) else None
                 if (
-                    _read_claude_json(config)["projects"][str(workspace)]["hasTrustDialogAccepted"]
-                    is not True
+                    not isinstance(written_entry, dict)
+                    or written_entry.get("hasTrustDialogAccepted") is not True
                 ):
                     raise ValueError(
                         "Claude CLI workspace trust could not be verified after writing"
                     )
             if _WORKSPACE_PERMISSION not in known:
                 record_authorizations(config_dir, "claude_cli", workspace, (_WORKSPACE_PERMISSION,))
-    except (OSError, sqlite3.Error, UnicodeError, json.JSONDecodeError) as exc:
+    except (OSError, sqlite3.Error, UnicodeError, json.JSONDecodeError, KeyError, TypeError) as exc:
         raise ValueError("Could not read or prepare Claude CLI workspace trust") from exc
 
 

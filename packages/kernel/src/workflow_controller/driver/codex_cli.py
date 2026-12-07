@@ -46,6 +46,7 @@ from workflow_controller.driver.codex_catalog import (
 )
 from workflow_controller.driver.codex_hook_trust import (
     CodexHookResponseTooLargeError,
+    CodexHookVersionConflictError,
     check_codex_hook_trust,
 )
 from workflow_controller.driver.codex_store import SubagentProgressMonitor
@@ -290,6 +291,7 @@ class _HookTrustFailure(Enum):
     TIMED_OUT = "timed_out"
     UNSUPPORTED = "unsupported"
     RESPONSE_TOO_LARGE = "response_too_large"
+    VERSION_CONFLICT = "version_conflict"
     UNTRUSTED = "untrusted"
     PREPARATION_FAILED = "preparation_failed"
 
@@ -501,6 +503,11 @@ class CodexCLIDriver(CLIDriverBase):
         if failure is _HookTrustFailure.RESPONSE_TOO_LARGE:
             raise ValueError(
                 "Codex app-server returned a response larger than 8 MiB while verifying project hook trust."
+            )
+        if failure is _HookTrustFailure.VERSION_CONFLICT:
+            raise ValueError(
+                "Codex rejected the versioned trust write because another activation "
+                "updated the same configuration. Retry activation."
             )
         if failure is _HookTrustFailure.TIMED_OUT:
             raise ValueError(
@@ -729,6 +736,8 @@ class CodexCLIDriver(CLIDriverBase):
             return _HookTrustFailure.PREPARATION_FAILED
         except CodexHookResponseTooLargeError:
             return _HookTrustFailure.RESPONSE_TOO_LARGE
+        except CodexHookVersionConflictError:
+            return _HookTrustFailure.VERSION_CONFLICT
         except (ValueError, TypeError, KeyError):
             return _HookTrustFailure.UNSUPPORTED
         finally:
