@@ -184,6 +184,30 @@ def test_build_env_per_key_overrides_defaults(tmp_path: Path) -> None:
     assert out["ANTHROPIC_AUTH_TOKEN"] == "sk-glm"
 
 
+def test_env_for_driver_keeps_dsh_provider_credentials(rotator: AuthRotator) -> None:
+    """DSH evaluator queries must receive the DSH provider credentials."""
+    getattr(rotator, "_providers").append(
+        AuthProvider(
+            provider_type=AuthProviderType.API_KEY,
+            status=KeyStatus.UNUSED,
+            key="sk-dsh",
+            runtime="dsh",
+            model="deepseek-flash",
+            base_url="https://api.deepseek.com",
+        )
+    )
+
+    env = rotator.env_for_driver(
+        {"ANTHROPIC_API_KEY": "host-anthropic", "PATH": "/usr/bin"}
+    )
+
+    assert env == {
+        "DEEPSEEK_API_KEY": "sk-dsh",
+        "DEEPSEEK_BASE_URL": "https://api.deepseek.com",
+        "DEEPSEEK_MODEL": "deepseek-flash",
+    }
+
+
 def test_env_for_driver_keeps_generic_protocol_for_codex_provider(
     rotator: AuthRotator,
 ) -> None:

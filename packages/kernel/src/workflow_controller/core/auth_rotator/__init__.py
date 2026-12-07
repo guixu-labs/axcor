@@ -55,10 +55,7 @@ from workflow_controller.core.auth_rotator.persistence import (
     key_fingerprint,
 )
 from workflow_controller.driver.protocol import SubscriptionBinding
-from workflow_controller.driver.provider_env_builder import (
-    ProviderSettings,
-    filter_driver_env,
-)
+from workflow_controller.driver.provider_env_builder import ProviderSettings
 
 logger = logging.getLogger(__name__)
 
@@ -483,9 +480,13 @@ class AuthRotator:
         OPENCODE_CONFIG_CONTENT 与 Codex 的 model_catalog_path 是内部 provider
         字段而非进程环境变量，也经此透传；对应 driver 负责消费并在 spawn 前剥离。
         """
+        from workflow_controller.driver.factory import get_provider_env_builder, resolve_runtime
+
         base_env = {key: value for key, value in base.items() if key != "model_catalog_path"}
         merged_env = self.build_env(base_env, provider_index)
-        return filter_driver_env(merged_env)
+        provider = self.get_provider(provider_index)
+        runtime = resolve_runtime(provider.runtime, default=self._runtime)
+        return get_provider_env_builder(runtime).filter_env(merged_env)
 
     def provider_settings(self, provider_index: int | None = None) -> ProviderSettings | None:
         """Supply the bound provider and defaults without selecting a driver."""
