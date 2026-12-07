@@ -94,7 +94,7 @@ export DSH_BIN=/absolute/path/to/dsh
 | `system_prompt` | 不支持，启动前报错 | headless CLI 无 per-query system prompt 入口 |
 | `agent_name` | 不支持，启动前报错 | headless profile 无 agent preset 选择入口 |
 | `allowed_tools` / `disallowed_tools` | 不支持，兼容忽略 | 工具面由 DSH profile 决定；普通调用和 provider probe 的通用提示都不作为强制限制 |
-| `max_turns` | 不支持，兼容忽略 | headless 无 per-run turn cap；普通调用和 provider probe 的通用提示都不作为强制限制 |
+| `max_turns` | 不支持，兼容忽略 | headless CLI 无 `--max-turns` / `--max-steps`，agent loop 也无内置 turn budget；工具调用会让当前 turn 继续。`maxTokens`（单次输出上限）和 `maxParallelToolCalls`（单步并行数）不等价；需限流时只能由 profile 插件监听 `agent/turn-stopping` 主动取消 |
 | `hooks` | 不支持 | headless 是单向 NDJSON 观察流，不能回写 PreToolUse / Stop / gate 决策 |
 | `cli_wrapper` | 不支持，启动前报错 | DSH headless 不允许 `cpx` 等前缀 |
 

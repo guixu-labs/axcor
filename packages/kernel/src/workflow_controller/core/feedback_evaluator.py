@@ -353,9 +353,11 @@ class FeedbackEvaluator:
             ):
                 if event.event_type == EventType.STEP_FINISH:
                     _warn_step_error(event)
-                    # DSH emits STEP_FINISH for every agent step. Its evaluator
-                    # final text arrives later, so only the other runtimes keep
-                    # the historical step-finish termination behavior.
+                    # The evaluation query asks for max_turns=1, but DSH
+                    # headless has no per-query turn/step cap. Its agent loop can
+                    # run multiple steps, and STEP_FINISH marks each step end,
+                    # not the final evaluation response. Wait for ITERATION_END
+                    # so final text emitted after the last step is not dropped.
                     if self._runtime != "dsh":
                         break
                 elif event.event_type == EventType.ITERATION_END:

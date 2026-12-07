@@ -580,9 +580,11 @@ class DshDriver(CLIDriverBase):
             unsupported.append("system_prompt (configure the DSH profile instead)")
         if opts.agent_name:
             unsupported.append("agent_name (headless has no agent-preset selector)")
-        # WFC provider probes pass generic max_turns/tool restrictions even
-        # though DSH headless owns its tool surface and turn budget. Treat
-        # those as compatibility hints rather than rejecting the probe.
+        # DSH headless has no --max-turns/--max-steps and the agent loop has no
+        # built-in turn budget; tool calls continue the current turn. maxTokens
+        # and maxParallelToolCalls are unrelated limits. Generic max_turns/tool
+        # restrictions are therefore compatibility hints, not enforced limits.
+        # Enforcing a budget requires a profile plugin on agent/turn-stopping.
         permission_mode = opts.permission_mode or self._permission_mode
         if permission_mode not in _PERMISSION_MODES:
             unsupported.append(f"permission_mode={permission_mode!r}")
