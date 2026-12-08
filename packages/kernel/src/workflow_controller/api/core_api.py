@@ -153,8 +153,7 @@ async def boot(
     except InstanceAlreadyRunningError as exc:
         raise BootError(str(exc)) from exc
     try:
-        # boot 恢复序（组合根单处排序）：归属恢复（缓存重建+补铸，须先于一切
-        # session 活动；名册空不触账面）→ run 平面装配 → run 恢复
+        # 先恢复会话归属，再装配并恢复 Run。会话列表为空时，归属恢复不修改持久化记录。
         await orch.affiliation.recover_at_boot(orch.pool)
         # 驱动工厂聚合一次冻结注入：工厂集在插件装载后不可变，重名注册在此 raise
         coordinator = RunCoordinator(
@@ -169,7 +168,7 @@ async def boot(
         orch.register_shutdown_step(coordinator.shutdown)
         api = create_core_api(orch, config_path, coordinator)
         # 把 ConfigAPI 注入 orchestrator，供插件按需取用（如删除重建 session 时
-        # 同步 recent_dirs.json）——与 cfg_dir / auth_rotator 同款注入方式。
+        # 同步 recent_dirs.json），注入方式与 cfg_dir、auth_rotator 相同。
         orch.config_api = api.config  # type: ignore[attr-defined]
         return orch, api
     except BaseException:
