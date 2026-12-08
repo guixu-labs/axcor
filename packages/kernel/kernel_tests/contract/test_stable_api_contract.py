@@ -27,7 +27,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import workflow_controller.api.http.routes as kernel_route_modules
-from workflow_controller.api.auth_api import ProviderInUseError
+from workflow_controller.api.auth_api import ProviderInUseError, ProviderListChangedError
 from workflow_controller.api.http.app import create_app
 from workflow_controller.api.http.mounting import KERNEL_OPENAPI_TAGS
 from workflow_controller.api.run_api import RunApiNotFoundError
@@ -129,6 +129,7 @@ def _fake_core_api() -> SimpleNamespace:
     auth = SimpleNamespace(
         set_keys_validated=AsyncMock(return_value={}),
         validate_candidate=AsyncMock(return_value={}),
+        save_provider=MagicMock(return_value={}),
         set_global_settings=MagicMock(return_value={}),
     )
     return SimpleNamespace(run=run, session=session, config=config, auth=auth)
@@ -335,6 +336,21 @@ _STATUS_CASES: dict[
         "/api/v1/auth/test-key",
         {},
         _reject("auth", "validate_candidate", ValueError("bad key")),
+    ),
+    ("POST", "/api/v1/auth/save-provider", 400): (
+        "/api/v1/auth/save-provider",
+        {"save_token": "expired"},
+        _reject("auth", "save_provider", ValueError("invalid test token")),
+    ),
+    ("POST", "/api/v1/auth/save-provider", 409): (
+        "/api/v1/auth/save-provider",
+        {"save_token": "valid"},
+        _reject("auth", "save_provider", ProviderListChangedError("provider list changed")),
+    ),
+    ("POST", "/api/v1/auth/save-provider", 503): (
+        "/api/v1/auth/save-provider",
+        {"save_token": "valid"},
+        _reject("auth", "save_provider", RuntimeError("auth rotator not available")),
     ),
     ("PUT", "/api/v1/auth/settings", 400): (
         "/api/v1/auth/settings",

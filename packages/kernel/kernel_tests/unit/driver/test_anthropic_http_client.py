@@ -259,6 +259,29 @@ class TestRequest:
         assert "max_tokens" in result.error
 
     @staticmethod
+    def test_truncation_is_error_without_thinking() -> None:
+        """stop_reason=max_tokens 在 disabled/omitted 模式下同样要报截断错误。
+
+        reviewer 默认 thinking disabled；此前仅 thinking_on 时检测截断，
+        导致 GLM 等 API 在 disabled 模式下截断的半截 JSON 被当作正常文本返回。
+        """
+        result = _parse_response(
+            {"content": [{"type": "text", "text": '{"'}], "stop_reason": "max_tokens"},
+            {"thinking": {"type": "disabled"}},
+        )
+        assert result.is_error is True
+        assert "max_tokens" in result.error
+
+    @staticmethod
+    def test_truncation_is_error_when_thinking_omitted() -> None:
+        result = _parse_response(
+            {"content": [{"type": "text", "text": '{"'}], "stop_reason": "max_tokens"},
+            {},
+        )
+        assert result.is_error is True
+        assert "max_tokens" in result.error
+
+    @staticmethod
     def test_openai_response_shape_is_rejected() -> None:
         result = _parse_response(
             {"choices": [{"message": {"content": "OK"}}]},

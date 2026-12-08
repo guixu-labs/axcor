@@ -21,6 +21,7 @@ import time
 import traceback
 from datetime import UTC, datetime
 from enum import Enum
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
@@ -91,6 +92,7 @@ class Session:
         self._active_since: float | None = None
 
         self._manual_prompt_queue: asyncio.Queue[str] = asyncio.Queue()
+        self._feedback_prompt_queue: asyncio.Queue[str] = asyncio.Queue()
         self.waiting_for_auto_reply_fallback = False
         self._stop_requested: bool = False
         # 标记下次 query 是暂停后的恢复轮。
@@ -255,6 +257,18 @@ class Session:
     ) -> None:
         self._provider_change_callback = callback
 
+    async def prepare_execution(
+        self, driver: Driver, binding: SubscriptionBinding | None, config: SessionConfig
+    ) -> None:
+        """Prepare the same project and effective provider environment used by queries."""
+        _, env = self.prepare_model_and_env(driver, config=config)
+        await driver.prepare_execution(
+            Path(config.cwd) if config.cwd else None,
+            provider_binding=binding,
+            env=env,
+            hooks=self._driver_hooks,
+        )
+
     async def query(self, prompt: str, iteration: int = 1) -> AsyncIterator[Event]:
         if self.pause_requested:
             return
@@ -374,11 +388,24 @@ class Session:
         self._reset_execution_segment()
 
     async def inject_prompt(self, prompt: str) -> None:
+        while not self._feedback_prompt_queue.empty():
+            self._feedback_prompt_queue.get_nowait()
         await self._manual_prompt_queue.put(prompt)
+
+    async def inject_feedback(self, feedback: str) -> None:
+        """程序化反馈入队（FIFO，不释放问句停等）。"""
+        await self._feedback_prompt_queue.put(feedback)
 
     async def poll_manual_prompt(self) -> str | None:
         try:
             return self._manual_prompt_queue.get_nowait()
+        except asyncio.QueueEmpty:
+            return None
+
+    async def poll_feedback_prompt(self) -> str | None:
+        """非阻塞读取框架反馈（仅供下一轮 prompt 消费）。"""
+        try:
+            return self._feedback_prompt_queue.get_nowait()
         except asyncio.QueueEmpty:
             return None
 
@@ -510,6 +537,7 @@ class Session:
         provider_index = self._auth_rotator.resolve_available_provider(
             self.config.provider_index,
             runtime=getattr(self.config, "runtime", None),
+            recorded_home=self.config.codex_subscription_home,
         )
         if provider_index is None:
             raise RuntimeError("No available provider for session")
@@ -529,23 +557,26 @@ class Session:
             if self._provider_change_callback is not None:
                 await self._provider_change_callback(provider_index, self.config.model or "")
 
-    def prepare_model_and_env(self, driver: Driver) -> tuple[str, dict[str, str]]:
+    def prepare_model_and_env(
+        self, driver: Driver, *, config: SessionConfig | None = None
+    ) -> tuple[str, dict[str, str]]:
         """Prepare the model and environment for a session query or context probe."""
+        config = config or self.config
         rotator = self._auth_rotator
-        settings = (
-            rotator.provider_settings(self.config.provider_index) if rotator is not None else None
-        )
+        settings = rotator.provider_settings(config.provider_index) if rotator is not None else None
         return driver.prepare_model_and_env(
-            self.config.model or "",
+            config.model or "",
             settings=settings,
             host_env=dict(os.environ),
-            env_overrides=self.config.env_overrides,
+            env_overrides=config.env_overrides,
         )
 
     def resolve_query_binding(self) -> SubscriptionBinding | None:
         """Resolve and verify the typed provider binding for this session."""
         binding = (
-            self._auth_rotator.resolve_provider_binding(self.config.provider_index)
+            self._auth_rotator.resolve_provider_binding(
+                self.config.provider_index, recorded_home=self.config.codex_subscription_home
+            )
             if self._auth_rotator is not None and self.config.provider_index is not None
             else None
         )

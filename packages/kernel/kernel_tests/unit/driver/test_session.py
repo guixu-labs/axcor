@@ -373,12 +373,31 @@ class TestSession:
     async def test_inject_and_poll_prompt(self):
         session = Session(name="test", role="worker")
         assert await session.poll_manual_prompt() is None
+        assert await session.poll_feedback_prompt() is None
 
         await session.inject_prompt("hello")
         result = await session.poll_manual_prompt()
         assert result == "hello"
 
         assert await session.poll_manual_prompt() is None
+
+    async def test_manual_prompt_is_separate_from_feedback(self):
+        session = Session(name="test", role="worker")
+
+        await session.inject_feedback("reviewer feedback")
+        await session.inject_prompt("human reply")
+
+        assert await session.poll_feedback_prompt() is None
+        assert await session.poll_manual_prompt() == "human reply"
+
+    async def test_framework_feedback_queue_preserves_fifo(self):
+        session = Session(name="test", role="worker")
+
+        await session.inject_feedback("reviewer feedback")
+        await session.inject_feedback("breather instruction")
+
+        assert await session.poll_feedback_prompt() == "reviewer feedback"
+        assert await session.poll_feedback_prompt() == "breather instruction"
 
     async def test_stop(self):
         session = Session(name="test", role="worker")
@@ -457,7 +476,9 @@ class TestSession:
 
         class _Rotator:
             @staticmethod
-            def resolve_available_provider(index, runtime=None, capability="worker"):
+            def resolve_available_provider(
+                index, runtime=None, capability="worker", *, recorded_home=None
+            ):
                 return index
 
             @staticmethod
@@ -469,7 +490,7 @@ class TestSession:
                 return ProviderSettings(model="new-model")
 
             @staticmethod
-            def resolve_provider_binding(index):
+            def resolve_provider_binding(index, *, recorded_home=None):
                 return None
 
         session.set_auth_rotator(_Rotator())  # type: ignore[arg-type]
@@ -512,7 +533,9 @@ class TestSession:
 
         class _Rotator:
             @staticmethod
-            def resolve_available_provider(index, runtime=None, capability="worker"):
+            def resolve_available_provider(
+                index, runtime=None, capability="worker", *, recorded_home=None
+            ):
                 return 1
 
             @staticmethod
@@ -524,7 +547,7 @@ class TestSession:
                 return ProviderSettings(key="test-key")
 
             @staticmethod
-            def resolve_provider_binding(index):
+            def resolve_provider_binding(index, *, recorded_home=None):
                 return None
 
         session.set_auth_rotator(_Rotator())  # type: ignore[arg-type]
@@ -609,7 +632,9 @@ class TestSession:
 
         class _Rotator:
             @staticmethod
-            def resolve_available_provider(index, runtime=None, capability="worker"):
+            def resolve_available_provider(
+                index, runtime=None, capability="worker", *, recorded_home=None
+            ):
                 return index
 
             @staticmethod
@@ -623,7 +648,7 @@ class TestSession:
                 return ProviderSettings(key="test-key", model="gpt-test")
 
             @staticmethod
-            def resolve_provider_binding(index):
+            def resolve_provider_binding(index, *, recorded_home=None):
                 return None
 
         session.set_auth_rotator(_Rotator())  # type: ignore[arg-type]

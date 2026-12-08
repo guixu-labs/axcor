@@ -243,8 +243,12 @@ class ReviewerService:
             logger.warning("decide_auq: reviewer subprocess timed out")
             return parse_hook_decision_auq("", questions)
         except Exception as exc:
+            error_msg = str(exc)
             logger.exception("decide_auq: reviewer subprocess crashed: %s", exc)
-            return parse_hook_decision_auq("", questions)
+            decision = parse_hook_decision_auq("", questions)
+            if "output reached max_tokens" in error_msg:
+                decision.truncated = True
+            return decision
         return parse_hook_decision_auq(raw, questions)
 
     async def decide_nl_question(

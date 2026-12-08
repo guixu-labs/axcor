@@ -70,6 +70,8 @@ async def boot(
 
 内核（core / api / session / store / plugin SDK / driver / event / hooks / watchdog / config / headless）可以在不装配控制台的情况下启动和运行：Headless 与 API 模式只经 `boot()` + CoreAPI 完成 Run 的创建、观察、控制与崩溃恢复。headless 验收在干净子进程内覆盖 Run 的完成、失败与崩溃恢复路径，并以 meta-path 导入守卫阻断 `workflow_controller.web` 与 `workflow_controller.api.http` 的任何导入，锁定「没有 HTTP 路由层也能运行内核」的验收结果；内核 CLI 的导入链（含 `--help` 与子命令选项解析）由同一守卫验证不加载这两个包。
 
+`workflow-controller --version` 由内核 CLI 的顶层 Click 命令处理，从已安装的 `workflow-controller-kernel` 发行包元数据读取版本，输出 `workflow-controller, version <版本号>` 后退出，无需运行子命令或启动服务。内核版本与 axcor 发布标签使用同一个版本号，见[发布流程](release-process.md)。
+
 ### 内核 HTTP 表现（`api/http`）
 
 只依赖 `CoreAPI` 的 HTTP 路由下沉到内核包 `workflow_controller.api.http`，内核仅安装自身即可独立接收控制类请求（`workflow-controller serve`）。判定规则：处理器只需要 `CoreAPI` 的进内核；需要领域包、Insight 或浏览器页面资源的留控制台。
@@ -141,11 +143,11 @@ GitHub Actions 的 `forbidden-word-check` job 与 `backend` 并行并独立报�
 
 ### CI 真实 codex 二进制用例
 
-GitHub Actions 的 `codex-e2e` job 运行 `packages/kernel/kernel_tests/integration/test_codex_mock_api_e2e.py`：spawn 真实 `codex` 二进制，只在 HTTP 层由进程内 mock Responses API 应答，不调用真实模型。runner 镜像不预装 codex，而这两个用例在 `codex` 不在 PATH 时跳过而不是失败，留在 `backend` 里等于永远不执行，所以单独成 job：`npm install -g @openai/codex@<固定版本>` 安装后先执行 `codex --version` 确认前置条件，再运行该文件。codex 不装进 `backend`，避免改变其他按 PATH 探测 CLI 的用例行为。codex 固定版本与用例断言由该 job 共同维护：升级版本后若 codex 行为变化，job 失败而不是静默跳过。
-
-新增 job 后，仓库分支保护（含合并队列的检查清单）必须把 `codex-e2e` 登记为必需检查，否则合并前不强制运行。
+GitHub Actions 的 `backend` job 在全量 pytest 前安装固定版本的 `codex` CLI，并先执行 `codex --version` 确认前置条件。随后全量 pytest 运行 `packages/kernel/kernel_tests/integration/test_codex_mock_api_e2e.py`：spawn 真实 `codex` 二进制，只在 HTTP 层由进程内 mock Responses API 应答，不调用真实模型。codex 固定版本与用例断言由 `backend` job 共同维护：升级版本后若 codex 行为变化，job 失败而不是静默跳过。
 
 ## Session 生命周期
+
+所有 Worker Driver 的执行约定见[执行准备与查询生命周期](specs/driver-execution-lifecycle.md)。Session 协调启动和恢复，各 Driver 实现自己的执行前置条件。
 
 ### OpenCode 文件归因失败收尾
 
@@ -170,6 +172,7 @@ CREATING → IDLE → RUNNING            COMPLETED/STOPPED/FAILED
 - **Hook 启动事务回滚**：Hook Server 绑定成功后的任何启动步骤失败（如 Claude hooks 写入失败）都必须先停止已绑定的 Hook Server，再卸载插件并停事件总线；不能只丢弃对象引用，留下仍监听端口的 TCPSite。
 - **SessionAPI.delete()**：统一执行 `stop_session → pool.remove → bus.emit(session_delete) → event_router.delete_session`；Web DELETE 路由只做参数校验和 HTTP 错误映射，不另行实现删除链路
 - **SessionAPI.inject_prompt()**：`pool.inject_prompt()` + `event_store.store(LOG_MANUAL)`
+- **人工与反馈输入分离**：`Session.inject_prompt()` 只承载用户输入，`await_manual_prompt()` 与前端停等状态共享同一语义；问句停等、manual 模式和 `gate_question` 人工等待因此都不会被框架反馈释放。reviewer 的 stop/NL 问句反馈、问句回答后的下一轮提示、manual 模式下一轮提示、breather 恢复/失败恢复指令和超时续跑提示走 `inject_feedback()`，在下一轮 `compose` 时与 gate 反馈合并并按 FIFO 逐轮消费；暂停后恢复轮同样消费已入队 feedback，不能退化为通用续跑提示。
 - **会话转录源查询**：调用方通过 `GET /api/v1/sessions/{session_id}/transcript-source` 按 Axcor 会话 ID 查询转录源。路由调用公开入口 `SessionAPI.locate_transcript_source()`，后者通过 `transcript_context()` 优先读取内存会话，池外则经 `EventStoreRouter.get_session_sync()` 读取 `sessions` 表中的原生 ID 和配置。后端用会话保存的 runtime、工作目录、环境覆盖、CLI wrapper 和 Codex 订阅目录定位文件。结果为 HTTP 200，成功体为 `{"ok":true,"source":"codex-jsonl","sessionId":"<原生会话 ID>","filePath":"<服务端绝对路径>"}`，会话不存在、原生 ID 未登记或文件缺失等业务失败返回 `{"ok":false,"error":"…"}`。
 - 转录源路由通过 Pydantic 校验 HTTP 响应，OpenAPI 以 `ok: true` 和 `ok: false` 声明两种 HTTP 200 响应体及各自的必填字段。
 - **转录源错误边界**：`locate_transcript_source()` 将会话不存在、原生 ID 未登记、存储配置损坏（例如 `env_overrides` 不是字典）及文件缺失等业务失败转换为 `ok:false` 响应。SQLite 锁忙等基础设施故障由 HTTP 层返回 500。
@@ -391,6 +394,37 @@ class RunRecord:
 8. native 路由权威源——hook 事件路由按 `run_sessions.native_session_id` 列优先；
 9. 等人口径不变——manual 队列/gate_question/NL 启发式三路径行为不动；
 10. 名册纪律——sessions 名册恒守护进程库；`_persist_session` 字段面是 ghost 恢复的唯一依据。
+
+## 工作区隔离与节点回滚
+
+> graph 插件的可选能力，由工作流 yaml 顶层 `traceback.enabled` 开启；关闭时 run 平面与 graph 插件的行为不变。
+
+**模型**：开启后每个可能写文件的节点（agent 成员与 bash 节点同径）拥有独立 git worktree，全部住在一棵写者作用域树里——集成根（集成线，根检出就是 `$WORK_DIR`）→ 节点主写者作用域（executor 与 verifier 共用）。核心只认识作用域；节点、验收、回滚代与 DAG 语义留在 graph 插件，两者经 SDK 的动作 / 通知协议交互。
+
+**分工**：
+
+| 部件 | 位置 | 职责 |
+|---|---|---|
+| 协议类型 | `plugin/workspace.py` | 建区 / 终态提交 / 集成 / 废弃 / 集成线回退动作与对应通知（数据类，JSON 可序列化） |
+| 作用域记录 | `core/workspace/scope_tree.py`、`scope_ledger.py` | 作用域树内存记录与 `scopes` 表读写：状态、两层代次、工作区引用、双基线 |
+| 工作区编排 | `core/workspace/manager.py` | worktree 生命周期、物化、闸门内提交、集成、废弃、回收 |
+| 集成协调 | `core/workspace/integration.py` | 串行集成、按路径构造集成树、两档冲突检测、集成线回退与换序重放 |
+| 私有仓 | `core/workspace/repository.py` | 私有仓布局、基线导入、分支与 worktree 操作（git 子进程出口之一，另一处是 `integration.py`） |
+| 路径策略 | `core/workspace/manifest.py`、`claims.py` | 集成策略 × 回滚策略两维清单；claims 登记与相交判定 |
+| 操作日志 | `core/workspace/oplog.py` | 三阶段 saga：意图先行、git 写后记新头、落账收尾；崩溃后三态核对，分叉即停 |
+| 检查点 | `core/checkpoints.py` | `scope_checkpoints` 表读写（`scope_start` / `terminal`） |
+| 树运行时 | `core/workspace/tree_runtime.py`、`recovery.py` | 每 run 一棵树的装配入口；崩溃后按盘上树配置与记录表重建 |
+| 闸门 | `core/workspace/gate.py` | 单作用域写入静止状态机 |
+
+**接线**：graph 驱动纯决策——节点出生先发 `PrepareScopeWorkspace`，建区回执到达才派 session / process（cwd 与 `WORK_DIR`、`WORKSPACE_DIR` 指向节点工作区）；executor 完成发 `CommitScopeTerminal`（落 `terminal` 检查点）后 verifier 才启动；验收通过进 `awaiting_integration`，`IntegrateScope` 回执才落 `passed`。RunCoordinator 是唯一执行者：首个工作区动作到达时惰性建树（`tree_id = run_id`，根作用域 `<run_id>-root`），动作经树执行，结果与失败一律通知回投；驱动的编排状态引用对核心不透明。检查点落账固定「编排状态版本先持久化 → 闸门内文件提交 → 检查点行 → 发布」。
+
+**集成与冲突**：节点集成只把 `merge` 路径的 diff 应用到集成线，`writer_local` 路径留在作用域分支与检查点里。冲突判定两档（`conflict_policy`）：`git_merge`（默认）三方合并干净即放行；`strict` 路径集重叠即拒绝。冲突发 run 键事件 `fault.workspace_conflict`；节点声明的 `writes` 在 `claims.enforce` 开启时做建区预检（拒绝发 `workspace.claim_rejected`）；闸门未能静止发 `fault.scope_quiesce_failed`。
+
+**回滚**：三类节点回滚链都是异步 op（`rollback_node`、`rollback_nodes`；应答通道只登记并返回 operation_id）——未合并 = 废弃目标作用域及后代、在当前集成头重建；已合并 = `RetractIntegrationLine` 回退集成线 + 保留者换序重放 + root epoch+1；批量 = 单 operation 整体推进。链在 Run 暂停期照常推进并完成，失败时 Run 保持暂停。`reload_definition` 只在暂停态受理，重读工作流定义并保留节点状态与产物。回执字段（实际重置集、逐目标还原方式等）供外部控制方核对。
+
+**接口面**：CoreAPI（`api/run_api.py`）提供作用域 / 检查点 / 操作查询、回滚受理与定义重载方法；内核 HTTP 已有 `POST /api/v1/runs/{id}/driver/op` 与 `GET /api/v1/runs/{id}/events`，专用路由由控制台发行包装配。run 键事件（`node_history`、`nodes_rollback`、`definition_reloaded` 与工作区故障事件）写入 `run_events`，不进 session 事件总线。
+
+**边界**：只到节点级——子代理级回滚、派发屏障、独立对话的工作区模式不在本仓，独立对话的快照与对话恢复继续由 `agent_traceback` 插件提供。隔离是协作式保证，不是安全沙箱。
 
 ## Event Store
 
@@ -776,7 +810,7 @@ Orchestrator processes decision → returns JSON response to Claude Code
 
 ## Auth 系统
 
-Reviewer thinking mode 和 `max_tokens` 采用请求值、项目 `workflow-controller.yaml`、全局配置三级优先级；未配置的字段以 `None` 表示并继续向下回退，显式 `False` 不被覆盖。会话创建时将解析值写入 `SessionReviewerConfig`，ReviewerService 传给 DriverReviewerRunner；Codex Worker 的 Reviewer 同样必须使用 Anthropic Messages base URL。Provider 测试完整探测 `disabled`、带预算的 `enabled`、`adaptive`、省略字段四种形状并持久化成功集合；新建会话只允许选择当前 Provider 支持的模式，`enabled` 模式使用 thinking 预算，其余模式不使用预算字段。`max_tokens` 仅约束 Reviewer 判定文本，默认 2048、最小 2048；配置模型保留历史/热切换低值以免加载崩溃，解析与 HTTP 调用边界统一钳制到 2048，`enabled` 仍按 thinking 预算额外预留 1024 token 给判定文本。全部失败时只保留最终归一化诊断，不透传多次 fallback 的上游原始错误。共享 Anthropic HTTP client 只把非 Anthropic Messages 形状视为请求错误；健康检查允许形状合法但无 text 的 always-thinking 响应，Reviewer runner 与 Provider Reviewer 探测另行要求非空文本。全局和项目配置 API 暴露这三个字段，项目读取保留未配置的 `null` 语义。
+Reviewer thinking mode 和 `max_tokens` 采用请求值、项目 `workflow-controller.yaml`、全局配置三级优先级；未配置的字段以 `None` 表示并继续向下回退，显式 `False` 不被覆盖。会话创建时将解析值写入 `SessionReviewerConfig`，ReviewerService 传给 DriverReviewerRunner；Codex Worker 的 Reviewer 同样必须使用 Anthropic Messages base URL。Provider 测试完整探测 `disabled`、带预算的 `enabled`、`adaptive`、省略字段四种形状并持久化成功集合；新建会话只允许选择当前 Provider 支持的模式，`enabled` 模式使用 thinking 预算，其余模式不使用预算字段。`max_tokens` 仅约束 Reviewer 判定文本，默认 2048、最小 2048；配置模型保留历史/热切换低值以免加载崩溃，解析与 HTTP 调用边界统一钳制到 2048，`enabled` 仍按 thinking 预算额外预留 1024 token 给判定文本。全部失败时只保留最终归一化诊断，不透传多次 fallback 的上游原始错误。共享 Anthropic HTTP client 把非 Anthropic Messages 形状与所有 thinking 模式下 stop_reason=max_tokens 截断均视为请求错误；健康检查允许形状合法但无 text 的 always-thinking 响应，Reviewer runner 与 Provider Reviewer 探测另行要求非空文本。全局和项目配置 API 暴露这三个字段，项目读取保留未配置的 `null` 语义。
 
 ### Auth Rotator
 
@@ -827,6 +861,8 @@ AuthRotator
 └── Persistence: auth_state.json（mode, active_index, providers, reset_at）
                  · settings.conf 读写（settings.py）· 序列化（persistence.py）
 ```
+
+单条新增走 `POST /auth/test-key` → `POST /auth/save-provider`。测试由 `AuthAPI.validate_candidate` 交给 `AuthRotator.test_candidate_for_save` 实测 Worker/Reviewer，签发随机的一次性 `save_token`。凭证绑定服务端保存的规范化配置与探测结果，在同一服务进程内没有固定时限。同一提交配置开始重新测试时撤销旧凭证，只有最新一次测试成功才签发新凭证。服务最多保留 128 份可用凭证，达到上限后淘汰最早签发且未消费的一份。Codex 使用本地 catalog 时，探测前记录文件内容摘要，签发凭证和保存时分别核对。保存接收 `save_token` 和可选的显示名 `custom_name`。`AuthAPI.save_provider` 调用 `AuthRotator.save_provider` 检查凭证、有效配置与重复项，再原子写入 `settings.conf`，最后追加内存条目、更新 `auth_state.json` 并消费凭证。状态快照写入失败时由配置文件保证条目可恢复，能力结果按原有规则在后续使用时重新校验。缺失、被替换或淘汰、已使用或配置失效的凭证需要重新测试。保存路径只读写本地状态。进程重启后凭证失效，已保存条目按原有启动、恢复和运行时校验规则加载。批量保存、全局设置和删除仍各走原有入口。批量保存探测期间如果列表发生变化，提交返回冲突，调用方应刷新列表后重试。测试取消时不签发凭证。较早的并发测试被更新请求替代后会返回错误，提示使用最新结果。保存写入阶段无异步等待，配置写入失败时保留仍有效的凭证供重试。
 
 Provider 的全局 `status` 只表达配额可用性；限流轮换与 per-provider reset task
 都会持久化 `reset_at`，到期或行内重测成功即恢复该 provider。driver 的 401/403、路由错误、缺少

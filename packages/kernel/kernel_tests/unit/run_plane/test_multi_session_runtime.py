@@ -655,7 +655,9 @@ async def test_codex_subscription_activation_pins_home_for_resume(tmp_path, monk
     rotator.resolve_provider_binding.return_value = SubscriptionBinding(home)
     rotator.ensure_provider_capability = AsyncMock()
     orchestrator = _blocking_loop_orchestrator(tmp_path, monkeypatch, auth_rotator=rotator)
-    driver = MagicMock(validate_session_hooks=AsyncMock())
+    driver = MagicMock(
+        prepare_execution=AsyncMock(), prepare_model_and_env=MagicMock(return_value=("", {}))
+    )
     monkeypatch.setattr(orchestrator, "_refresh_runtime_hooks", MagicMock(return_value=driver))
     session = await orchestrator.start_session_with_config(
         SessionConfig(
@@ -668,20 +670,48 @@ async def test_codex_subscription_activation_pins_home_for_resume(tmp_path, monk
     )
 
     assert session.config.codex_subscription_home == str(home)
-    driver.validate_session_hooks.assert_awaited_once()
-    assert driver.validate_session_hooks.await_args.kwargs["provider_binding"] == (
+    driver.prepare_execution.assert_awaited_once()
+    assert driver.prepare_execution.await_args.kwargs["provider_binding"] == (
         SubscriptionBinding(home)
     )
     await orchestrator.stop_session(session.id)
+    rotator.resolve_provider_binding.side_effect = lambda index, *, recorded_home=None: (
+        SubscriptionBinding(home if recorded_home else tmp_path / "shared-codex")
+    )
     await orchestrator.resume_session(session.id)
-    assert driver.validate_session_hooks.await_count == 2
+    assert driver.prepare_execution.await_count == 2
+    assert driver.prepare_execution.await_args.kwargs["provider_binding"] == (
+        SubscriptionBinding(home)
+    )
+    rotator.resolve_provider_binding.assert_called_with(0, recorded_home=str(home))
+    assert rotator.ensure_provider_capability.await_args.kwargs["provider_binding"] == (
+        SubscriptionBinding(home)
+    )
     await orchestrator.stop_session(session.id)
-    driver.validate_session_hooks.side_effect = ValueError("hook trust required")
+    driver.prepare_execution.side_effect = ValueError("hook trust required")
     with pytest.raises(ValueError, match="hook trust required"):
         await orchestrator.resume_session(session.id)
     assert session.state is SessionState.STOPPED
     assert session.id not in getattr(orchestrator, "_loops")
+    with pytest.raises(ValueError, match="hook trust required"):
+        await orchestrator.continue_session(session.id, "continue after timeout")
+    assert session.state is SessionState.STOPPED
+    assert await session.poll_manual_prompt() is None
+    assert await session.poll_feedback_prompt() is None
 
+    rotator.get_default_provider_index.return_value = 3
+    driver.prepare_execution.side_effect = asyncio.CancelledError
+    with pytest.raises(asyncio.CancelledError):
+        await orchestrator.resume_session(session.id)
+    assert session.state is SessionState.STOPPED
+    assert session.config.reviewer.provider_index is None
+
+    rotator.get_default_provider_index.return_value = 4
+    driver.prepare_execution.side_effect = None
+    await orchestrator.resume_session(session.id)
+    assert session.config.reviewer.provider_index == 4
+    await orchestrator.stop_session(session.id)
+    rotator.resolve_provider_binding.side_effect = None
     rotator.resolve_provider_binding.return_value = None
     with pytest.raises(ValueError, match="different authentication configuration"):
         await orchestrator.resume_session(session.id)
@@ -693,7 +723,7 @@ async def test_subscription_hook_validation_runs_outside_global_runtime_lock(
 ) -> None:
     """Hook 信任探测在全局运行时锁外执行：codex app-server 卡死只阻塞本会话。
 
-    回归：validate_session_hooks 原先位于 _runtime_lock 临界区内，探测挂死
+    回归：执行准备不得位于 _runtime_lock 临界区内，探测挂死
     时最长 5 秒阻塞其他所有会话激活。校验必须在取锁前完成。
     """
     events: list[str] = []
@@ -723,7 +753,9 @@ async def test_subscription_hook_validation_runs_outside_global_runtime_lock(
     rotator.ensure_provider_capability = AsyncMock()
     orchestrator = _blocking_loop_orchestrator(tmp_path, monkeypatch, auth_rotator=rotator)
     orchestrator._runtime_lock = _RecordingLock()
-    driver = MagicMock(validate_session_hooks=record_validate)
+    driver = MagicMock(
+        prepare_execution=record_validate, prepare_model_and_env=MagicMock(return_value=("", {}))
+    )
     monkeypatch.setattr(orchestrator, "_refresh_runtime_hooks", MagicMock(return_value=driver))
 
     session = await orchestrator.start_session_with_config(
@@ -749,12 +781,14 @@ async def test_codex_fresh_restart_rebinds_subscription_home(
     rotator = MagicMock()
     rotator.get_provider_count.return_value = 2
     rotator.get_default_provider_index.return_value = None
-    rotator.resolve_provider_binding.side_effect = lambda index: (
+    rotator.resolve_provider_binding.side_effect = lambda index, *, recorded_home=None: (
         SubscriptionBinding(home) if index == 1 else None
     )
     rotator.ensure_provider_capability = AsyncMock()
     orchestrator = _blocking_loop_orchestrator(tmp_path, monkeypatch, auth_rotator=rotator)
-    driver = MagicMock(validate_session_hooks=AsyncMock())
+    driver = MagicMock(
+        prepare_execution=AsyncMock(), prepare_model_and_env=MagicMock(return_value=("", {}))
+    )
     monkeypatch.setattr(orchestrator, "_refresh_runtime_hooks", MagicMock(return_value=driver))
     original_index = int(starts_with_subscription)
     session = await orchestrator.start_session_with_config(

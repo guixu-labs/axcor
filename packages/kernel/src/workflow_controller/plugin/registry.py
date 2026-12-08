@@ -167,6 +167,10 @@ def _session_flow_factories(orchestrator: Any) -> dict[str, Any]:
     async def inject_prompt(session_id: str, prompt: str) -> None:
         await orchestrator.inject_prompt(session_id, prompt)
 
+    async def inject_feedback(session_id: str, feedback: str) -> None:
+        """插件服务面：注入程序化反馈。"""
+        await orchestrator.inject_feedback(session_id, feedback)
+
     async def wait_session_done(
         session_id: str,
         timeout: float | None = None,
@@ -190,6 +194,7 @@ def _session_flow_factories(orchestrator: Any) -> dict[str, Any]:
         "session_pauser": pause_session,
         "session_resumer": resume_session,
         "prompt_injector": inject_prompt,
+        "feedback_injector": inject_feedback,
         "session_done_waiter": wait_session_done,
         "session_persister": persist_session,
     }

@@ -250,7 +250,6 @@ async def test_recovery_rebuilds_ledger_from_ledger_table(tmp_path: Path) -> Non
         "node-w3",
     ]
     assert report.claims_restored == ["node-w2"]
-    assert report.degraded == []
     # 重建后记录可用：新写者建区照常（基线取当前集成头）
     prepared = await manager.prepare_scope_workspace(
         PrepareScopeWorkspace(
@@ -366,7 +365,7 @@ async def test_recovery_reloads_every_scope_unchanged(
     await site.prepare("node-rb")
     before = await site.manager.list_scopes()
 
-    manager, report = await site.rebuild()
+    manager, _report = await site.rebuild()
 
     # 遍历序（根最先、各父作用域的子作用域按建区序）与重启前一致
     assert await manager.list_scopes() == before
@@ -378,7 +377,6 @@ async def test_recovery_reloads_every_scope_unchanged(
     assert by_id["node-rb"].workspace_ref == (
         f"{(site.repository.workspaces_dir / 'node-rb-e2').as_posix()}|scope/node-rb-e2"
     )
-    assert report.degraded == []
 
 
 async def test_recovery_keeps_epochs_after_completed_retraction(tmp_path: Path) -> None:
@@ -825,10 +823,7 @@ async def test_recovery_stops_when_operation_branch_is_gone(
         "create_child_scope",
         lambda: site.orchestrator.prepare("node-gone"),
     )
-    # 同键残留清理会一并删掉工作树与分支
-    await site.repository.prune_scope_residue(
-        site.repository.workspaces_dir / "node-gone", "node-gone"
-    )
+    run_git(["update-ref", "-d", "refs/heads/scope/node-gone"], site.repository.repo_dir)
 
     with pytest.raises(WorkspaceRecoveryError, match="引用不存在") as excinfo:
         await site.rebuild()

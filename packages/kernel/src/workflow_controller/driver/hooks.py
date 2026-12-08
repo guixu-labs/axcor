@@ -31,6 +31,7 @@ result back. This keeps the reviewer decision logic in one place
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import os
@@ -40,12 +41,10 @@ import time
 import urllib.request
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from pathlib import Path
+from typing import Any
 
 from workflow_controller.logging_config import emit_stdout
-
-if TYPE_CHECKING:
-    from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
@@ -167,6 +166,48 @@ class CodexHookConfigWriter:
             ]
         return {"description": _MANAGED_DESCRIPTION, "hooks": hooks}
 
+    @staticmethod
+    def matches_command(command: object, expected: str) -> bool:
+        """Compare a managed command, allowing aliases within the same Python environment."""
+        if not isinstance(command, str):
+            return False
+        if command == expected:
+            return True
+        try:
+            parts = shlex.split(command)
+            expected_parts = shlex.split(expected)
+            if not parts or parts[1:] != expected_parts[1:] or shlex.join(parts) != command:
+                return False
+            interpreter = Path(parts[0])
+            expected_interpreter = Path(expected_parts[0])
+            major, minor = sys.version_info[:2]
+            aliases = {"python", f"python{major}", f"python{major}.{minor}"}
+            return (
+                interpreter.is_absolute()
+                and interpreter.parent == expected_interpreter.parent
+                and interpreter.name in aliases
+                and expected_interpreter.name in aliases
+                and interpreter.samefile(expected_interpreter)
+            )
+        except (OSError, ValueError):
+            return False
+
+    def _matches_config(self, existing: Any, expected: dict[str, Any]) -> bool:
+        """Compare the full config after accounting for equivalent Python aliases."""
+        if existing == expected:
+            return True
+        try:
+            normalized = copy.deepcopy(expected)
+            for event, groups in normalized["hooks"].items():
+                expected_hook = groups[0]["hooks"][0]
+                command = existing["hooks"][event][0]["hooks"][0]["command"]
+                if not self.matches_command(command, expected_hook["command"]):
+                    return False
+                expected_hook["command"] = command
+        except (TypeError, KeyError, IndexError):
+            return False
+        return bool(existing == normalized)
+
     def prepare(self, project_dir: Path) -> None:
         """仅在配置缺失或已是 managed 格式时写入。"""
         hooks_file = project_dir / ".codex" / "hooks.json"
@@ -182,17 +223,17 @@ class CodexHookConfigWriter:
             existing = json.loads(hooks_file.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
             raise ValueError("invalid Codex hooks configuration") from exc
-        if existing != expected:
+        if not self._matches_config(existing, expected):
             raise ValueError("unknown Codex hooks configuration")
 
     def is_managed(self, project_dir: Path) -> bool:
-        """判断配置是否仍与 managed 定义完全一致。"""
+        """判断配置是否仍与 managed 定义等价。"""
         hooks_file = project_dir / ".codex" / "hooks.json"
         try:
             existing = json.loads(hooks_file.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             return False
-        return bool(existing == self.build_config())
+        return self._matches_config(existing, self.build_config())
 
 
 def build_hook_payload(

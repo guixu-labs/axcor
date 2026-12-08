@@ -28,6 +28,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from anyio import CancelScope
 from fastapi import FastAPI
 
 from workflow_controller.api.http.mounting import (
@@ -148,14 +149,24 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         settings_dir=context.settings_dir,
         hook_port=context.hook_port,
     )
-    app.state.api = api
-    register_plugin_routers(app, api)
-
-    log.info("%s HTTP API started on project_dir=%s", app.title, context.config.project_dir)
     try:
+        app.state.api = api
+        register_plugin_routers(app, api)
+        log.info("%s HTTP API started on project_dir=%s", app.title, context.config.project_dir)
         yield
     finally:
-        await shutdown_orchestrator(orchestrator)
+        # 同时处理 AnyIO 作用域取消和 asyncio 任务取消，关停后再传播取消。
+        with CancelScope(shield=True):
+            cleanup = asyncio.create_task(shutdown_orchestrator(orchestrator))
+            cancellation = None
+            while not cleanup.done():
+                try:
+                    await asyncio.shield(cleanup)
+                except asyncio.CancelledError as exc:
+                    cancellation = exc
+            cleanup.result()
+            if cancellation is not None:
+                raise cancellation
 
 
 def create_app() -> FastAPI:

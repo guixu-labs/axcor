@@ -22,7 +22,7 @@ from typing import Any, Literal
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from workflow_controller.api.auth_api import ProviderInUseError
+from workflow_controller.api.auth_api import ProviderInUseError, ProviderListChangedError
 from workflow_controller.api.http.routes.common import get_core_api
 
 logger = logging.getLogger(__name__)
@@ -44,13 +44,13 @@ async def auth_get_keys(request: Request) -> dict[str, Any]:
     "/auth/keys",
     responses={
         400: {"description": "Invalid provider entries"},
-        409: {"description": "Provider is in use"},
+        409: {"description": "Provider is in use or settings changed"},
     },
 )
 async def auth_set_keys(body: dict[str, Any], request: Request) -> dict[str, Any]:
     try:
         return await get_core_api(request).auth.set_keys_validated(body.get("keys", []))
-    except ProviderInUseError as exc:
+    except (ProviderInUseError, ProviderListChangedError) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -176,6 +176,7 @@ class AuthTestKeyResponse(BaseModel):
     ) = None
     model_catalog_name: str | None = None
     model_catalog_path: str | None = None
+    save_token: str | None = Field(None, description="单条保存使用的一次性测试凭证。")
 
 
 @router.post(
@@ -207,6 +208,34 @@ async def auth_test_key(body: AuthTestKeyRequest, request: Request) -> AuthTestK
             status_code=500,
             detail="供应商试测结果与响应结构不匹配，请查看服务端日志。",
         ) from exc
+
+
+class AuthSaveProviderRequest(BaseModel):
+    """Carry the opaque test token and an optional provider display name."""
+
+    model_config = ConfigDict(extra="forbid")
+    save_token: str = Field("", max_length=128)
+    custom_name: str = Field("", max_length=128)
+
+
+@router.post(
+    "/auth/save-provider",
+    responses={
+        400: {"description": "Invalid test token or provider entry"},
+        409: {"description": "Provider list changed"},
+        503: {"description": "Auth rotator not available"},
+    },
+)
+async def auth_save_provider(body: AuthSaveProviderRequest, request: Request) -> dict[str, Any]:
+    """Append the tested provider using its one-time token."""
+    try:
+        return get_core_api(request).auth.save_provider(body.save_token, body.custom_name)
+    except ProviderListChangedError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
 @router.get("/auth/settings")

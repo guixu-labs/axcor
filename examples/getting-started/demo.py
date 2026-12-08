@@ -36,7 +36,7 @@ worker 跑的是领域无关的轻量任务（探索 ``sample-project/wordstat``
 
 注：本 demo 在 worker 跑完前就演示控制面并 stop，故 ``SUMMARY.md`` 可能未生成
 （演示控制面的代价，非错误）。想验证 worker 端到端写出产物，用
-``workflow-controller run --headless -c workflow-controller.yaml`` 完整跑（不打断）。
+``workflow-controller run --headless -c workflow-controller-config.yaml`` 完整跑（不打断）。
 """
 
 from __future__ import annotations
@@ -142,7 +142,7 @@ def _spawn_web(args: argparse.Namespace, web_log_path: Path) -> subprocess.Popen
         return subprocess.Popen(
             [*cmd, "web", "--port", str(args.port), "--host", args.host, "--no-open"],
             cwd=str(HERE),
-            env=child_env,
+            env=child_env or None,
             stdout=web_log,
             stderr=subprocess.STDOUT,
             text=True,
@@ -150,12 +150,12 @@ def _spawn_web(args: argparse.Namespace, web_log_path: Path) -> subprocess.Popen
 
 
 def _wait_web_up(proc: subprocess.Popen, base: str, web_log_path: Path) -> bool:
-    """轮询 /api/health 直到 web 就绪；失败时打印日志并返回 False。"""
+    """轮询 /api/v1/health 直到 web 就绪；失败时打印日志并返回 False。"""
     for _ in range(40):
         if proc.poll() is not None:
             logger.info(f"  web 提前退出 rc={proc.returncode}\n{tail(web_log_path)}")
             return False
-        if req("GET", base, "/api/health")[0] == 200:
+        if req("GET", base, "/api/v1/health")[0] == 200:
             return True
         time.sleep(0.5)
     logger.info(f"  ✗ web 未起\n{tail(web_log_path)}")
@@ -163,12 +163,12 @@ def _wait_web_up(proc: subprocess.Popen, base: str, web_log_path: Path) -> bool:
 
 
 def _start_worker_session(base: str, web_log_path: Path) -> str | None:
-    """POST /api/sessions/start 起一个 worker session；失败时返回 None。"""
-    st, body = req("POST", base, "/api/sessions/start", {"project_dir": WS}, timeout=20)
+    """POST /api/v1/sessions/start 起一个 worker session；失败时返回 None。"""
+    st, body = req("POST", base, "/api/v1/sessions/start", {"project_dir": WS}, timeout=20)
     sid = None
     with contextlib.suppress(Exception):
         sid = json.loads(body).get("session_id")
-    logger.info(f"  POST /api/sessions/start → {st}  sid={sid}")
+    logger.info(f"  POST /api/v1/sessions/start → {st}  sid={sid}")
     if not sid:
         logger.info(f"  ✗ start 失败：{body[:200]}\n{tail(web_log_path)}")
     return sid
@@ -181,7 +181,7 @@ def _start_sse_capture(base: str, sse_log_path: Path) -> subprocess.Popen:
         raise RuntimeError("找不到 curl：请安装 curl 并加入 PATH。")
     with open(sse_log_path, "w") as sse_out:
         return subprocess.Popen(
-            [curl, "-sN", "-m", str(SSE_SECS), f"{base}/api/events/stream"],
+            [curl, "-sN", "-m", str(SSE_SECS), f"{base}/api/v1/events/stream"],
             stdout=sse_out,
             stderr=subprocess.DEVNULL,
         )
@@ -191,7 +191,7 @@ def _log_session_state(base: str, sid: str) -> None:
     """等 8 秒后查询并打印 worker session 的状态快照。"""
     t0 = time.time()
     time.sleep(8)
-    _, b_ = req("GET", base, f"/api/sessions/{sid}")
+    _, b_ = req("GET", base, f"/api/v1/sessions/{sid}")
     try:
         obj = json.loads(b_)
         logger.info(
@@ -208,28 +208,28 @@ def _run_control_plane(base: str, sid: str) -> tuple[int, int, int, int]:
     st_i, bi = req(
         "POST",
         base,
-        f"/api/sessions/{sid}/inject",
+        f"/api/v1/sessions/{sid}/inject",
         {"text": "[demo] 重点分析停用词过滤为何没接入主流程，写进 SUMMARY。"},
         timeout=8,
     )
     logger.info(f"  POST /inject → {st_i}  {bi[:80]}")
 
     banner("[暂停] pause —— 在 iteration 边界暂停 worker")
-    st_p, _ = req("POST", base, f"/api/sessions/{sid}/pause", timeout=8)
+    st_p, _ = req("POST", base, f"/api/v1/sessions/{sid}/pause", timeout=8)
     time.sleep(3)
-    obj = json.loads(req("GET", base, f"/api/sessions/{sid}")[1])
+    obj = json.loads(req("GET", base, f"/api/v1/sessions/{sid}")[1])
     logger.info(f"  POST /pause  → {st_p}   state after = {obj.get('state')}")
 
     banner("[继续] play —— 恢复 worker 续跑")
-    st_py, _ = req("POST", base, f"/api/sessions/{sid}/play", timeout=8)
+    st_py, _ = req("POST", base, f"/api/v1/sessions/{sid}/play", timeout=8)
     time.sleep(2)
-    obj = json.loads(req("GET", base, f"/api/sessions/{sid}")[1])
+    obj = json.loads(req("GET", base, f"/api/v1/sessions/{sid}")[1])
     logger.info(f"  POST /play   → {st_py}   state after = {obj.get('state')}")
 
     banner("[收尾] stop —— 停止 session")
-    st_s, _ = req("POST", base, f"/api/sessions/{sid}/stop", timeout=12)
+    st_s, _ = req("POST", base, f"/api/v1/sessions/{sid}/stop", timeout=12)
     time.sleep(2)
-    obj = json.loads(req("GET", base, f"/api/sessions/{sid}")[1])
+    obj = json.loads(req("GET", base, f"/api/v1/sessions/{sid}")[1])
     logger.info(f"  POST /stop   → {st_s}   state after = {obj.get('state')}")
     return st_i, st_p, st_py, st_s
 
@@ -266,7 +266,7 @@ def _report_artifact() -> None:
     else:
         logger.info("  SUMMARY.md 未生成 —— demo 在 worker 跑完前就演示了控制面并 stop，")
         logger.info(
-            "  worker 没机会写完（非错误）。想看产物：workflow-controller run --headless -c workflow-controller.yaml"
+            "  worker 没机会写完（非错误）。想看产物：workflow-controller run --headless -c workflow-controller-config.yaml"
         )
 
 
@@ -290,11 +290,11 @@ def main() -> int:
     sse_log_path = HERE / ".demo-sse.log"
 
     banner("Workflow Controller getting-started demo")
-    logger.info(f"  config : {HERE / 'workflow-controller.yaml'}")
+    logger.info(f"  config : {HERE / 'workflow-controller-config.yaml'}")
     logger.info(f"  target : {WS}  (worker 探索 wordstat，写 SUMMARY.md)")
     logger.info(f"  web    : {base}")
 
-    banner("[启动] workflow-controller web（读 workflow-controller.yaml）")
+    banner("[启动] workflow-controller web（读 workflow-controller-config.yaml）")
     proc = _spawn_web(args, web_log_path)
     if proc is None:
         return 1

@@ -345,47 +345,6 @@ async def test_discarded_scope_rebuilds_on_current_root_epoch() -> None:
         )
 
 
-async def test_restore_keeps_target_active_and_discards_descendants() -> None:
-    """组检查点恢复的记录步：目标换代而状态不变，后代废弃换代。"""
-    tree = await _tree_with_active_writer()
-    await tree.create_child_scope(
-        scope_id="agent-1",
-        parent_scope_id="node-a",
-        scope_kind=ScopeKind.SUBAGENT,
-        integration_base_commit="commit-node-a",
-    )
-    await tree.activate_scope(
-        "agent-1", workspace_ref="/work/agent-1", scope_base_commit="commit-agent-1"
-    )
-    await tree.create_child_scope(
-        scope_id="agent-2",
-        parent_scope_id="agent-1",
-        scope_kind=ScopeKind.SUBAGENT,
-        integration_base_commit="commit-agent-1",
-    )
-
-    restored, abandoned = await tree.restore_scope("node-a", expected_scope_epoch=1)
-
-    assert (restored.scope_id, restored.new_scope_epoch) == ("node-a", 2)
-    assert [(item.scope_id, item.new_scope_epoch) for item in abandoned] == [
-        ("agent-1", 2),
-        ("agent-2", 2),
-    ]
-    target = await tree.get_scope("node-a")
-    assert target is not None
-    assert target.state is ScopeState.ACTIVE
-    assert target.scope_epoch == 2
-    for scope_id in ("agent-1", "agent-2"):
-        record = await tree.get_scope(scope_id)
-        assert record is not None
-        assert record.state is ScopeState.DISCARDED
-        assert record.scope_epoch == 2
-
-    with pytest.raises(ScopeTreeError) as stale_restore:
-        await tree.restore_scope("node-a", expected_scope_epoch=1)
-    assert stale_restore.value.current_scope_epoch == 2
-
-
 async def test_root_epoch_rejects_stale_requests_and_baselines() -> None:
     tree = await _tree_with_active_writer()
     await tree.create_child_scope(

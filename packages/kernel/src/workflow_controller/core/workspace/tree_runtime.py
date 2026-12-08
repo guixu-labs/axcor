@@ -45,7 +45,6 @@ from workflow_controller.core.workspace.manifest import (
 from workflow_controller.core.workspace.oplog import SagaOplog
 from workflow_controller.core.workspace.recovery import (
     WorkspaceRecoveryError,
-    WorkspaceRecoveryReport,
     rebuild_workspace_tree,
 )
 from workflow_controller.core.workspace.repository import WorkspaceRepository
@@ -189,8 +188,6 @@ class WorkspaceTreeRuntime:
         )
         self.retain_after_merge = config.retain_after_merge
         self._config = config
-        # 深度恢复结论（仅经恢复路径建立时非空，供日志与观测）
-        self.recovery_report: WorkspaceRecoveryReport | None = None
 
     def close(self) -> None:
         """释放检查点记录与作用域记录的连接（树运行时离场时调用）。"""
@@ -211,7 +208,7 @@ class WorkspaceTreeRuntime:
                 raise WorkspaceRecoveryError(
                     f"建区携带的树配置与建树时持久化值不一致，拒绝恢复：{self.repository.tree_dir}"
                 )
-            self.recovery_report = await rebuild_workspace_tree(
+            await rebuild_workspace_tree(
                 repository=self.repository,
                 scope_tree=self.scope_tree,
                 integration=self.integration,
@@ -220,15 +217,11 @@ class WorkspaceTreeRuntime:
                 oplog=self.oplog,
                 ledger=self.ledger,
             )
-            if self.recovery_report.degraded:
-                logger.warning(
-                    "工作区树 %s 深度恢复降级项：%s",
-                    self.root_scope_id,
-                    "；".join(self.recovery_report.degraded),
-                )
             return
         persist_tree_config(self.repository.tree_dir, self._config)
-        # 全新建树前清掉同根的残留记录行（上一棵树回收后留在表里的）
+        # 全新建树前清掉同根的残留记录行（上一棵树回收后留在表里的）；
+        # 检查点行同删：其代次随新树从头起算，旧代行会跨代污染查询面
+        await self.checkpoints.delete_for_tree(self.root_scope_id)
         await self.ledger.delete_for_tree()
         await self.manager.initialize_root(scope_id=self.root_scope_id)
 

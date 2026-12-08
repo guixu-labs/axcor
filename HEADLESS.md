@@ -103,16 +103,14 @@ Options:
 
 ### Codex CLI 使用 ChatGPT 订阅
 
-在服务主机上，以启动 Workflow Controller 的同一系统用户和同一个 Codex CLI 登录。将 `settings_dir` 设为服务的配置目录。
+订阅 Worker 默认复用启动 Workflow Controller 的系统用户在 `~/.codex` 中的 Codex CLI 登录。若服务启动环境设置了 `CODEX_HOME`，新会话和供应商探测使用该目录。可以用同一用户和同一环境检查或建立登录。
 
 ```bash
-settings_dir="$HOME/.config/workflow-controller"
-install -d -m 700 "$settings_dir/codex-subscription"
-CODEX_HOME="$settings_dir/codex-subscription" codex login
-CODEX_HOME="$settings_dir/codex-subscription" codex login status
+codex login status
+codex login  # 仅在尚未以 ChatGPT 登录时执行
 ```
 
-无浏览器的主机可使用 `codex login --device-auth`。登录状态应为 ChatGPT。CLI 管理专用目录内的登录凭证与会话转录，服务重启后需要继续使用该目录。
+无浏览器的主机可使用 `codex login --device-auth`。目录内的用户配置、登录凭证和会话转录由 Codex CLI 管理。恢复已有会话继续使用其记录的目录。若要让新会话也使用旧版独立登录目录，启动服务时将 `CODEX_HOME` 设为 `<服务配置目录>/codex-subscription`。
 
 把以下条目添加到 `settings.conf` 已有的 `api_keys` 列表，每个服务配置目录限一个订阅条目。将示例模型换成订阅可用的模型 ID。订阅条目只填写类型、运行时、模型和可选的显示名。
 
@@ -142,7 +140,7 @@ workflow-controller run --config workflow-controller.yaml --settings-dir "$setti
 
 通过 HTTP 新建会话时，显式传入 `runtime: codex_cli` 和订阅条目的 `provider_index`。订阅 Worker 直接调用 Codex CLI，`cli_wrapper` 留空。需要评审时请单独绑定 API provider。
 
-订阅 Worker 启动或恢复时会用 Codex app-server 的 `hooks/list` 校验项目 hooks。若提示无法确认信任，使用同一个 `CODEX_HOME` 打开项目中的 Codex CLI，信任该项目，并在 `/hooks` 审核和启用所需 hook。CLI 须支持 `hooks/list`，hook 变更后需要重新审核。 [Codex hooks 文档](https://learn.chatgpt.com/docs/hooks)
+Codex Worker 启动或恢复时会在实际使用的配置目录内检查项目信任与受管 hooks，并补齐允许首次授予的权限。每轮执行前只读复查。显式禁用或移除已确认的授权后，会话将报错。若要恢复执行，可用同一个 `CODEX_HOME` 打开项目中的 Codex CLI，重新确认项目信任和 `/hooks` 中的授权。CLI 须支持 app-server 的 `hooks/list` 和配置接口。 [Driver 执行准备与查询生命周期](docs/specs/driver-execution-lifecycle.md) · [Codex hooks 文档](https://learn.chatgpt.com/docs/hooks)
 
 ## 适用于 CI/CD
 

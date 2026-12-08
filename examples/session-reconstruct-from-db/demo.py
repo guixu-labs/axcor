@@ -557,7 +557,7 @@ async def _run_phase3(app, orch, recon_sid: str, cps: list, live: bool):
     if live:
         r_hint = await demo_http_post(
             app,
-            f"/api/sessions/{recon_sid}/subagent-hint",
+            f"/api/v1/sessions/{recon_sid}/subagent-hint",
             {"subagent_type": DEVELOPER_TYPE, "hint": HINT_TEXT},
         )
         logger.info(f"  pre-replay hint registered on origin: {r_hint.get('ok')}")
@@ -586,10 +586,10 @@ async def _phase4_hint_check(app, orch, fork_sid: str, agents_dir: Path) -> bool
     """确定性模式：replay 后在 fork session 登记 hint（developer 还没跑）。"""
     r_post = await demo_http_post(
         app,
-        f"/api/sessions/{fork_sid}/subagent-hint",
+        f"/api/v1/sessions/{fork_sid}/subagent-hint",
         {"subagent_type": DEVELOPER_TYPE, "hint": HINT_TEXT},
     )
-    r_get = await demo_http_get(app, f"/api/sessions/{fork_sid}/subagent-hint")
+    r_get = await demo_http_get(app, f"/api/v1/sessions/{fork_sid}/subagent-hint")
     hooks = orch.make_driver_hooks(fork_sid)
     hints_back = hooks.get_overlays()["subagent_hints"]
     agent = resolve_effective_subagent_agent(DEVELOPER_TYPE, hints_back, agents_dir)

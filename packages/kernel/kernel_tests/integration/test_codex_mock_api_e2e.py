@@ -21,7 +21,7 @@
 
 mock server 返回罐头 SSE 流模拟 OpenAI Responses API，不调用真实模型推理。
 
-codex 不在 PATH 时跳过；CI 由 ``codex-e2e`` job 安装固定版本的 codex 后运行本文件。
+codex 不在 PATH 时跳过；CI 由 ``backend`` job 安装固定版本的 codex 后在全量 pytest 中运行本文件。
 """
 
 from __future__ import annotations
@@ -29,20 +29,33 @@ from __future__ import annotations
 import http.server
 import json
 import shutil
+import sys
 import threading
 import tomllib
 from typing import TYPE_CHECKING
+from unittest.mock import AsyncMock
 
 import pytest
 
-from workflow_controller.config.settings import SessionConfig
+from workflow_controller.config.settings import (
+    AppConfig,
+    HookServerConfig,
+    ReviewerConfig,
+    SessionConfig,
+)
 from workflow_controller.core.auth_rotator import AuthRotator
 from workflow_controller.core.auth_rotator.persistence import (
     AuthProvider,
     AuthProviderType,
     KeyStatus,
 )
-from workflow_controller.session.session import Session
+from workflow_controller.core.loop import SingleLoopEngine
+from workflow_controller.core.orchestrator import Orchestrator
+from workflow_controller.driver.codex_cli import CodexCLIDriver
+from workflow_controller.driver.hooks import CodexHookConfigWriter, DriverHooks
+from workflow_controller.driver.protocol import SubscriptionBinding
+from workflow_controller.hooks.server import HookServer
+from workflow_controller.session.session import Session, SessionState
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -390,3 +403,145 @@ async def test_real_codex_mock_api_preserves_codex_home(
     assert any((tmp_path / ".codex" / "sessions").rglob("rollout-*.jsonl"))
     # config.toml 原有内容保留；末尾的项目信任条目是真实 codex 在可写沙箱下自行追加的
     _assert_config_preserved(tmp_path / ".codex", config_text)
+
+
+@requires_real_codex
+@pytest.mark.e2e
+@pytest.mark.asyncio
+@pytest.mark.parametrize("subscription", [True, False])
+@pytest.mark.parametrize("standalone", [True, False])
+async def test_codex_rejects_revoked_stop_on_query_and_preparation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, subscription: bool, standalone: bool
+) -> None:
+    """A replacement driver finds revoked Codex hook trust and cannot reauthorize it."""
+    project = (tmp_path / "project.with-dot").resolve()
+    home = tmp_path / "subscription" if subscription else project / ".codex"
+    binding = SubscriptionBinding(home) if subscription else None
+    env = (
+        {}
+        if subscription
+        else {"ANTHROPIC_API_KEY": "mock", "ANTHROPIC_BASE_URL": "http://127.0.0.1:1"}
+    )
+    bin_dir = tmp_path / "venv" / "bin"
+    bin_dir.mkdir(parents=True)
+    for alias in ("python", "python3"):
+        (bin_dir / alias).symlink_to(sys.executable)
+    monkeypatch.setattr(sys, "executable", str(bin_dir / "python3"))
+    CodexHookConfigWriter().prepare(project)
+    hooks_file = project / ".codex" / "hooks.json"
+    original_hooks = hooks_file.read_bytes()
+    hooks = DriverHooks(
+        session_id="worker",
+        runtime_hook_config_valid=lambda: True,
+        hook_server_base_url="http://127.0.0.1:18765",
+    )
+    options = dict(
+        cwd=str(project), model="gpt-test", env=env, hooks=hooks, provider_binding=binding
+    )
+    if standalone:
+        direct = CodexCLIDriver()
+        execute = AsyncMock(return_value=(None, []))
+        monkeypatch.setattr(direct, "_spawn_codex_proc", execute)
+        plain_options = {**options, "hooks": DriverHooks(session_id="worker")}
+        initial = [event async for event in direct.prepare_and_query("hello", **plain_options)]
+        assert all(event.event_type.value != "error" for event in initial)
+        execute.assert_awaited_once()
+        execute.reset_mock()
+        initial = [event async for event in direct.prepare_and_query("hello", **options)]
+        assert all(event.event_type.value != "error" for event in initial)
+        execute.assert_awaited_once()
+    else:
+        await CodexCLIDriver().prepare_execution(
+            project, env=env, hooks=hooks, provider_binding=binding
+        )
+    config = home / "config.toml"
+    original = config.read_text()
+    monkeypatch.setattr(sys, "executable", str(bin_dir / "python"))
+    CodexHookConfigWriter().prepare(project)
+    await CodexCLIDriver().prepare_execution(
+        project, env=env, hooks=hooks, provider_binding=binding
+    )
+    assert hooks_file.read_bytes() == original_hooks
+    assert config.read_text() == original
+    stop = next(
+        entry["trusted_hash"]
+        for key, entry in tomllib.loads(original)["hooks"]["state"].items()
+        if ":stop:" in key
+    )
+    driver = CodexCLIDriver()
+    spawn = AsyncMock()
+    monkeypatch.setattr(driver, "_spawn_codex_proc", spawn)
+    hash_line = f'trusted_hash = "{stop}"'
+    for revoked in (
+        original.replace(hash_line, f"{hash_line}\nenabled = false"),
+        original.replace(hash_line, ""),
+    ):
+        config.write_text(revoked)
+        events = [event async for event in driver.query("hello", **options)]
+        assert events[-1].data["reason"] == "error"
+        spawn.assert_not_awaited()
+        with pytest.raises(ValueError, match="hook trust"):
+            await CodexCLIDriver().prepare_execution(
+                project, env=env, hooks=hooks, provider_binding=binding
+            )
+        assert config.read_text() == revoked
+
+
+@requires_real_codex
+@pytest.mark.e2e
+@pytest.mark.asyncio
+async def test_restored_session_rejects_revoked_codex_hook(tmp_path, monkeypatch):
+    """Restore a persisted worker through a new orchestrator after revoking Stop."""
+    home = tmp_path / "codex-home"
+    monkeypatch.setenv("CODEX_HOME", str(home))
+    monkeypatch.setattr(HookServer, "start", AsyncMock())
+    monkeypatch.setattr(SingleLoopEngine, "run", AsyncMock())
+    rotator = AuthRotator(tmp_path / "auth_state.json", tmp_path / ".env", runtime="codex_cli")
+    rotator.set_keys(
+        [{"type": "chatgpt_subscription", "runtime": "codex_cli", "model": "gpt-test"}]
+    )
+    monkeypatch.setattr(rotator, "ensure_provider_capability", AsyncMock())
+    config = AppConfig(
+        project_dir=str(tmp_path),
+        runtime="codex_cli",
+        hook_server=HookServerConfig(enabled=True),
+        reviewer=ReviewerConfig(enabled=False),
+    )
+    original = Orchestrator(config, auth_rotator=rotator)
+    await original.start()
+    try:
+        session = await original.start_session_with_config(
+            SessionConfig(
+                name="worker",
+                cwd=str(tmp_path),
+                runtime="codex_cli",
+                provider_index=0,
+            )
+        )
+        await original.stop_session(session.id)
+    finally:
+        await original.shutdown()
+
+    settings_path = home / "config.toml"
+    settings = settings_path.read_text()
+    stop_hash = next(
+        entry["trusted_hash"]
+        for key, entry in tomllib.loads(settings)["hooks"]["state"].items()
+        if ":stop:" in key
+    )
+    revoked = settings.replace(f'trusted_hash = "{stop_hash}"', "")
+    settings_path.write_text(revoked)
+
+    restarted = Orchestrator(config, auth_rotator=rotator)
+    await restarted.start()
+    try:
+        restored = restarted.pool.get(session.id)
+        assert restored is not None and restored is not session
+        original_state = restored.state
+        with pytest.raises(ValueError, match="hook trust"):
+            await restarted.resume_session(session.id)
+        assert restored.state is original_state
+        assert restored.state is not SessionState.RUNNING
+        assert settings_path.read_text() == revoked
+    finally:
+        await restarted.shutdown()

@@ -31,6 +31,8 @@ pip install -e . && pip install claude-agent-sdk
 
 ### 2. 配 API key
 
+示例启动的 controller 子进程继承当前终端的模型配置。
+
 **原生 Anthropic**（默认 `claude_sdk`）：
 
 ```bash
@@ -47,7 +49,7 @@ export ANTHROPIC_MODEL=glm-5.2
 
 - worker / reviewer 都读上面这些 env（`env_for_driver` 白名单透传
   `ANTHROPIC_AUTH_TOKEN` / `BASE_URL` / `MODEL`）。
-- `workflow-controller.yaml` 的 **`reviewer.model` 留空**（`model: ""`）→ reviewer 自动用 env 的
+- `workflow-controller-config.yaml` 的 **`reviewer.model` 留空**（`model: ""`）→ reviewer 自动用 env 的
   `ANTHROPIC_MODEL`，无需写死模型名（原生 Anthropic 用户也可留空，SDK 用默认）。
 - 想走 CLI 路径（OAuth 等）也可把 `runtime` 改 `claude_cli`，env 同上。
 
@@ -74,7 +76,7 @@ python demo.py                 # 默认 :18602；自定义端口 --port 9000
 | 检查 `SUMMARY.md` | **产物落盘**：worker 写的总结 |
 
 > demo 在 worker 跑完前就演示控制面并 stop，**SUMMARY 可能未生成**（演示控制面的代价）。
-> 想验证 worker 端到端写出产物：`workflow-controller run --headless -c workflow-controller.yaml` 完整跑（不打断）。
+> 想验证 worker 端到端写出产物：`workflow-controller run --headless -c workflow-controller-config.yaml` 完整跑（不打断）。
 
 跑完看终端的 `[观测-汇总]` 与 `控制面四件套` 结论行。
 
@@ -82,7 +84,7 @@ python demo.py                 # 默认 :18602；自定义端口 --port 9000
 
 ```bash
 cd examples/getting-started
-workflow-controller web                     # 读 workflow-controller.yaml，开 http://127.0.0.1:18600
+workflow-controller web                     # 读 workflow-controller-config.yaml，开 http://127.0.0.1:18600
 ```
 
 浏览器打开后：
@@ -101,7 +103,7 @@ workflow-controller web                     # 读 workflow-controller.yaml，开
 ```
 examples/getting-started/
 ├── README.md           # 本文件
-├── workflow-controller.yaml         # demo 配置（project_dir / prompt / reviewer / runtime）
+├── workflow-controller-config.yaml         # demo 配置（project_dir / prompt / reviewer / runtime）
 ├── demo.py             # 一键自动演示（玩法 A）
 └── sample-project/     # worker 的探索目标（迷你 wordstat 词频统计工具）
     ├── README.md
@@ -128,5 +130,5 @@ rm -rf sample-project/.workflow-controller sample-project/.claude sample-project
 
 ## 下一步
 
-- **换成你自己的任务**：改 `workflow-controller.yaml` 的 `project_dir` + `starting_prompt`
+- **换成你自己的任务**：改 `workflow-controller-config.yaml` 的 `project_dir` + `starting_prompt`
 - **算子生成场景**：装 cannbot plugin，参考仓库根 [`examples/workflow-controller.yaml`](../workflow-controller.yaml)

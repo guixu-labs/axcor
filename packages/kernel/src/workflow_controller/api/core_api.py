@@ -19,6 +19,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -32,6 +34,7 @@ from workflow_controller.api.run_api import RunAPI
 from workflow_controller.api.session_api import SessionAPI
 from workflow_controller.api.usage_api import UsageAPI
 from workflow_controller.api.watchdog_api import WatchdogAPI
+from workflow_controller.core.orchestrator import InstanceAlreadyRunningError
 from workflow_controller.core.run_coordinator import RunCoordinator
 from workflow_controller.hooks.server import HookServerStartupError
 from workflow_controller.store.run_events_cursor import RunEventsCursor
@@ -42,6 +45,8 @@ if TYPE_CHECKING:
     from workflow_controller.config.settings import AppConfig
     from workflow_controller.core.orchestrator import Orchestrator
     from workflow_controller.plugin.base import Plugin
+
+log = logging.getLogger(__name__)
 
 
 class BootError(RuntimeError):
@@ -145,22 +150,35 @@ async def boot(
         await orch.start()
     except HookServerStartupError as exc:
         raise BootError(str(exc)) from exc
-    # boot 恢复序（组合根单处排序）：归属恢复（缓存重建+补铸，须先于一切
-    # session 活动；名册空不触账面）→ run 平面装配 → run 恢复
-    await orch.affiliation.recover_at_boot(orch.pool)
-    # 驱动工厂聚合一次冻结注入：工厂集在插件装载后不可变，重名注册在此 raise
-    coordinator = RunCoordinator(
-        orchestrator=orch,
-        run_store=orch.run_store,
-        bus=orch.bus,
-        driver_factories=orch.plugin_registry.run_driver_factories(),
-        affiliation=orch.affiliation,
-    )
-    await coordinator.recover_at_boot()
-    # run 平面关停接入 orchestrator 关停序（session 运行时与池停止之前）
-    orch.register_shutdown_step(coordinator.shutdown)
-    api = create_core_api(orch, config_path, coordinator)
-    # 把 ConfigAPI 注入 orchestrator，供插件按需取用（如删除重建 session 时
-    # 同步 recent_dirs.json）——与 cfg_dir / auth_rotator 同款注入方式。
-    orch.config_api = api.config  # type: ignore[attr-defined]
-    return orch, api
+    except InstanceAlreadyRunningError as exc:
+        raise BootError(str(exc)) from exc
+    try:
+        # 先恢复会话归属，再装配并恢复 Run。会话列表为空时，归属恢复不修改持久化记录。
+        await orch.affiliation.recover_at_boot(orch.pool)
+        # 驱动工厂聚合一次冻结注入：工厂集在插件装载后不可变，重名注册在此 raise
+        coordinator = RunCoordinator(
+            orchestrator=orch,
+            run_store=orch.run_store,
+            bus=orch.bus,
+            driver_factories=orch.plugin_registry.run_driver_factories(),
+            affiliation=orch.affiliation,
+        )
+        await coordinator.recover_at_boot()
+        # run 平面关停接入 orchestrator 关停序（session 运行时与池停止之前）
+        orch.register_shutdown_step(coordinator.shutdown)
+        api = create_core_api(orch, config_path, coordinator)
+        # 把 ConfigAPI 注入 orchestrator，供插件按需取用（如删除重建 session 时
+        # 同步 recent_dirs.json），注入方式与 cfg_dir、auth_rotator 相同。
+        orch.config_api = api.config  # type: ignore[attr-defined]
+        return orch, api
+    except BaseException:
+        # 恢复/装配阶段失败时，start() 已启动的资源（bus、Hook Server、插件与
+        # 实例锁）必须回滚，否则同进程重试会命中 InstanceAlreadyRunningError。
+        # shield 保证取消场景下关停不被同一次取消中断。
+        try:
+            await asyncio.shield(orch.shutdown())
+        except asyncio.CancelledError:
+            log.warning("boot 恢复阶段失败后的关停被取消，资源可能未完全释放")
+        except Exception as cleanup_exc:
+            log.warning("boot 恢复阶段失败后的关停清理异常：%s", cleanup_exc)
+        raise
