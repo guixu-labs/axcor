@@ -977,66 +977,81 @@ def test_subagent_usage_does_not_replace_main_context():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "existing, expected_error",
+    "existing",
     [
-        ('{"projects":{"$PROJECT":{"hasTrustDialogAccepted":false}}}', "explicitly denied"),
-        ("{not json", "workspace trust"),
-        ('{"note":"\\ud800"}', "workspace trust"),
+        "{not json",
+        '{"note":"\\ud800"}',
     ],
 )
-async def test_claude_preparation_preserves_denied_or_invalid_configuration(
-    tmp_path, existing, expected_error
-):
-    """Preparation must leave denied or unreadable config untouched."""
+async def test_claude_preparation_preserves_invalid_configuration(tmp_path, existing):
+    """Preparation must leave unreadable config untouched."""
     settings = tmp_path / ".claude" / "settings.json"
     settings.parent.mkdir()
     settings.write_text('{"env":{"PROJECT_FLAG":"value"}}')
     config = tmp_path / ".claude.json"
-    config.write_text(existing.replace("$PROJECT", str(tmp_path.resolve())))
+    config.write_text(existing)
 
-    with pytest.raises(ValueError, match=expected_error):
+    with pytest.raises(ValueError, match="workspace trust"):
         await ClaudeCLIDriver().prepare_execution(
             tmp_path, env={"CLAUDE_CONFIG_DIR": "."}, hooks=None, provider_binding=None
         )
 
-    assert config.read_text() == existing.replace("$PROJECT", str(tmp_path.resolve()))
+    assert config.read_text() == existing
 
 
-def test_claude_workspace_own_trust_overrides_ancestor_denial(tmp_path):
-    """工作区自身的 hasTrustDialogAccepted=true 是权威的，祖先的 false 不否决。"""
+@pytest.mark.parametrize(
+    ("git_marker", "own", "repo", "parent", "inherits"),
+    [
+        (None, True, False, False, True),
+        (None, False, False, True, True),
+        (None, None, False, False, False),
+        ("directory", False, True, False, True),
+        ("directory", False, False, True, False),
+        ("file", None, False, True, False),
+    ],
+)
+def test_claude_workspace_trust_respects_git_boundary(
+    tmp_path, git_marker, own, repo, parent, inherits
+):
+    """Check first grants and trust inheritance with directory and worktree markers."""
     import workflow_controller.driver.claude_cli as claude_cli
 
-    workspace = tmp_path / "workspace"
-    workspace.mkdir()
+    root = tmp_path / "repo"
+    workspace = root / "workspace"
+    workspace.mkdir(parents=True)
+    if git_marker == "directory":
+        (root / ".git").mkdir()
+    if git_marker == "file":
+        (root / ".git").write_text("gitdir: /git/worktrees/repo\n")
     settings = workspace / ".claude" / "settings.json"
     settings.parent.mkdir()
     settings.write_text('{"permissions": {"allow": ["Read"]}}')
     home = tmp_path / "home"
     home.mkdir()
     config = home / ".claude.json"
-    config.write_text(
-        json.dumps(
-            {
-                "projects": {
-                    str(tmp_path): {"hasTrustDialogAccepted": False},
-                    str(workspace): {"hasTrustDialogAccepted": True},
-                }
-            }
-        )
-    )
+    projects = {
+        str(path): {"hasTrustDialogAccepted": accepted}
+        for path, accepted in ((workspace, own), (root, repo), (tmp_path, parent))
+        if accepted is not None
+    }
+    config.write_text(json.dumps({"projects": projects}))
     env = {"HOME": str(home)}
 
-    # 准备与每轮复查都不因祖先的 false 而失败
+    if not inherits:
+        with pytest.raises(ValueError, match="workspace trust is required"):
+            claude_cli._check_claude_workspace(workspace, env, managed_hooks=False, prepare=False)
     claude_cli._check_claude_workspace(workspace, env, managed_hooks=False, prepare=True)
     claude_cli._check_claude_workspace(workspace, env, managed_hooks=False, prepare=False)
 
-    data = json.loads(config.read_text())
-    assert data["projects"][str(workspace)]["hasTrustDialogAccepted"] is True
+    if not inherits:
+        projects[str(workspace)] = {"hasTrustDialogAccepted": True}
+    assert json.loads(config.read_text())["projects"] == projects
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("removed_entry", [{}, {"hasTrustDialogAccepted": False}])
 async def test_prepared_claude_workspace_cannot_be_retrusted_after_revocation(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, removed_entry
 ):
     """Both plain queries and new preparation reject removed workspace trust."""
     # query() 会合并 os.environ，需剔除外部 CLAUDE_CONFIG_DIR 以免信任写入逃逸出隔离的 home
@@ -1065,12 +1080,13 @@ async def test_prepared_claude_workspace_cannot_be_retrusted_after_revocation(
         events.append(event)
     assert [e.event_type for e in events] == [EventType.ERROR, EventType.ITERATION_END]
     assert events[0].data["error"] == "command not found: claude"
-    cfg.write_text("{}")
+    revoked_config = json.dumps({"projects": {str(tmp_path.resolve()): removed_entry}})
+    cfg.write_text(revoked_config)
     events = [
         event async for event in driver.query("prompt", cwd=str(tmp_path), env={"HOME": str(home)})
     ]
     assert "workspace trust" in events[0].data["error"]
-    assert cfg.read_text() == "{}"
+    assert cfg.read_text() == revoked_config
     with pytest.raises(ValueError, match="workspace trust"):
         await ClaudeCLIDriver().prepare_execution(
             tmp_path, env={"HOME": str(home)}, hooks=None, provider_binding=None

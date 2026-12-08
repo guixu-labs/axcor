@@ -546,6 +546,19 @@ def _read_claude_json(path: Path) -> dict[str, Any]:
     return data
 
 
+def _claude_workspace_is_trusted(workspace: Path, projects: dict[str, Any]) -> bool:
+    """Find an accepted trust entry without crossing the nearest Git worktree root."""
+    for path in (workspace, *workspace.parents):
+        entry = projects.get(str(path), {})
+        if not isinstance(entry, dict):
+            raise ValueError("Claude CLI workspace trust entry is invalid")
+        if entry.get("hasTrustDialogAccepted") is True:
+            return True
+        if (path / ".git").exists():
+            break
+    return False
+
+
 def _check_claude_workspace(
     workspace: Path, env: dict[str, str], managed_hooks: bool, *, prepare: bool
 ) -> None:
@@ -583,24 +596,13 @@ def _check_claude_workspace(
             projects = data.setdefault("projects", {})
             if not isinstance(projects, dict):
                 raise ValueError("Claude CLI workspace trust configuration is invalid")
-            trust = []
-            for path in (workspace, *workspace.parents):
-                entry = projects.get(str(path), {})
-                if not isinstance(entry, dict):
-                    raise ValueError("Claude CLI workspace trust entry is invalid")
-                trust.append(entry.get("hasTrustDialogAccepted"))
-            # 工作区自身的条目是权威的：Claude Code 的信任沿父目录继承并覆盖整棵
-            # 子树，目录自身条目对该目录即最终判定；祖先的 false 不否决自身显式
-            # 信任，祖先的 true 也不能替代自身缺失的信任。
-            own, inherited = trust[0], trust[1:]
-            if own is False or (own is not True and False in inherited):
-                raise ValueError("Claude CLI workspace trust was explicitly denied")
+            trusted = _claude_workspace_is_trusted(workspace, projects)
             if not prepare:
-                if own is not True and True not in inherited:
+                if not trusted:
                     raise ValueError("Claude CLI workspace trust is required")
                 return
             known = confirmed_authorizations(config_dir, "claude_cli", workspace)
-            if own is not True and True not in inherited:
+            if not trusted:
                 if _WORKSPACE_PERMISSION in known:
                     raise ValueError("Claude CLI workspace trust was removed")
                 projects.setdefault(str(workspace), {})["hasTrustDialogAccepted"] = True
