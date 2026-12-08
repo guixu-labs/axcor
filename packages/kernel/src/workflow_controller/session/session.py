@@ -21,6 +21,7 @@ import time
 import traceback
 from datetime import UTC, datetime
 from enum import Enum
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
@@ -255,6 +256,18 @@ class Session:
         callback: Callable[[int, str], Awaitable[None]],
     ) -> None:
         self._provider_change_callback = callback
+
+    async def prepare_execution(
+        self, driver: Driver, binding: SubscriptionBinding | None, config: SessionConfig
+    ) -> None:
+        """Prepare the same project and effective provider environment used by queries."""
+        _, env = self.prepare_model_and_env(driver, config=config)
+        await driver.prepare_execution(
+            Path(config.cwd) if config.cwd else None,
+            provider_binding=binding,
+            env=env,
+            hooks=self._driver_hooks,
+        )
 
     async def query(self, prompt: str, iteration: int = 1) -> AsyncIterator[Event]:
         if self.pause_requested:
@@ -544,17 +557,18 @@ class Session:
             if self._provider_change_callback is not None:
                 await self._provider_change_callback(provider_index, self.config.model or "")
 
-    def prepare_model_and_env(self, driver: Driver) -> tuple[str, dict[str, str]]:
+    def prepare_model_and_env(
+        self, driver: Driver, *, config: SessionConfig | None = None
+    ) -> tuple[str, dict[str, str]]:
         """Prepare the model and environment for a session query or context probe."""
+        config = config or self.config
         rotator = self._auth_rotator
-        settings = (
-            rotator.provider_settings(self.config.provider_index) if rotator is not None else None
-        )
+        settings = rotator.provider_settings(config.provider_index) if rotator is not None else None
         return driver.prepare_model_and_env(
-            self.config.model or "",
+            config.model or "",
             settings=settings,
             host_env=dict(os.environ),
-            env_overrides=self.config.env_overrides,
+            env_overrides=config.env_overrides,
         )
 
     def resolve_query_binding(self) -> SubscriptionBinding | None:

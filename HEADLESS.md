@@ -140,7 +140,7 @@ workflow-controller run --config workflow-controller.yaml --settings-dir "$setti
 
 通过 HTTP 新建会话时，显式传入 `runtime: codex_cli` 和订阅条目的 `provider_index`。订阅 Worker 直接调用 Codex CLI，`cli_wrapper` 留空。需要评审时请单独绑定 API provider。
 
-订阅 Worker 启动或恢复时会用 Codex app-server 的 `hooks/list` 校验项目 hooks。若提示无法确认信任，使用同一个 `CODEX_HOME` 打开项目中的 Codex CLI，信任该项目，并在 `/hooks` 审核和启用所需 hook。CLI 须支持 `hooks/list`，hook 变更后需要重新审核。 [Codex hooks 文档](https://learn.chatgpt.com/docs/hooks)
+Codex Worker 启动或恢复时会在实际使用的配置目录内检查项目信任与受管 hooks，并补齐允许首次授予的权限。每轮执行前只读复查。显式禁用或移除已确认的授权后，会话将报错。若要恢复执行，可用同一个 `CODEX_HOME` 打开项目中的 Codex CLI，重新确认项目信任和 `/hooks` 中的授权。CLI 须支持 app-server 的 `hooks/list` 和配置接口。 [Driver 执行准备与查询生命周期](docs/specs/driver-execution-lifecycle.md) · [Codex hooks 文档](https://learn.chatgpt.com/docs/hooks)
 
 ## 适用于 CI/CD
 

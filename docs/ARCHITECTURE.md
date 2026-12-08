@@ -147,6 +147,8 @@ GitHub Actions 的 `backend` job 在全量 pytest 前安装固定版本的 `code
 
 ## Session 生命周期
 
+所有 Worker Driver 的执行约定见[执行准备与查询生命周期](specs/driver-execution-lifecycle.md)。Session 协调启动和恢复，各 Driver 实现自己的执行前置条件。
+
 ### OpenCode 文件归因失败收尾
 
 独立 OpenCode 文件归因插件在 `tool.execute.before` 建立同步 capture 窗口，并同时订阅

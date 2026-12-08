@@ -131,7 +131,7 @@ A Codex worker runtime
 - 保留 `codex_cli` 和显式 provider index。现有 `settings.conf` 的 `api_keys` 列表及 HTTP 管理接口兼容新增 `type: chatgpt_subscription`，省略类型仍是 `api_key`。首版每个服务配置目录只有一个订阅条目，要求 `runtime: codex_cli` 和非空 `model`，拒绝 API key、网关地址与自定义 catalog。Reviewer 候选与能力探测只使用 API 类型。
 - 设置入口沿用 API provider 的字段规整规则，并额外保留订阅类型、允许订阅条目省略 `key`。订阅约束由 provider 解析器校验。
 - 新订阅会话和供应商探测使用 daemon 启动环境中的 `CODEX_HOME`，默认使用 daemon 系统用户的 `~/.codex`。相对路径按 daemon 启动目录解析。Codex CLI 管理该目录的登录凭证、用户配置和会话数据。以同一用户、同一目录登录过即可复用。需要继续用旧的独立订阅目录创建会话时，将 `CODEX_HOME` 指向服务配置目录下的 `codex-subscription`。更换同一个目录中的账号后应创建新会话。全局设置接口在写入前校验 provider 条目的类型及唯一性。
-- 调用方通过 `AuthRotator.resolve_provider_binding()` 获取类型化的 `SubscriptionBinding`，查询通过可选关键字参数 `provider_binding` 显式传入，普通 API 查询省略该参数。认证类型由绑定类型表示，绑定携带绝对目录。Driver 清理继承的认证覆盖变量，只在启动 Codex 子进程时将目录投影为 `CODEX_HOME`。订阅直接运行内置 OpenAI provider，复用现有 JSONL 和每轮 Ask gate，禁用命令包装器和全局 hook 信任旁路。
+- 调用方通过 `AuthRotator.resolve_provider_binding()` 获取类型化的 `SubscriptionBinding`，查询通过可选关键字参数 `provider_binding` 显式传入，普通 API 查询省略该参数。认证类型由绑定类型表示，绑定携带绝对目录。Driver 清理继承的认证覆盖变量，只在启动 Codex 子进程时将目录投影为 `CODEX_HOME`。订阅直接运行内置 OpenAI provider，复用现有 JSONL 和每轮 Ask gate，禁用命令包装器。
 - 模型和 provider 环境由 Driver 构建。AuthRotator 将模型、环境和可选的 `SubscriptionBinding` 交给 `query_for_worker_probe()`，并根据返回的事件记录 Worker 能力。API key 条目继续按主干的凭据指纹匹配，订阅条目按类型匹配。
 - `SubscriptionBinding` 是 `Driver` 的可选能力。通用评估方法把绑定转发给查询，`CLIDriverBase` 在公共查询入口执行能力检查。当前由 `CodexCLIDriver` 声明支持，并实现订阅认证和项目 hook 信任检查。
 - Provider 测试用订阅认证路径执行只读推理，探测结果的指纹包含登录目录。`Orchestrator` 启动会话时通过 `AuthRotator.resolve_provider_binding()` 选择目录，用同一绑定验证 Worker 能力与项目 hook 信任，通过后持久化到 `SessionConfig.codex_subscription_home`。恢复时沿用已记录的目录（含旧版独立目录），如与 daemon 默认目录不同则在原目录验证 Worker 能力。验证失败或取消时不提交新目录，重试沿用已记录的目录。FRESH 重新按 daemon 默认目录选择绑定，成功后清除旧原生会话。未记录订阅目录的 API 会话继续按工作区 `.codex` 定位。
@@ -140,7 +140,15 @@ A Codex worker runtime
 - 订阅 Worker 推理失败时保留 Codex 错误和 failed 终态，Headless 收到终态后退出。续跑保留原目录归属，FRESH 重启先验证新绑定，成功后清除旧原生会话并按新绑定记录归属。
 - 全局设置写入和删除 provider 前，拒绝改变或移位正在启动、运行或暂停的 Worker 与 Reviewer 所引用的槽位。异步探测只将结果写回仍匹配原身份和配置的条目，避免旧 catalog 写入订阅条目。
 - Breather 回退探测订阅会话上下文时，将当前模型、工作目录、环境和订阅绑定传给 Driver 的 `query_for_worker_probe()`，用返回的用量事件计算上下文占用，沿用原有超时和进程清理。
-- 订阅会话启动或恢复时，在写入项目 hooks 后，用同一个 Codex CLI、工作目录和订阅环境通过 stdio app-server 调用 `hooks/list`。只有项目对应的受管 hook 均启用且受信任才激活会话。模型探测和普通推理轮次省略这次信任检查。系统与用户的 hook 信任配置由 Codex 管理。
+
+### 执行准备与信任校验
+
+Codex Driver 遵循[统一的执行准备与查询生命周期](driver-execution-lifecycle.md)。订阅与 API Key 模式均要求项目信任和三个必需受管 hooks 的当前授权。订阅模式使用绑定的 `CODEX_HOME`，API Key 模式使用工作区的 `.codex`。准备、复查与执行使用同一项目目录和有效的 Codex 环境。
+
+- `prepare_execution()` 在受管 hooks 就绪后，通过 Codex app-server 准备并确认授权。仅当工作区的 `.codex/hooks.json` 与 axcor 生成的内容完全一致，才允许按 Codex 返回的 key 和定义哈希补齐首次授权。配置通过 Codex 的版本化接口合并写入，保留其他项目和 hook 条目，写入后重新确认实际授权。
+- `query()` 每轮通过 `hooks/list` 只读复查。任何必需 hook 缺失、禁用或授权失效时，返回查询错误并阻止 Ask gate 和 `codex exec` 启动。已经确认过的必需授权缺失时，`prepare_execution()` 也报错，包括服务重启后再次恢复。
+- `prepare_and_query()` 允许直接调用者首次完成上述准备，再进入同一查询路径。评估、供应商探测和 Breather 上下文探测沿用各自的查询入口。仅在执行依赖受管 hooks 时检查其授权。
+- 专项验收覆盖两种认证模式的首次准备、启动后禁用或删除 `Stop` 授权后的查询失败、服务重启后恢复失败，以及两种模式的实际调用均要求 Codex 执行 hook 信任检查。
 
 ## 6. 控制面（B / C / D）
 
@@ -156,16 +164,10 @@ A Codex worker runtime
   query/session 相关信息只通过
   hook payload 或 invocation env 传递；`codex_cli.query()` 只接收注入的
   hooks 配置，A 不 import B。
-  跨重启或升级导致解释器路径变化时，旧 hooks 会按未知配置拒绝；确认工作区
-  无需保留后删除 `.codex/hooks.json` 并重启 Workflow Controller 重建。
-- B 的 hook 信任策略：Workflow Controller 发起的 Codex CLI invocation 必须显式传入
-  `--dangerously-bypass-hook-trust`。Codex 对非 managed hooks 按当前定义
-  hash 做持久信任，B 启用时生成的 relay hook 不能依赖用户交互执行 `/hooks`
-  完成信任。该 flag 只允许作用于本次 Workflow Controller 受控 invocation，不得写入用户
-  alias、全局配置或影响用户手工运行的 Codex；同时需在日志中标记 hook trust
-  bypass，Codex 自身的重复提示降级为 debug。该 flag 会放行本次所有 active
-  的 non-managed hooks，因此 B 的启用
-  检查必须拒绝未知 hooks。
+  启动命令切换 Python 别名时，若两个别名位于同一目录并指向同一文件，
+  复用原 hooks 命令和定义哈希。别名在不同目录或指向不同文件时，按未知配置拒绝；
+  确认无需保留原定义后可删除 `.codex/hooks.json`，由 Workflow Controller 重建。
+- B 的受管 hooks 按上文的执行准备接口登记授权，由 Codex 依据当前定义哈希实施信任检查。
 
 #### Stop 协议映射
 
