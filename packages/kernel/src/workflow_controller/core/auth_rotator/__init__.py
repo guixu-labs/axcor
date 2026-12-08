@@ -67,7 +67,6 @@ logger = logging.getLogger(__name__)
 _RESET_BUFFER_SECONDS: float = 60.0
 _INVALID_VALIDATION_RETRY_SECONDS: float = 60.0
 _PROBE_KIND_TTL_SECONDS: float = 300.0
-_PROVIDER_SAVE_TOKEN_TTL_SECONDS = 60.0
 _MAX_PROVIDER_SAVE_TOKENS = 128
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -84,14 +83,14 @@ class ProviderListChangedError(ValueError):
 
 @dataclass(frozen=True)
 class _TestedProvider:
-    """Hold the tested configuration and outcome until the save token expires."""
+    """Hold a validated draft and its outcome until its save token is invalidated."""
 
     entry: dict[str, str] = field(repr=False)
     provider: AuthProvider = field(repr=False)
     fingerprint: str
     default_model: str
     catalog_digest: str | None
-    expires_at: float
+    draft_fingerprint: str
 
 
 class AuthRotator:
@@ -136,6 +135,7 @@ class AuthRotator:
         self._last_oauth_error: str = "not checked"
         self._probe_cache: dict[str, tuple[ProviderValidation, ProviderValidation]] = {}
         self._tested_providers: dict[str, _TestedProvider] = {}
+        self._pending_provider_tests: dict[str, object] = {}
         # probe_provider_kind 成功结果的短 TTL 缓存（key/base_url/model 绑定）
         self._probed_kinds: dict[str, tuple[str, float]] = {}
 
@@ -660,19 +660,42 @@ class AuthRotator:
     ) -> dict[str, Any]:
         """Run a fresh candidate check and issue an opaque token for successful results."""
         defaults = self._load_global_settings()
-        result = await self.validate_candidate(
-            key,
-            model,
-            base_url,
-            runtime,
-            model_catalog_path=model_catalog_path,
-            provider_type=provider_type,
-            force=True,
-            snapshot_catalog=True,
+        draft = json.dumps((provider_type, key, model, base_url, runtime, model_catalog_path))
+        draft_fingerprint = hashlib.sha256(draft.encode("utf-8")).hexdigest()
+        previous_token = next(
+            (
+                token
+                for token, tested in self._tested_providers.items()
+                if tested.draft_fingerprint == draft_fingerprint
+            ),
+            None,
         )
+        if previous_token is not None:
+            del self._tested_providers[previous_token]
+
+        attempt = object()
+        self._pending_provider_tests[draft_fingerprint] = attempt
+        try:
+            result = await self.validate_candidate(
+                key,
+                model,
+                base_url,
+                runtime,
+                model_catalog_path=model_catalog_path,
+                provider_type=provider_type,
+                force=True,
+                snapshot_catalog=True,
+            )
+            latest = self._pending_provider_tests.get(draft_fingerprint) is attempt
+        finally:
+            if self._pending_provider_tests.get(draft_fingerprint) is attempt:
+                del self._pending_provider_tests[draft_fingerprint]
+
         catalog_digest = result.pop("_catalog_digest", None)
         if not result.get("success"):
             return result
+        if not latest:
+            raise ValueError("供应商已有更新的测试请求，请使用最新测试结果")
 
         current_settings = self._load_global_settings()
         if (not model and defaults.default_model != current_settings.default_model) or (
@@ -706,12 +729,6 @@ class AuthRotator:
             "runtime": runtime,
             "model_catalog_path": catalog_path,
         }
-        now = time.monotonic()
-        self._tested_providers = {
-            token: tested
-            for token, tested in self._tested_providers.items()
-            if tested.expires_at > now
-        }
         if len(self._tested_providers) >= _MAX_PROVIDER_SAVE_TOKENS:
             del self._tested_providers[next(iter(self._tested_providers))]
         token = secrets.token_urlsafe(32)
@@ -721,7 +738,7 @@ class AuthRotator:
             fingerprint,
             defaults.default_model,
             catalog_digest,
-            now + _PROVIDER_SAVE_TOKEN_TTL_SECONDS,
+            draft_fingerprint,
         )
         return {**result, "save_token": token}
 
@@ -730,9 +747,8 @@ class AuthRotator:
         from workflow_controller.core.auth_rotator.key_store import parse_keys
 
         tested = self._tested_providers.get(save_token)
-        if tested is None or tested.expires_at <= time.monotonic():
-            self._tested_providers.pop(save_token, None)
-            raise ValueError("供应商测试凭证无效或已过期，请重新测试")
+        if tested is None:
+            raise ValueError("供应商测试凭证无效，请重新测试")
 
         settings = self._load_global_settings()
         provider = tested.provider

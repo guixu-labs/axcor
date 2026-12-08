@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -330,7 +331,7 @@ def test_subscription_can_be_tested_and_saved_over_http_without_a_key() -> None:
     assert rotator.saved_keys == entries
 
 
-@pytest.mark.parametrize("token_state", ["valid", "expired", "settings_changed", "catalog_changed"])
+@pytest.mark.parametrize("token_state", ["valid", "settings_changed", "catalog_changed"])
 def test_save_provider_appends_tested_provider_without_probing(
     tmp_path, monkeypatch, token_state
 ) -> None:
@@ -349,10 +350,6 @@ def test_save_provider_appends_tested_provider_without_probing(
 
     monkeypatch.setattr("workflow_controller.driver.factory.create_driver", unavailable_worker)
     monkeypatch.setattr(AnthropicHttpClient, "request", successful_reviewer)
-    if token_state == "expired":
-        monkeypatch.setattr(
-            "workflow_controller.core.auth_rotator._PROVIDER_SAVE_TOKEN_TTL_SECONDS", 0
-        )
     rotator = AuthRotator(state_path=tmp_path / "auth_state.json", env_path=tmp_path / ".env")
     rotator.set_keys([{"key": "original", "model": "original-model", "runtime": "claude_sdk"}])
     client = TestClient(_auth_app(rotator))
@@ -375,6 +372,9 @@ def test_save_provider_appends_tested_provider_without_probing(
     if token_state == "catalog_changed":
         catalog.write_text('{"models":[{"slug":"m","context_window":4096}]}')
     if token_state == "valid":
+        clock = Mock(wraps=time)
+        clock.monotonic.return_value = time.monotonic() + 3600
+        monkeypatch.setattr("workflow_controller.core.auth_rotator.time", clock)
         missing = client.post(endpoint, json={})
         assert missing.status_code == 400
         assert "重新测试" in missing.json()["detail"]
@@ -398,6 +398,78 @@ def test_save_provider_appends_tested_provider_without_probing(
     reloaded = AuthRotator(state_path=tmp_path / "auth_state.json", env_path=tmp_path / ".env")
     assert [p.key for p in reloaded.get_providers()] == ["original", "new"]
     assert reloaded.get_provider(1).reviewer_validation.status.value == "valid"
+
+
+@pytest.mark.parametrize("retest_succeeds", [True, False])
+def test_retesting_a_provider_revokes_its_previous_save_token(
+    tmp_path, monkeypatch, retest_succeeds
+):
+    """The same draft can only be saved using the most recent successful test."""
+    reviewer = Mock(return_value=HttpResult(text="OK", is_error=False, error=""))
+
+    async def reviewer_probe(*args, **kwargs):
+        """Return the configured test outcome without making a model request."""
+        return reviewer()
+
+    monkeypatch.setattr(AnthropicHttpClient, "request", reviewer_probe)
+    monkeypatch.setattr(
+        "workflow_controller.driver.factory.create_driver", Mock(side_effect=FileNotFoundError)
+    )
+    rotator = AuthRotator(state_path=tmp_path / "auth_state.json", env_path=tmp_path / ".env")
+    client = TestClient(_auth_app(rotator))
+    draft = {"key": "key", "model": "m", "runtime": "claude_sdk"}
+    test_endpoint = "/api/v1/auth/test-key"
+    save_endpoint = "/api/v1/auth/save-provider"
+    first = client.post(test_endpoint, json=draft).json()["save_token"]
+    if not retest_succeeds:
+        reviewer.return_value = HttpResult(text="", is_error=True, error="HTTP 403")
+
+    latest = client.post(test_endpoint, json=draft).json()
+
+    assert latest["success"] is retest_succeeds
+    assert client.post(save_endpoint, json={"save_token": first}).status_code == 400
+    if retest_succeeds:
+        assert (
+            client.post(save_endpoint, json={"save_token": latest["save_token"]}).status_code == 200
+        )
+    else:
+        assert "save_token" not in latest
+    assert reviewer.call_count == 8
+
+
+async def test_older_provider_test_cannot_issue_a_token_after_retest(tmp_path, monkeypatch):
+    """An older successful probe cannot replace the latest test result."""
+    first_probe_entered = asyncio.Event()
+    release_first_probe = asyncio.Event()
+
+    async def reviewer_probe(*args, **kwargs):
+        """Hold the first request while the second request finishes."""
+        if not first_probe_entered.is_set():
+            first_probe_entered.set()
+            await release_first_probe.wait()
+        return HttpResult(text="OK", is_error=False, error="")
+
+    monkeypatch.setattr(AnthropicHttpClient, "request", reviewer_probe)
+    monkeypatch.setattr(
+        "workflow_controller.driver.factory.create_driver", Mock(side_effect=FileNotFoundError)
+    )
+    rotator = AuthRotator(state_path=tmp_path / "auth_state.json", env_path=tmp_path / ".env")
+    request = _request(rotator)
+    draft = auth_routes.AuthTestKeyRequest(key="key", model="m", runtime="claude_sdk")
+    older = asyncio.create_task(auth_routes.auth_test_key(draft, request))
+    try:
+        await asyncio.wait_for(first_probe_entered.wait(), timeout=5)
+        latest = await auth_routes.auth_test_key(draft, request)
+    finally:
+        release_first_probe.set()
+
+    with pytest.raises(HTTPException) as superseded:
+        await older
+    assert superseded.value.status_code == 400
+    assert latest.save_token
+    assert await auth_routes.auth_save_provider(
+        auth_routes.AuthSaveProviderRequest(save_token=latest.save_token), request
+    ) == {"ok": True, "provider_index": 0}
 
 
 def test_save_provider_rejects_duplicate_after_opencode_protocol_changes(tmp_path, monkeypatch):
