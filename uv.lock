@@ -2159,6 +2159,7 @@ version = "1.0.1"
 source = { editable = "packages/kernel" }
 dependencies = [
     { name = "aiohttp" },
+    { name = "anyio" },
     { name = "click" },
     { name = "fastapi" },
     { name = "httpx" },
@@ -2193,6 +2194,7 @@ test = [
 [package.metadata]
 requires-dist = [
     { name = "aiohttp", specifier = ">=3.9" },
+    { name = "anyio", specifier = ">=4.0" },
     { name = "claude-agent-sdk", marker = "extra == 'dev'", specifier = ">=0.1" },
     { name = "click", specifier = ">=8.0" },
     { name = "codespell", marker = "extra == 'dev'", specifier = ">=2.4,<2.5" },

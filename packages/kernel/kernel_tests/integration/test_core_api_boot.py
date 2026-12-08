@@ -73,3 +73,37 @@ async def test_boot_consumes_hook_port_argument(tmp_path: Path, monkeypatch) -> 
         assert hook["url"] == "http://127.0.0.1:18999/hooks/stop"
     finally:
         await orchestrator.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_boot_rolls_back_started_resources_when_recovery_fails(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """start() 之后的恢复阶段失败必须回滚已启动资源（实例锁、bus、Hook Server）。"""
+    from workflow_controller.hooks.server import HookServer
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(HookServer, "start", AsyncMock())
+    shutdown = AsyncMock()
+    monkeypatch.setattr(Orchestrator, "shutdown", shutdown)
+    monkeypatch.setattr(
+        SessionRunAffiliationService,
+        "recover_at_boot",
+        AsyncMock(side_effect=RuntimeError("db recovery failed")),
+    )
+    config = AppConfig(
+        project_dir=str(tmp_path),
+        runtime="claude_cli",
+        hook_server=HookServerConfig(enabled=True, host="127.0.0.1"),
+        reviewer=ReviewerConfig(enabled=False),
+    )
+
+    with pytest.raises(RuntimeError, match="db recovery failed"):
+        await boot(
+            config,
+            tmp_path / "workflow-controller-config.yaml",
+            settings_dir=tmp_path,
+            hook_port=18999,
+        )
+
+    shutdown.assert_awaited_once()
