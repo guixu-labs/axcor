@@ -36,6 +36,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from workflow_controller.config.bootstrap import DEFAULT_TASK_GOAL
+from workflow_controller.config.settings import LoopConfig
 from workflow_controller.plugin.run_driver import (
     ArmTimer,
     ArtifactRead,
@@ -3846,8 +3848,6 @@ class GraphDriver:
         verify: bool,
     ) -> SessionSpec:
         """成员出生规格组装（提示词/agent 绑定/loop 配置/溯源与 reviewer）。"""
-        from workflow_controller.config.settings import LoopConfig
-
         metadata: dict[str, dict[str, Any]] = {
             "graph": {"graph_id": self._graph_id, "node_id": node_id},
         }
@@ -3878,8 +3878,6 @@ class GraphDriver:
         """graph 级 reviewer 配置（未显式配置时不挂 reviewer）。"""
         if self._reviewer_enabled is None:
             return None
-        from workflow_controller.config.bootstrap import DEFAULT_TASK_GOAL
-
         payload: dict[str, Any] = {
             "enabled": bool(self._reviewer_enabled),
             "task_goal": self._reviewer_task_goal or DEFAULT_TASK_GOAL,
