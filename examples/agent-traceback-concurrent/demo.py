@@ -703,10 +703,10 @@ async def _run_phase4(app, orch, fork_sid: str, agents_dir: Path) -> bool:
     )
     r_post = await _http_post(
         app,
-        f"/api/sessions/{fork_sid}/subagent-hint",
+        f"/api/v1/sessions/{fork_sid}/subagent-hint",
         {"subagent_type": DEVELOPER_TYPE, "hint": HINT_TEXT},
     )
-    r_get = await _http_get(app, f"/api/sessions/{fork_sid}/subagent-hint")
+    r_get = await _http_get(app, f"/api/v1/sessions/{fork_sid}/subagent-hint")
     hooks = orch.make_driver_hooks(fork_sid)
     hints_back = hooks.get_overlays()["subagent_hints"]
     agent = _effective_subagent_agent(DEVELOPER_TYPE, hints_back, agents_dir)
