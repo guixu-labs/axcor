@@ -120,6 +120,22 @@ async def test_regular_review_runs_without_in_flight() -> None:
     host.mark_loop_let_exit.assert_called_once_with("session-1")
 
 
+async def test_question_feedback_does_not_release_manual_prompt_wait() -> None:
+    interceptor, host, _ = _stop_interceptor(in_flight=False)
+    host.get_session.return_value.inject_feedback = AsyncMock()
+    host.get_session.return_value.inject_prompt = AsyncMock()
+    host.reviewer_for.return_value.decide_nl_question = AsyncMock(
+        return_value=HookDecision("block_with_feedback", "continue", "ask user"),
+    )
+
+    result = await getattr(interceptor, "_on_stop")(_stop_event("要继续吗？"))
+
+    assert result is not None and result.action == "block"
+    session = host.get_session.return_value
+    session.inject_feedback.assert_awaited_once_with("continue")
+    session.inject_prompt.assert_not_awaited()
+
+
 async def test_stop_snapshot_allows_background_shell_without_reviewer() -> None:
     interceptor, host, emitter = _stop_interceptor(in_flight=False)
     tasks = [{"id": "bash-1", "type": "shell", "status": "running"}]

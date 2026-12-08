@@ -223,6 +223,24 @@ async def test_export_bundles_schema(tmp_path: Path) -> None:
         assert "workflow.schema.json" in zf.namelist()
 
 
+async def test_export_archive_name_is_flattened_into_export_root(tmp_path: Path) -> None:
+    """archive_name 只取 basename：绝对路径与 `../` 不得把 zip 写出 export 目录。"""
+    service, store, _ = _make_service(tmp_path)
+    run = await store.create("", "", kind=RunKind.CONTAINER)
+    escape = tmp_path / "escape"
+    escape.mkdir()
+
+    result = await service.export_run(
+        run.run_id, archive=True, archive_name=str(escape / "evil.zip")
+    )
+    result = await service.export_run(run.run_id, archive=True, archive_name="../../evil.zip")
+
+    archive = Path(result["archive"])
+    assert archive.parent == Path(result["path"]).parent
+    assert archive.name == "evil.zip" and archive.is_file()
+    assert not (escape / "evil.zip").exists()
+
+
 async def test_export_refuses_implicit_and_pending(tmp_path: Path) -> None:
     service, store, _ = _make_service(tmp_path)
     run = await store.create("", "", kind=RunKind.CONTAINER)
@@ -251,6 +269,20 @@ async def test_validator_accepts_minimal_bundle(tmp_path: Path) -> None:
         (unit / f"{sid}.jsonl").write_text("", encoding="utf-8")
         (unit / f"{sid}.meta.json").write_text("{}", encoding="utf-8")
     validate_bundle(bundle)
+
+
+@pytest.mark.parametrize(
+    "status",
+    ["passed", "failed", "running", "stopped"],
+)
+def test_validator_accepts_reviewer_verification_statuses(
+    tmp_path: Path,
+    status: str,
+) -> None:
+    """graph 导出的 reviewer/verifier 验收状态均符合权威 schema。"""
+    doc = json.loads(FIXTURE.read_text(encoding="utf-8"))
+    doc["data"]["members"][1]["verification"] = {"type": "agent", "status": status}
+    validate_bundle(_write_fixture_bundle(tmp_path, doc))
 
 
 def test_validator_accepts_omitted_workflow_collections(tmp_path: Path) -> None:

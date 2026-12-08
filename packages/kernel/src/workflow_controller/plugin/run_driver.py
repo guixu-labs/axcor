@@ -252,9 +252,9 @@ class KillProcesses(RunAction):
 
 @dataclass(frozen=True)
 class ReadArtifact(RunAction):
-    """读 run 工作目录下的产物文件，结果以 ArtifactRead 回投。"""
+    """读产物文件，结果以 ArtifactRead 回投；基准目录由发起方 context 决定。"""
 
-    path: str  # 相对 run.work_dir
+    path: str  # 相对发起方节点的作用域工作区；该节点无活动作用域时相对 run.work_dir
     field: str | None = None  # None = 整文件去空白；给定 = JSON 标量字段
     context: str | None = None
 
@@ -521,4 +521,17 @@ class RunDriverFactory(Protocol):
         self, run: RunRecord, snapshot: Mapping[str, Any], sessions: Sequence[RunSessionInfo]
     ) -> RunDriver:
         """从快照恢复；快照不可解析时抛错、run 标 failed(unrecoverable)。"""
+        ...
+
+
+class RunDriverReloader(Protocol):
+    """可选扩展：工厂侧重读当前程序定义（I/O 侧）并翻译为换装 payload。
+
+    payload 须为可变 dict：协调器补写 yaml_path / agents_dir_base 两键后
+    经 reload_definition 驱动 op 在 run 任务内完成换装；翻译/校验失败抛错，
+    run 保持原定义原状态。
+    """
+
+    def reload_definition(self, run: RunRecord, driver: RunDriver, source: Path) -> dict[str, Any]:
+        """重读工作流源文件并翻译；driver 为协调器在册实例（只读快照可用）。"""
         ...

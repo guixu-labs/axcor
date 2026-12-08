@@ -31,16 +31,30 @@ from workflow_controller.core.auth_rotator import (
     ValidationStatus,
 )
 from workflow_controller.driver.anthropic_http import AnthropicHttpClient, HttpResult
+from workflow_controller.driver.codex_cli import CodexCLIDriver
+from workflow_controller.driver.factory import get_provider_env_builder
+from workflow_controller.driver.protocol import Driver, SubscriptionBinding
 from workflow_controller.session.events import Event, EventType
 
 if TYPE_CHECKING:
     from pathlib import Path
 
 
-class _ProbeDriver:
-    def __init__(self, captured: dict, event_type: EventType = EventType.STEP_FINISH) -> None:
+class _ProbeDriver(Driver):
+    """Record the default probe query and its cleanup."""
+
+    is_running = False
+
+    def __init__(
+        self,
+        captured: dict,
+        event_type: EventType = EventType.STEP_FINISH,
+        *,
+        runtime: str = "",
+    ) -> None:
         self.captured = captured
         self.event_type = event_type
+        self.provider_env_builder = get_provider_env_builder(runtime)
 
     async def query(self, prompt: str, **kwargs):
         self.captured["query"] = kwargs
@@ -73,8 +87,11 @@ class _NoTerminalDriver(_ProbeDriver):
             yield
 
 
-class _CodexProbeDriver:
+class _CodexProbeDriver(CodexCLIDriver):
+    """Record the Codex probe query and its cleanup."""
+
     def __init__(self, captured: dict) -> None:
+        super().__init__()
         self.captured = captured
 
     async def query(self, prompt: str, **kwargs):
@@ -138,7 +155,7 @@ def _counting_probe_env(monkeypatch: pytest.MonkeyPatch, http_ok: bool = True) -
 
     def fake_create(runtime, **kwargs):
         calls["worker"] += 1
-        return _ProbeDriver({})
+        return _ProbeDriver({}, runtime=runtime)
 
     async def fake_http(self, prompt, **kwargs):
         calls["reviewer"] += 1
@@ -172,7 +189,7 @@ def _opencode_override_probe_env(monkeypatch: pytest.MonkeyPatch) -> tuple[dict,
 
     def fake_create(runtime, **kwargs):
         captured["runtime"] = runtime
-        return _ProbeDriver(captured)
+        return _ProbeDriver(captured, runtime=runtime)
 
     async def fake_probe(self, key, base_url, model=""):
         calls["probe"] += 1
@@ -190,7 +207,7 @@ def _kind_probing_env(monkeypatch: pytest.MonkeyPatch, probe_kind) -> dict:
 
     def fake_create(runtime, **kwargs):
         calls["worker"] += 1
-        return _ProbeDriver({})
+        return _ProbeDriver({}, runtime=runtime)
 
     async def fake_probe(self, key, base_url, model=""):
         calls["probe"] += 1
@@ -220,7 +237,7 @@ async def test_candidate_probe_uses_selected_real_driver_path(
 
     def fake_create(selected: str, **kwargs):
         captured["runtime"] = selected
-        return _ProbeDriver(captured)
+        return _ProbeDriver(captured, runtime=selected)
 
     async def fake_http(self, prompt, **kwargs):
         captured["reviewer_model"] = kwargs.get("model")
@@ -248,18 +265,16 @@ async def test_candidate_probe_uses_selected_real_driver_path(
 
 
 @pytest.mark.asyncio
-async def test_worker_probe_disables_claude_workspace_trust_pre_write(
+async def test_claude_worker_probe_uses_probe_driver(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """claude_cli worker 探测的 cwd 是内部 scratch 临时目录而非用户选定的
-    workspace：query 显式关闭信任预写，避免每次校验把临时目录条目累积
-    写进用户全局 Claude 配置（探测后目录即删，条目永久残留）。
-    """
+    """Claude worker 探测在构造驱动时指定探测用途，查询使用公共接口。"""
     captured: dict = {}
 
-    def fake_create(runtime, **_kwargs):
-        return _ProbeDriver(captured)
+    def fake_create(runtime, *, for_provider_probe=False):
+        captured["creation"] = (runtime, for_provider_probe)
+        return _ProbeDriver(captured, runtime=runtime)
 
     monkeypatch.setattr("workflow_controller.driver.factory.create_driver", fake_create)
     result = await _rotator(tmp_path).validate_candidate(
@@ -270,7 +285,31 @@ async def test_worker_probe_disables_claude_workspace_trust_pre_write(
     )
 
     assert result["success"] is True
-    assert captured["query"]["pre_trust"] is False
+    assert captured["creation"] == ("claude_cli", True)
+    assert "pre_trust" not in captured["query"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("event_type", [EventType.ASSISTANT_MESSAGE, EventType.STEP_FINISH])
+async def test_single_turn_worker_probe_stops_after_first_success(
+    tmp_path: Path,
+    event_type: EventType,
+) -> None:
+    """成功响应到达后，默认探测不再读取后续事件。"""
+
+    class ProbeDriver(_ProbeDriver):
+        async def query(self, prompt, **kwargs):
+            yield Event.create("probe", 0, event_type)
+            pytest.fail("worker probe consumed events after its first success")
+
+    events = [
+        event
+        async for event in ProbeDriver({}).query_for_worker_probe(
+            "Reply with OK", model="m", cwd=str(tmp_path), env={}
+        )
+    ]
+
+    assert [event.event_type for event in events] == [event_type]
 
 
 @pytest.mark.asyncio
@@ -319,6 +358,9 @@ async def test_codex_worker_probe_waits_for_iteration_end(
         EventType.STEP_FINISH,
         EventType.ITERATION_END,
     ]
+    assert captured["query"]["permission_mode"] == "read-only"
+    assert not captured["query"].get("max_turns")
+    assert captured["query"]["allowed_tools"] == captured["query"]["disallowed_tools"] == []
 
 
 @pytest.mark.asyncio
@@ -529,7 +571,7 @@ async def test_codex_gateway_model_conversion_failure_reaches_validation_payload
 ) -> None:
     from workflow_controller.driver.codex_cli import _codex_line_to_events
 
-    class GatewayUnsupportedDriver:
+    class GatewayUnsupportedDriver(_CodexProbeDriver):
         async def query(self, prompt: str, **kwargs):
             line = json.dumps(
                 {
@@ -563,7 +605,7 @@ async def test_codex_gateway_model_conversion_failure_reaches_validation_payload
     )
     monkeypatch.setattr(
         "workflow_controller.driver.factory.create_driver",
-        lambda runtime, **kwargs: GatewayUnsupportedDriver(),
+        lambda runtime, **kwargs: GatewayUnsupportedDriver({}),
     )
 
     async def reviewer_ok(self, prompt: str, **kwargs):
@@ -726,7 +768,7 @@ async def test_reviewer_probe_tests_all_thinking_modes(
     requests: list[dict[str, object]] = []
 
     def fake_create(runtime, **kwargs):
-        return _ProbeDriver({})
+        return _ProbeDriver({}, runtime=runtime)
 
     async def fake_http(self, prompt, **kwargs):
         mode = str(kwargs.get("thinking_type"))
@@ -1224,7 +1266,7 @@ async def test_set_keys_saves_failed_existing_provider_and_adds_new_provider(
         nonlocal worker_calls
         worker_calls += 1
         event_type = EventType.ERROR if worker_calls == 1 else EventType.STEP_FINISH
-        return _ProbeDriver({}, event_type)
+        return _ProbeDriver({}, event_type, runtime=runtime)
 
     async def fake_http(self, prompt: str, **kwargs):
         nonlocal reviewer_calls
@@ -1312,7 +1354,7 @@ async def test_persisted_invalid_validation_retries_after_backoff(
 
     def fake_create(runtime: str, **kwargs):
         calls["worker"] += 1
-        return _ProbeDriver({})
+        return _ProbeDriver({}, runtime=runtime)
 
     async def failed_http(self, prompt, **kwargs):
         calls["reviewer"] += 1
@@ -1364,7 +1406,7 @@ async def test_probe_uses_default_url_when_entry_base_url_empty(
     captured: dict = {}
 
     def fake_create(runtime, **kwargs):
-        return _ProbeDriver({})
+        return _ProbeDriver({}, runtime=runtime)
 
     async def fake_http(self, prompt, **kwargs):
         return HttpResult(text="OK", is_error=False, error="")
@@ -1392,7 +1434,7 @@ def _counting_rotator(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[
 
     def fake_create(runtime, **kwargs):
         calls["worker"] += 1
-        return _ProbeDriver({})
+        return _ProbeDriver({}, runtime=runtime)
 
     monkeypatch.setattr("workflow_controller.driver.factory.create_driver", fake_create)
     return calls, _rotator(tmp_path)
@@ -1429,7 +1471,7 @@ async def test_probe_cache_hits_after_kind_resolution(
 
     def fake_create(runtime, **kwargs):
         calls["worker"] += 1
-        return _ProbeDriver({})
+        return _ProbeDriver({}, runtime=runtime)
 
     async def fake_probe(self, key, base_url, model=""):
         return "@ai-sdk/openai-compatible"
@@ -1564,7 +1606,7 @@ async def test_set_keys_validated_persists_probed_provider_kind(
     captured: dict = {}
 
     def fake_create(runtime, **kwargs):
-        return _ProbeDriver(captured)
+        return _ProbeDriver(captured, runtime=runtime)
 
     async def fake_http(self, prompt, **kwargs):
         return HttpResult(text="OK", is_error=False, error="")
@@ -2110,7 +2152,7 @@ async def test_validate_provider_probes_and_persists_kind(
     """validate_provider 探测到的 kind 写回持久化 provider（否则 session 注入跳过）。"""
 
     def fake_create(runtime, **kwargs):
-        return _ProbeDriver({})
+        return _ProbeDriver({}, runtime=runtime)
 
     async def fake_http(self, prompt, **kwargs):
         return HttpResult(text="OK", is_error=False, error="")
@@ -2151,7 +2193,7 @@ async def test_default_url_change_revalidates_and_reprobes_kind(
 
     def fake_create(runtime, **kwargs):
         calls["worker"] += 1
-        return _ProbeDriver({})
+        return _ProbeDriver({}, runtime=runtime)
 
     async def fake_probe(self, key, base_url, model=""):
         calls["probe"] += 1
@@ -2283,7 +2325,7 @@ async def test_test_key_probed_kind_reused_by_save_without_reprobe(
 
     def fake_create(runtime, **kwargs):
         calls["worker"] += 1
-        return _ProbeDriver({})
+        return _ProbeDriver({}, runtime=runtime)
 
     monkeypatch.setattr("workflow_controller.driver.factory.create_driver", fake_create)
     rotator = _rotator(tmp_path)
@@ -2325,7 +2367,7 @@ async def test_probed_kind_cache_expires_and_reprobes(
     calls = _fake_probe_http([200, 429, 200], monkeypatch)
 
     def fake_create(runtime, **kwargs):
-        return _ProbeDriver({})
+        return _ProbeDriver({}, runtime=runtime)
 
     monkeypatch.setattr("workflow_controller.driver.factory.create_driver", fake_create)
     rotator = _rotator(tmp_path)
@@ -2398,3 +2440,158 @@ async def test_probed_kind_failure_is_not_cached(
     assert calls["probe_http"] == 2
     assert await rotator.probe_provider_kind("sk", url, "m") is None
     assert calls["probe_http"] == 4
+
+
+@pytest.mark.parametrize("configured_home", [None, "~/custom-codex"])
+async def test_codex_subscription_saves_worker_only_and_reloads(
+    tmp_path, monkeypatch, configured_home
+):
+    """The keyless provider survives reload and uses the daemon user's Codex login."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    if configured_home is None:
+        monkeypatch.delenv("CODEX_HOME", raising=False)
+    else:
+        monkeypatch.setenv("CODEX_HOME", configured_home)
+    captured = {}
+    driver = _CodexProbeDriver(captured)
+
+    async def reject_reviewer_probe(*args, **kwargs):
+        pytest.fail("subscription must not invoke an Anthropic reviewer probe")
+
+    monkeypatch.setattr("workflow_controller.driver.factory.create_driver", lambda *a, **kw: driver)
+    monkeypatch.setattr(AnthropicHttpClient, "request", reject_reviewer_probe)
+    rotator = _rotator(tmp_path)
+    await rotator.set_keys_validated(
+        [{"type": "chatgpt_subscription", "runtime": "codex_cli", "model": "gpt-test"}]
+    )
+
+    reloaded = _rotator(tmp_path)
+    provider = reloaded.get_provider(0)
+    assert provider.provider_type == AuthProviderType.CHATGPT_SUBSCRIPTION
+    assert provider.key is None
+    assert provider.worker_validation.status == ValidationStatus.VALID
+    assert provider.reviewer_validation.status == ValidationStatus.INVALID
+    assert reloaded.get_default_provider_index(capability="reviewer") is None
+    assert reloaded.get_api_keys_for_ui()[0]["type"] == "chatgpt_subscription"
+    assert reloaded.get_key_status_dict()["has_api_key"] is False
+    assert reloaded.get_available_count() == 1
+    assert reloaded.get_available_count(provider_type="api_key") == 0
+    assert reloaded.get_available_count(provider_type="chatgpt_subscription") == 1
+    home = tmp_path / (".codex" if configured_home is None else "custom-codex")
+    expected = {
+        "ANTHROPIC_MODEL": "gpt-test",
+    }
+    assert reloaded.resolve_provider_binding(0) == SubscriptionBinding(home)
+    assert reloaded.resolve_provider_binding(None) is None
+    assert reloaded.resolve_provider_binding(1) is None
+    assert reloaded.provider_settings(None) is None
+    assert reloaded.provider_settings(1) is None
+    assert captured["query"]["env"] == expected
+    assert captured["query"]["provider_binding"] == SubscriptionBinding(home)
+    assert captured["query"]["permission_mode"] == "read-only"
+    assert reloaded.env_for_driver({"ANTHROPIC_API_KEY": "host-secret"}, 0) == expected
+    assert reloaded.env_for_driver({}, None) == {}
+
+    def unexpected_probe(*args, **kwargs):
+        pytest.fail("session activation should reuse the subscription worker validation")
+
+    provider.reviewer_validation.checked_at = datetime.now(tz=UTC) - timedelta(minutes=5)
+    monkeypatch.setattr("workflow_controller.driver.factory.create_driver", unexpected_probe)
+    await reloaded.ensure_provider_capability(0, "worker", runtime="codex_cli")
+
+    assert reloaded.delete_provider(0)
+    assert reloaded.get_provider_count() == 0
+
+
+async def test_codex_subscription_validates_recorded_home_independently(tmp_path, monkeypatch):
+    """A legacy session can resume after the daemon changes its default login directory."""
+    captured = {}
+    driver = _CodexProbeDriver(captured)
+    monkeypatch.setattr("workflow_controller.driver.factory.create_driver", lambda *a, **kw: driver)
+    recorded_home = tmp_path / "codex-subscription"
+    monkeypatch.setenv("CODEX_HOME", str(recorded_home))
+    rotator = _codex_rotator(tmp_path)
+    await rotator.set_keys_validated(
+        [{"type": "chatgpt_subscription", "runtime": "codex_cli", "model": "gpt-test"}]
+    )
+    legacy_validation = rotator.get_provider(0).worker_validation
+
+    default_home = tmp_path / "shared-codex"
+    monkeypatch.setenv("CODEX_HOME", str(default_home))
+    rotator = _codex_rotator(tmp_path)
+    await rotator.ensure_provider_capability(0, "worker", runtime="codex_cli")
+    assert captured["query"]["provider_binding"] == SubscriptionBinding(default_home)
+    default_validation = rotator.get_provider(0).worker_validation
+    assert default_validation.fingerprint != legacy_validation.fingerprint
+
+    rotator.invalidate_provider_capability(0, "worker", "Default login unavailable")
+    binding = rotator.resolve_provider_binding(0, recorded_home=str(recorded_home))
+    assert binding == SubscriptionBinding(recorded_home)
+    await rotator.ensure_provider_capability(
+        0, "worker", runtime="codex_cli", provider_binding=binding
+    )
+    assert captured["query"]["provider_binding"] == binding
+    assert rotator.get_provider(0).worker_validation.status == ValidationStatus.INVALID
+    assert rotator.resolve_available_provider(0, "codex_cli") is None
+    assert rotator.resolve_available_provider(0, "codex_cli", recorded_home=str(recorded_home)) == 0
+    rotator.rotate_bound_provider(0, scope="weekly", runtime="codex_cli")
+    assert rotator.resolve_available_provider(0, "codex_cli", recorded_home=str(recorded_home)) == 0
+
+
+def test_codex_subscription_and_api_provider_do_not_replace_each_other(tmp_path):
+    """An exhausted subscription cannot silently switch to API-key billing."""
+    rotator = _rotator(tmp_path)
+    subscription = {"type": "chatgpt_subscription", "runtime": "codex_cli", "model": "m"}
+    api = {"key": "sk", "runtime": "codex_cli", "model": "m", "base_url": "https://example.test"}
+    rotator.set_keys([subscription, api])
+
+    with pytest.raises(ValueError, match="only one chatgpt_subscription"):
+        rotator.set_keys([subscription, {**subscription, "model": "other"}])
+    with pytest.raises(ValueError, match="cannot use key"):
+        rotator.set_keys([{**subscription, "key": "sk"}])
+
+    assert rotator.get_provider(1).provider_type == AuthProviderType.API_KEY
+    assert rotator.env_for_driver(
+        {"WORKFLOW_CONTROLLER_CODEX_AUTH_MODE": "chatgpt_subscription"}, 1
+    ) == {
+        "ANTHROPIC_AUTH_TOKEN": "sk",
+        "ANTHROPIC_API_KEY": "sk",
+        "ANTHROPIC_BASE_URL": "https://example.test",
+        "ANTHROPIC_MODEL": "m",
+    }
+    assert rotator.find_alternative_provider(0, "codex_cli") is None
+    assert rotator.find_alternative_provider(1, "codex_cli") is None
+    assert rotator.rotate_bound_provider(0, scope="weekly", runtime="codex_cli") is None
+    assert rotator.resolve_available_provider(0, "codex_cli") is None
+    assert rotator.resolve_available_provider(1, "codex_cli") == 1
+    assert rotator.get_active_provider_index() == 0
+
+
+async def test_stale_codex_probe_does_not_write_catalog_to_replacement(tmp_path, monkeypatch):
+    """A pending API probe cannot add its model catalog to a subscription."""
+    from workflow_controller.core.auth_rotator.settings import GlobalSettings
+
+    rotator = _rotator(tmp_path)
+    rotator.set_keys(
+        [
+            {
+                "key": "test-api",
+                "model": "m",
+                "base_url": "https://example.test",
+                "runtime": "codex_cli",
+            }
+        ]
+    )
+    subscription = {"type": "chatgpt_subscription", "model": "m", "runtime": "codex_cli"}
+
+    async def finish_old_probe(*args, **kwargs):
+        rotator.set_global_settings(api_keys=[subscription])
+        return {"model_catalog_path": str(tmp_path / "old-catalog.json")}
+
+    monkeypatch.setattr(rotator, "validate_candidate", finish_old_probe)
+
+    with pytest.raises(ValueError, match="changed during validation"):
+        await rotator.validate_provider(0, force=True)
+
+    assert GlobalSettings.load(tmp_path / "settings.conf").api_keys == [subscription]
+    assert _rotator(tmp_path).get_provider(0).provider_type == AuthProviderType.CHATGPT_SUBSCRIPTION

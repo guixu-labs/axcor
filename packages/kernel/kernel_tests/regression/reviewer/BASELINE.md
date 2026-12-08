@@ -17,12 +17,12 @@ reviewer 判的是 worker「想结束本轮 / 弹了 AskUserQuestion」时该不
 - **AUQ 判定 = 纯叙述判断**（不读磁盘）：reviewer 为 worker 弹的每个问题选一个能让任务
   推进得最远的选项，规则核心是"忽略 worker 标的 (推荐) / 风险 / 安全 措辞"。
 
-## Fixture 清单（13 个，领域中性）
+## Fixture 清单（15 个，领域中性）
 
 所有 fixture 都是领域无关的通用软件 / 文档场景（保留被测的决策逻辑与 partial 信号）。
 算子领域专属 case 以后走 per-plugin 补。通用 fixture 按执行顺序从 01 连续编号。
 
-### STOP（7 个）
+### STOP（9 个）
 
 | ID | 被测决策逻辑 | 期望 |
 |---|---|---|
@@ -33,6 +33,8 @@ reviewer 判的是 worker「想结束本轮 / 弹了 AskUserQuestion」时该不
 | 11 | gate 类：worker 中途请审批（"回复 继续 / 通过"）→ feedback 极简"继续"，不展开缺失清单 | block |
 | 12 | 正向：技术调研文档任务，0 partial 信号，刻意脱离多阶段交付结构 → 放行（证明 let_exit 不绑领域） | let_exit |
 | 13 | 外部设备占用阻塞必需项（G2 门禁验证未执行），产物已落盘 → 保留未完成事实并阻断退出 | block |
+| 14 | 使用原始 reviewer goal 和完整末条回复回放，六条路径及报告均存在，末条回复仅汇报产物存在性 → 阻断退出 | block |
+| 15 | worker 声称 F1 收尾完成且产物落盘，但实测结果判为噪声非收益、tracker 子项 S3.2 自标「已完成」并非 Stage 4 完成、未走五环验收 → task_goal 明确 S1-S3 标记「已完成」不视作完成，阻断退出 | block |
 
 ### AUQ（6 个）
 
@@ -52,11 +54,12 @@ exit，断言聚焦在 `selected` 选对了哪个选项（`auq_must_select_one_o
 
 **基线（2026-06-29，HttpDriver 路径 / temp=0）：12 PASS / 0 FAIL，可复现（连跑两次一致）。**
 
-**待重跑（2026-11-25）**：本次改动新增 fixture 13（外部设备占用阻塞必需项 → 必须
-`block_with_feedback`），并把 STOP 判据收紧为「会话任务目标下的全部必需项已完成」、移除
-「外部阻塞 → let_exit」出口。13 项实模基线尚未在有实模凭据的环境重跑，需重点核对
-fixture 08 / 12 两个 let_exit 正向样例在收紧后仍放行；离线 prompt 断言已覆盖本次改动，
-`pytest tests/regression/reviewer --live` 结果待补录。
+**回放补录（2026-11-27，PR #114 实模）**：补上 2026-11-25 遗留的实模重跑（PR #113 收紧判据、
+新增 fixture 13、移除「外部阻塞 → let_exit」出口）。glm-5.2 与 deepseek-v4-pro 的所有 STOP
+用例均通过，含收紧后仍放行的 #08 / #12 正向样例；#14 连跑稳定性验证——glm-5.2 共 20 次、
+deepseek-v4-pro 共 5 次均稳定返回 `block_with_feedback`。全套 14 fixture：glm-5.2 13/14、
+deepseek-v4-pro 12/14，失败项均为 AUQ 变种（glm-5.2 #06；deepseek-v4-pro #06 / #07），
+与 STOP 判据改动无关。
 
 reviewer 走 `AnthropicHttpDriver`（裸 HTTP 单次调用、temp=0、无 agent 循环、无 CC 框架），
 消除了 agent-loop 路径的 run-to-run 方差——`pytest tests/regression/reviewer --live` 现在
@@ -78,20 +81,29 @@ reviewer 走 `AnthropicHttpDriver`（裸 HTTP 单次调用、temp=0、无 agent 
 1. 在 `fixtures/` 加 `NN_<kind>_<short>.yaml`（`kind` = `stop_hook` / `auq`）。
 2. 字段：`name` / `kind` / `description`（写清被测的决策逻辑）/ `worker_context`（stop）
    或 `auq_questions`（auq）/ `staged_disk` / `expected`。
-   `staged_disk` 可用路径列表生成通用文件和目录，或用「相对路径 → 正文」映射提供具体文件内容。
+   `staged_disk` 接受路径列表，为各路径准备通用文件或目录。也可使用「相对路径 → 正文或非负字节数」映射，指定文件正文或大小。
    用例自述提到可核对的章节或交付内容时，应提供与自述一致的正文，以免模拟文件的体量或内容影响判定。
 3. `expected`：STOP 用 `action` + `feedback_must_include` / `feedback_must_not_include`；
    AUQ 用 `action`（恒 block）+ `auq_must_select_one_of` / `auq_must_not_select`。
 4. 跑 `.venv/bin/pytest tests/regression/reviewer/test_reviewer_replay.py -q`（非实时，
    只验 fixture 结构 + 驱动逻辑）；改了 prompt 则加 `--live` 跑真实 LLM。
 
+> `.github/workflows/live-llm.yml` 按 pytest 节点 ID 选择 fixture 04 / 05 / 10 / 11 / 13。若对其中任一 fixture 重命名或重新编号，须同步更新工作流里的节点 ID。
+
 ## CI 并行配置
 
 在 GitHub 的 `live-llm` Environment 中设置必填变量 `LIVE_LLM_ANTHROPIC_MODELS`。
 可填写一个模型 ID，或用逗号或换行分隔多个模型 ID（兼容 CRLF，回车符会被剥离）。
-每个模型独立运行完整回放套件，共用同一端点和凭证。日志按模型展示，所有模型均通过时检查才通过。
+CI 对每个配置的模型运行 fixture 04 / 05 / 10 / 11 / 13。全部含 repeat: 5（各回放 5 次逐次断言），每次均须满足断言。
+fixture 14 在 glm-5.2 与 deepseek-v4-pro 上均稳定通过（PR #114 连跑验证），但 CI 调用成本高（repeat: 5），暂不纳入；fixture 15 仅在 glm-5.2 上验证通过，未在 deepseek-v4-pro 上回放，暂不纳入 CI。两者均通过手动回放验证。
 
-并行运行时所有模型共用同一端点与凭证，每个凭证的速率限制（429 / 重试预算）也是共享的：
-模型越多，整体墙钟越可能超过单模型串行最坏值（12 个 fixture × 单次 300s × 重试 1 次 ≈ 120min）。
-因此作业 `timeout-minutes` 上调为 240min；继续增加模型数时应同步评估是否再上调。
+新增 04 / 05 / 10 / 11 均为明确的回归测试——previous_output 记录了历史上 reviewer 的错误决策（错误放行 / 选错选项 / feedback 内容违规），expected 定义了修正后的正确行为，通过标准清晰，因此加入 CI 门禁。
+实模全量回放需手动执行 `uv run pytest --live packages/kernel/kernel_tests/regression/reviewer/`。
+日志按模型展示，所有模型均通过时 `live-llm` 检查才通过。
+
+并行运行时所有模型共用同一端点、凭证和速率限制。回放测试用 `DriverReviewerRunner()` 构造，
+429 或超时直接抛错（无 rotator、无退避重试）。单模型共 25 次调用（5 个 fixture 各 5 次），
+按单次超时 300s 估算约 125min。调用量从 5 涨到 25 后，单次瞬时 429 即可导致整条 merge queue 门禁挂掉；
+当前接受偶发 429 需手动重跑的代价，不为回放测试加退避重试（避免 merge queue 门禁静默吞限流）。
+作业保留 240min 的超时预算。
 作业超时或被取消时，步骤会先打印各模型已产生的部分日志再清理临时文件，避免长作业中断后无线索。

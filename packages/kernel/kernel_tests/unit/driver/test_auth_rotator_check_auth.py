@@ -90,7 +90,9 @@ async def test_check_auth_success_restores_auth_error_invalid(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """check_auth 成功后清除 auth_error 造成的全局 INVALID 状态。"""
-    (rotator._config_dir / "settings.conf").write_text("api_keys:\n  - sk-test\n", encoding="utf-8")
+    (getattr(rotator, "_config_dir") / "settings.conf").write_text(
+        "api_keys:\n  - sk-test\n", encoding="utf-8"
+    )
     rotator.sync_providers_from_config()
     provider = rotator.get_provider(0)
     provider.status = KeyStatus.INVALID

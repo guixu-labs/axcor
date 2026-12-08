@@ -116,11 +116,8 @@ async def test_internal_error_emits_iteration_end(tmp_path, monkeypatch):
             self.stderr = self
             self._lines = [b'{"type":"text"}\n']
 
-        def __aiter__(self):
-            return self
-
-        async def __anext__(self) -> bytes:
-            raise StopAsyncIteration
+        async def read(self, _n: int) -> bytes:
+            return b""
 
         async def wait(self) -> int:
             return self.returncode
@@ -148,6 +145,59 @@ async def test_internal_error_emits_iteration_end(tmp_path, monkeypatch):
     assert types[-2:] == [EventType.ERROR, EventType.ITERATION_END]
     assert "opencode driver internal error" in events[-2].data["error"]
     assert events[-1].data["reason"] == "internal_error"
+
+
+@pytest.mark.asyncio
+async def test_nonzero_exit_without_step_finish_emits_error(tmp_path, monkeypatch):
+    """进程非零退出且未见 step_finish / error：先 ERROR 再 ITERATION_END，崩溃不伪装成正常结束。"""
+    import asyncio
+    from types import SimpleNamespace
+
+    import workflow_controller.driver.opencode as oc
+
+    class _FakeProc:
+        def __init__(self, returncode: int, lines: list[bytes]) -> None:
+            self.pid = 424242
+            self.returncode = returncode
+            self.stdin = SimpleNamespace(close=lambda: None)
+            self.stdout = SimpleNamespace(read=self._read)
+            self.stderr = self
+            self._lines = lines
+
+        async def wait(self) -> int:
+            return self.returncode
+
+        async def read(self, _n: int) -> bytes:
+            return b""
+
+        async def _read(self, _n: int) -> bytes:
+            return self._lines.pop(0) if self._lines else b""
+
+    monkeypatch.setattr(oc, "_detect_run_flags", lambda _bin: frozenset())
+    text_only = [b'{"type":"text","text":"partial"}\n']
+
+    async def _crashed(*_args, **_kwargs):
+        return _FakeProc(3, list(text_only))
+
+    async def _clean(*_args, **_kwargs):
+        return _FakeProc(0, list(text_only))
+
+    async def _run() -> list:
+        return [
+            event
+            async for event in OpenCodeDriver().query("hi", session_id="sid", cwd=str(tmp_path))
+        ]
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _crashed)
+    events = await _run()
+    assert [e.event_type for e in events][-2:] == [EventType.ERROR, EventType.ITERATION_END]
+    assert events[-2].data["error"] == "opencode exited with code 3"
+    assert events[-1].data["reason"] == "proc_exit"
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _clean)
+    events = await _run()
+    assert [e.event_type for e in events][-1] == EventType.ITERATION_END
+    assert EventType.ERROR not in [e.event_type for e in events]
 
 
 @pytest.mark.asyncio
@@ -523,10 +573,26 @@ class TestOpenCodeBuildArgs:
             resume=None,
             permission_mode="bypassPermissions",
             restricted=True,
-            run_flags=frozenset(),
+            run_flags=frozenset({"--auto"}),
         )
         assert "--agent" in args
         assert "workflow-controller-restricted" in args
+        assert "--auto" in args
+
+    @staticmethod
+    def test_restricted_fails_closed_without_auto_flag():
+        # 旗标探测失败（无 --auto）时受限 agent 不得回落到全跳过旗标
+        with pytest.raises(RuntimeError, match="--auto"):
+            _build_args(
+                bin_path="opencode",
+                prompt="p",
+                model="",
+                cwd=None,
+                resume=None,
+                permission_mode="bypassPermissions",
+                restricted=True,
+                run_flags=frozenset(),
+            )
 
     @staticmethod
     def test_unrestricted_omits_agent_flag():
@@ -584,11 +650,8 @@ class TestOpenCodeBuildArgs:
                 self.stdout = SimpleNamespace(read=self._read)
                 self.stderr = self
 
-            def __aiter__(self):
-                return self
-
-            async def __anext__(self) -> bytes:
-                raise StopAsyncIteration
+            async def read(self, _n: int) -> bytes:
+                return b""
 
             @staticmethod
             async def _read(_n: int) -> bytes:
@@ -670,11 +733,8 @@ async def test_query_stop_with_trailing_task_line_still_fires_on_subagent_stop(
             self.stdout = _FakeStdout()
             self.stderr = self
 
-        def __aiter__(self):
-            return self
-
-        async def __anext__(self) -> bytes:
-            raise StopAsyncIteration
+        async def read(self, _n: int) -> bytes:
+            return b""
 
         async def wait(self) -> int:
             return self.returncode
@@ -1335,7 +1395,10 @@ async def _run_poll_subagent_stream(
     duration: float,
     to_thread=None,
 ) -> None:
-    """给 _poll_subagent_stream 打快轮询与假 db 读，跑 duration 秒后取消。"""
+    """给 _poll_subagent_stream 打快轮询与假 db 读，跑 duration 秒后取消。
+
+    duration 取轮询间隔的数十倍：余量留给线程池调度，机器负载高时它可能延迟上百毫秒。
+    """
     from workflow_controller.driver import opencode as oc_module
 
     monkeypatch.setattr(oc_module, "_SUBAGENT_POLL_INTERVAL", 0.01)
@@ -1403,7 +1466,7 @@ class TestPollSubagentStream:
             read_parts=fake_read_parts,
             started=started,
             stopped=set(),
-            duration=0.1,
+            duration=1.0,
         )
 
         assert "ses_sub" in started
@@ -1436,7 +1499,7 @@ class TestPollSubagentStream:
             read_parts=lambda sid, env=None, max_parts=200: [],
             started=set(),
             stopped=set(),
-            duration=0.05,
+            duration=0.5,
         )
         assert starts == []
 
@@ -1453,7 +1516,7 @@ class TestPollSubagentStream:
             read_parts=lambda sid, env=None, max_parts=200: [],
             started=set(),
             stopped=set(),
-            duration=0.03,
+            duration=0.3,
         )
 
     async def test_stopped_subsession_emits_no_start_or_progress(self, monkeypatch):
@@ -1480,7 +1543,7 @@ class TestPollSubagentStream:
             ],
             started=set(),
             stopped=stopped,
-            duration=0.05,
+            duration=0.5,
         )
 
         assert len(starts) == 0
@@ -1517,7 +1580,7 @@ class TestPollSubagentStream:
             read_parts=lambda sid, env=None, max_parts=200: [],
             started=set(),
             stopped=set(),
-            duration=0.08,
+            duration=0.8,
         )
 
         by_id = {data["agent_id"]: data for _sid, data in starts}
@@ -1567,7 +1630,7 @@ class TestPollSubagentStream:
             read_parts=fake_read_parts,
             started=set(),
             stopped=stopped,
-            duration=0.12,
+            duration=1.2,
             to_thread=_subagent_stop_to_thread(42),
         )
 
@@ -1624,7 +1687,7 @@ class TestPollSubagentStream:
             read_parts=fake_read_parts,
             started=set(),
             stopped=stopped,
-            duration=0.1,
+            duration=1.0,
             to_thread=_subagent_stop_to_thread(7),
         )
 

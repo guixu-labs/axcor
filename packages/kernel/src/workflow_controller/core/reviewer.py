@@ -217,8 +217,12 @@ class HookDecisionEmitter:
                 data["block_count"] = decision["block_count"]
             if "n_questions" in decision:
                 data["n_questions"] = decision["n_questions"]
+            if "truncated" in decision:
+                data["truncated"] = decision["truncated"]
             if "subagents" in decision:
                 data["subagents"] = decision["subagents"]
+            if "background_tasks" in decision:
+                data["background_tasks"] = decision["background_tasks"]
             if questions:
                 data["questions"] = self._summarize_questions(questions)
         else:
@@ -314,34 +318,9 @@ class ReviewerInterceptor:
         prior = self._host.get_stop_block_count(block_key)
         reviewer = self._host.reviewer_for(mig_session_id)
 
-        # 在途子代理非空时直接放行本次 Stop：主 agent 只是在等子代理结果，
-        # 原查询仍在运行，不经 reviewer 判定。检查必须先于疑问句分支，
-        # 否则带疑问句的等待会被误路由到提问路径造成刷屏。
-        background_tasks = event.data.get("background_tasks")
-        if isinstance(background_tasks, list):
-            in_flight = [
-                {"id": task.get("id"), "type": task.get("type"), "status": task.get("status")}
-                for task in background_tasks
-                if isinstance(task, dict)
-            ]
-            hook = "stop_hook_background_task_wait"
-        else:
-            in_flight = [
-                {**agent, "agent_id": agent_id}
-                for agent_id, agent in self._host.subagent_status(mig_session_id).items()
-            ]
-            hook = "stop_hook_native_subagent_wait"
-        if in_flight:
-            self._emitter.emit_async(
-                mig_session_id,
-                hook,
-                {
-                    "action": "stop",
-                    "rationale": "query remains active while background work runs",
-                    "background_tasks": in_flight,
-                },
-            )
-            return InterceptResult(action="stop")
+        wait_result = self._in_flight_wait_stop(event, mig_session_id)
+        if wait_result is not None:
+            return wait_result
 
         if (
             reviewer is not None
@@ -372,6 +351,39 @@ class ReviewerInterceptor:
             return InterceptResult(action="stop")
         return InterceptResult(action="block", feedback=result.get("reason", ""))
 
+    def _in_flight_wait_stop(self, event: Event, mig_session_id: str) -> InterceptResult | None:
+        """处理中的后台任务/子代理非空时放行本次 Stop（None = 无处理中任务，继续走 reviewer 判定）。
+
+        主 agent 只是在等子代理结果，原查询仍在运行，不经 reviewer 判定。
+        检查必须先于疑问句分支，否则带疑问句的等待会被误路由到提问路径造成刷屏。
+        """
+        background_tasks = event.data.get("background_tasks")
+        if isinstance(background_tasks, list):
+            in_flight = [
+                {"id": task.get("id"), "type": task.get("type"), "status": task.get("status")}
+                for task in background_tasks
+                if isinstance(task, dict)
+            ]
+            hook = "stop_hook_background_task_wait"
+        else:
+            in_flight = [
+                {**agent, "agent_id": agent_id}
+                for agent_id, agent in self._host.subagent_status(mig_session_id).items()
+            ]
+            hook = "stop_hook_native_subagent_wait"
+        if not in_flight:
+            return None
+        self._emitter.emit_async(
+            mig_session_id,
+            hook,
+            {
+                "action": "stop",
+                "rationale": "query remains active while background work runs",
+                "background_tasks": in_flight,
+            },
+        )
+        return InterceptResult(action="stop")
+
     def _emit_auq_llm_decision(self, session_id: str, questions: list[Any], decision: Any) -> None:
         """把 AUQ 的 LLM 判定经 pretool_hook_llm 事件外发（两个 AUQ 入口共用）。"""
         self._emitter.emit_async(
@@ -382,6 +394,7 @@ class ReviewerInterceptor:
                 "feedback": decision.feedback,
                 "rationale": decision.rationale,
                 "n_questions": len(questions),
+                "truncated": decision.truncated,
             },
             questions=questions,
         )
@@ -545,7 +558,7 @@ class ReviewerInterceptor:
 
         session_obj = self._host.get_session(mig_session_id)
         if session_obj is not None and decision.feedback:
-            await session_obj.inject_prompt(decision.feedback)
+            await session_obj.inject_feedback(decision.feedback)
             logger.info(
                 "stop_hook: injected reviewer feedback for %s (len=%d)",
                 mig_session_id[:12],
@@ -592,6 +605,6 @@ class ReviewerInterceptor:
             self._host.bump_stop_block_count(block_key)
             session_obj = self._host.get_session(mig_session_id)
             if session_obj is not None and decision.feedback:
-                await session_obj.inject_prompt(decision.feedback)
+                await session_obj.inject_feedback(decision.feedback)
             return {"decision": "block", "reason": decision.feedback}
         return None

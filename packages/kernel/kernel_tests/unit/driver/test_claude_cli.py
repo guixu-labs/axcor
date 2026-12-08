@@ -29,9 +29,9 @@ from workflow_controller.driver.claude_cli import (
     _build_args,
     _cli_line_to_events,
     _log_stderr_line,
-    _split_lines,
-    ensure_workspace_trusted,
 )
+from workflow_controller.driver.cli_base import iter_reader_lines
+from workflow_controller.driver.factory import create_driver
 from workflow_controller.session.events import EventType
 
 from .test_claude_sdk import assert_two_tool_pair_events
@@ -854,7 +854,7 @@ class TestToolEventAlignment:
 
 
 class TestSplitLines:
-    """_split_lines 分块切行：跨 chunk 长行、单 chunk 多行、EOF 无换行尾串。
+    """iter_reader_lines 分块切行：跨 chunk 长行、单 chunk 多行、EOF 无换行尾串。
     用假 StreamReader（async read）覆盖 stdout/stderr 相同循环的边界。
     """
 
@@ -870,7 +870,7 @@ class TestSplitLines:
                 except StopIteration:
                     return b""
 
-        return [line async for line in _split_lines(_ChunkReader())]
+        return [line async for line in iter_reader_lines(_ChunkReader())]
 
     async def test_long_line_spanning_chunks(self) -> None:
         # 单行 JSON > 64KB，换行符出现在第二个 chunk 内——
@@ -975,149 +975,96 @@ def test_subagent_usage_does_not_replace_main_context():
     assert tracker["usage"] == {"input_tokens": 123}
 
 
-class TestEnsureWorkspaceTrusted:
-    """spawn 前预置 workspace 信任：幂等写入 Claude 配置，best-effort 不阻断。"""
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "existing",
+    [
+        "{not json",
+        '{"note":"\\ud800"}',
+    ],
+)
+async def test_claude_preparation_preserves_invalid_configuration(tmp_path, existing):
+    """Preparation must leave unreadable config untouched."""
+    settings = tmp_path / ".claude" / "settings.json"
+    settings.parent.mkdir()
+    settings.write_text('{"env":{"PROJECT_FLAG":"value"}}')
+    config = tmp_path / ".claude.json"
+    config.write_text(existing)
 
-    @staticmethod
-    def test_missing_file_gets_minimal_structure(tmp_path):
-        home = tmp_path / "home"
-        home.mkdir()
-        ensure_workspace_trusted(str(tmp_path / "proj"), home=str(home))
-        data = json.loads((home / ".claude.json").read_text())
-        key = str((tmp_path / "proj").resolve())
-        assert data["projects"][key]["hasTrustDialogAccepted"] is True
-
-    @staticmethod
-    def test_existing_entries_and_fields_preserved(tmp_path):
-        home = tmp_path / "home"
-        home.mkdir()
-        cfg = home / ".claude.json"
-        cfg.write_text(
-            json.dumps(
-                {
-                    "numStartups": 5,
-                    "projects": {
-                        "/other": {"hasTrustDialogAccepted": True, "lastCost": 1.2},
-                        "/mine": {"hasTrustDialogAccepted": False, "history": ["a"]},
-                    },
-                }
-            )
+    with pytest.raises(ValueError, match="workspace trust"):
+        await ClaudeCLIDriver().prepare_execution(
+            tmp_path, env={"CLAUDE_CONFIG_DIR": "."}, hooks=None, provider_binding=None
         )
-        ensure_workspace_trusted("/mine", home=str(home))
-        data = json.loads(cfg.read_text())
-        assert data["numStartups"] == 5
-        assert data["projects"]["/other"]["lastCost"] == 1.2
-        assert data["projects"]["/mine"]["hasTrustDialogAccepted"] is True
-        assert data["projects"]["/mine"]["history"] == ["a"]
 
-    @staticmethod
-    def test_already_trusted_is_noop(tmp_path):
-        home = tmp_path / "home"
-        home.mkdir()
-        cfg = home / ".claude.json"
-        cfg.write_text(json.dumps({"projects": {"/p": {"hasTrustDialogAccepted": True}}}))
-        before = cfg.read_text()
-        ensure_workspace_trusted("/p", home=str(home))
-        assert cfg.read_text() == before
+    assert config.read_text() == existing
 
-    @staticmethod
-    def test_corrupt_json_left_alone(tmp_path):
-        home = tmp_path / "home"
-        home.mkdir()
-        cfg = home / ".claude.json"
-        cfg.write_text("{not json")
-        ensure_workspace_trusted("/p", home=str(home))
-        assert cfg.read_text() == "{not json"
 
-    @staticmethod
-    def test_non_utf8_config_left_alone(tmp_path):
-        home = tmp_path / "home"
-        home.mkdir()
-        cfg = home / ".claude.json"
-        raw = b'{"projects": {"\xff\xfe": true}}'
-        cfg.write_bytes(raw)
-        ensure_workspace_trusted("/p", home=str(home))
-        assert cfg.read_bytes() == raw
+@pytest.mark.parametrize(
+    ("git_marker", "own", "repo", "parent", "inherits"),
+    [
+        (None, True, False, False, True),
+        (None, False, False, True, True),
+        (None, None, False, False, False),
+        ("directory", False, True, False, True),
+        ("directory", False, False, True, False),
+        ("file", None, False, True, False),
+    ],
+)
+def test_claude_workspace_trust_respects_git_boundary(
+    tmp_path, git_marker, own, repo, parent, inherits
+):
+    """Check first grants and trust inheritance with directory and worktree markers."""
+    import workflow_controller.driver.claude_cli as claude_cli
 
-    @staticmethod
-    def test_lone_surrogate_config_left_alone(tmp_path):
-        home = tmp_path / "home"
-        home.mkdir()
-        cfg = home / ".claude.json"
-        # json.loads 接受孤代理项转义，但 ensure_ascii=False 无法按 UTF-8 编码写回
-        raw = b'{"note": "\\ud800"}'
-        cfg.write_bytes(raw)
-        ensure_workspace_trusted("/p", home=str(home))
-        assert cfg.read_bytes() == raw
-        assert list(home.iterdir()) == [cfg]
+    root = tmp_path / "repo"
+    workspace = root / "workspace"
+    workspace.mkdir(parents=True)
+    if git_marker == "directory":
+        (root / ".git").mkdir()
+    if git_marker == "file":
+        (root / ".git").write_text("gitdir: /git/worktrees/repo\n")
+    settings = workspace / ".claude" / "settings.json"
+    settings.parent.mkdir()
+    settings.write_text('{"permissions": {"allow": ["Read"]}}')
+    home = tmp_path / "home"
+    home.mkdir()
+    config = home / ".claude.json"
+    projects = {
+        str(path): {"hasTrustDialogAccepted": accepted}
+        for path, accepted in ((workspace, own), (root, repo), (tmp_path, parent))
+        if accepted is not None
+    }
+    config.write_text(json.dumps({"projects": projects}))
+    env = {"HOME": str(home)}
 
-    @staticmethod
-    def test_none_cwd_skips_trust_write(tmp_path):
-        home = tmp_path / "home"
-        home.mkdir()
-        ensure_workspace_trusted(None, home=str(home))
-        assert not (home / ".claude.json").exists()
+    if not inherits:
+        with pytest.raises(ValueError, match="workspace trust is required"):
+            claude_cli._check_claude_workspace(workspace, env, managed_hooks=False, prepare=False)
+    claude_cli._check_claude_workspace(workspace, env, managed_hooks=False, prepare=True)
+    claude_cli._check_claude_workspace(workspace, env, managed_hooks=False, prepare=False)
 
-    @staticmethod
-    def test_empty_cwd_skips_trust_write(tmp_path):
-        home = tmp_path / "home"
-        home.mkdir()
-        ensure_workspace_trusted("", home=str(home))
-        assert not (home / ".claude.json").exists()
-
-    @staticmethod
-    def test_symlink_cwd_resolved_to_real_path(tmp_path):
-        home = tmp_path / "home"
-        home.mkdir()
-        real = tmp_path / "real"
-        real.mkdir()
-        link = tmp_path / "link"
-        link.symlink_to(real)
-        ensure_workspace_trusted(str(link), home=str(home))
-        data = json.loads((home / ".claude.json").read_text())
-        assert str(real.resolve()) in data["projects"]
-
-    @staticmethod
-    def test_claude_config_dir_relocates_config_file(tmp_path):
-        home = tmp_path / "home"
-        home.mkdir()
-        config_dir = tmp_path / "cfg"
-        config_dir.mkdir()
-        ensure_workspace_trusted(
-            str(tmp_path / "proj"), home=str(home), claude_config_dir=str(config_dir)
-        )
-        assert not (home / ".claude.json").exists()
-        data = json.loads((config_dir / ".claude.json").read_text())
-        key = str((tmp_path / "proj").resolve())
-        assert data["projects"][key]["hasTrustDialogAccepted"] is True
-
-    @staticmethod
-    def test_relative_claude_config_dir_resolved_against_workspace(
-        tmp_path,
-        monkeypatch,
-    ):
-        # 子进程以 workspace 为 cwd 解析相对 CLAUDE_CONFIG_DIR，预写须同基准，
-        # 否则写进守护进程 cwd 侧、子进程读不到（信任预置静默失效）
-        home = tmp_path / "home"
-        home.mkdir()
-        workspace = tmp_path / "proj"
-        workspace.mkdir()
-        monkeypatch.chdir(tmp_path)
-        ensure_workspace_trusted(str(workspace), home=str(home), claude_config_dir="cfg")
-        data = json.loads((workspace / "cfg" / ".claude.json").read_text())
-        assert data["projects"][str(workspace.resolve())]["hasTrustDialogAccepted"] is True
-        assert not (tmp_path / "cfg").exists()
+    if not inherits:
+        projects[str(workspace)] = {"hasTrustDialogAccepted": True}
+    assert json.loads(config.read_text())["projects"] == projects
 
 
 @pytest.mark.asyncio
-async def test_query_marks_workspace_trusted_before_spawn(tmp_path, monkeypatch):
+@pytest.mark.parametrize("removed_entry", [{}, {"hasTrustDialogAccepted": False}])
+async def test_prepared_claude_workspace_cannot_be_retrusted_after_revocation(
+    tmp_path, monkeypatch, removed_entry
+):
+    """Both plain queries and new preparation reject removed workspace trust."""
     # query() 会合并 os.environ，需剔除外部 CLAUDE_CONFIG_DIR 以免信任写入逃逸出隔离的 home
     monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
     home = tmp_path / "home"
     home.mkdir()
     cfg = home / ".claude.json"
+    settings = tmp_path / ".claude" / "settings.json"
+    settings.parent.mkdir()
+    settings.write_text('{"permissions": {"allow": ["Read"]}}')
 
     async def fake_spawn(*args, **kwargs):
+        """Observe the trust written before attempting to launch Claude."""
         data = json.loads(cfg.read_text())
         assert data["projects"][str(tmp_path.resolve())]["hasTrustDialogAccepted"] is True
         raise FileNotFoundError("fake")
@@ -1126,24 +1073,69 @@ async def test_query_marks_workspace_trusted_before_spawn(tmp_path, monkeypatch)
         "workflow_controller.driver.claude_cli.asyncio.create_subprocess_exec", fake_spawn
     )
     events = []
-    async for event in ClaudeCLIDriver(claude_bin="claude").query(
+    driver = ClaudeCLIDriver(claude_bin="claude")
+    async for event in driver.prepare_and_query(
         "prompt", session_id="sid", cwd=str(tmp_path), env={"HOME": str(home)}
     ):
         events.append(event)
     assert [e.event_type for e in events] == [EventType.ERROR, EventType.ITERATION_END]
     assert events[0].data["error"] == "command not found: claude"
+    revoked_config = json.dumps({"projects": {str(tmp_path.resolve()): removed_entry}})
+    cfg.write_text(revoked_config)
+    events = [
+        event async for event in driver.query("prompt", cwd=str(tmp_path), env={"HOME": str(home)})
+    ]
+    assert "workspace trust" in events[0].data["error"]
+    assert cfg.read_text() == revoked_config
+    with pytest.raises(ValueError, match="workspace trust"):
+        await ClaudeCLIDriver().prepare_execution(
+            tmp_path, env={"HOME": str(home)}, hooks=None, provider_binding=None
+        )
 
 
-async def _no_trust_write_query_events(monkeypatch, tmp_path, **query_kwargs) -> list:
-    """fake spawn 跑一次 query：断言信任配置从未被预写，返回事件列表。
+@pytest.mark.asyncio
+async def test_claude_preparation_fails_closed_when_trust_config_vanishes_before_verify(
+    tmp_path, monkeypatch
+):
+    """原子写后、回读前配置被并发移除时，仍按信任准备失败处理，而非 KeyError 逃逸。"""
+    import workflow_controller.driver.claude_cli as claude_cli
 
-    spawn 直接抛 FileNotFoundError（模拟 claude 不存在），供「不写信任」的
-    各条路径复用；query_kwargs 透传 cwd / pre_trust 等差异参数。
-    """
     monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
     home = tmp_path / "home"
     home.mkdir()
     cfg = home / ".claude.json"
+    settings = tmp_path / ".claude" / "settings.json"
+    settings.parent.mkdir()
+    settings.write_text('{"permissions": {"allow": ["Read"]}}')
+
+    real_write = claude_cli._atomic_write_json
+
+    def write_then_remove(path, data):
+        real_write(path, data)
+        path.unlink()  # 模拟并发替换：回读得到 {}，projects 条目缺失
+
+    monkeypatch.setattr(claude_cli, "_atomic_write_json", write_then_remove)
+    with pytest.raises(ValueError, match="workspace trust"):
+        await ClaudeCLIDriver().prepare_execution(
+            tmp_path, env={"HOME": str(home)}, hooks=None, provider_binding=None
+        )
+
+    assert not cfg.exists()
+
+
+async def _no_trust_write_query_events(
+    monkeypatch, tmp_path, *, cwd=None, for_provider_probe=False
+) -> list:
+    """模拟 CLI 启动失败，并断言查询前后均未预写信任配置。"""
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    monkeypatch.delenv("WORKFLOW_CONTROLLER_DRIVER", raising=False)
+    home = tmp_path / "home"
+    home.mkdir()
+    cfg = home / ".claude.json"
+    if for_provider_probe:
+        settings = tmp_path / ".claude" / "settings.json"
+        settings.parent.mkdir()
+        settings.write_text('{"permissions":{"allow":["Read"]}}')
 
     async def fake_spawn(*args, **kwargs):
         assert not cfg.exists()
@@ -1153,9 +1145,8 @@ async def _no_trust_write_query_events(monkeypatch, tmp_path, **query_kwargs) ->
         "workflow_controller.driver.claude_cli.asyncio.create_subprocess_exec", fake_spawn
     )
     events = []
-    async for event in ClaudeCLIDriver(claude_bin="claude").query(
-        "prompt", session_id="sid", env={"HOME": str(home)}, **query_kwargs
-    ):
+    driver = create_driver("claude_cli", for_provider_probe=for_provider_probe)
+    async for event in driver.query("prompt", session_id="sid", env={"HOME": str(home)}, cwd=cwd):
         events.append(event)
     assert not cfg.exists()
     return events
@@ -1176,10 +1167,10 @@ async def test_query_empty_cwd_skips_trust_write(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_query_pre_trust_false_skips_trust_write(tmp_path, monkeypatch):
+async def test_provider_probe_driver_skips_trust_write(tmp_path, monkeypatch):
     # 探测等以内部 scratch 目录为 cwd 的调用关闭信任预写
     events = await _no_trust_write_query_events(
-        monkeypatch, tmp_path, cwd=str(tmp_path), pre_trust=False
+        monkeypatch, tmp_path, cwd=str(tmp_path), for_provider_probe=True
     )
     assert [e.event_type for e in events] == [EventType.ERROR, EventType.ITERATION_END]
 

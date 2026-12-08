@@ -189,6 +189,7 @@ async def test_driver_query_error_emits_failed_outcome(monkeypatch):
         return _RaisingQuery()
 
     driver = MagicMock()
+    driver.prepare_model_and_env.return_value = ("", {})
     driver.query = fake_driver_stream
     monkeypatch.setattr(
         "workflow_controller.driver.factory.create_driver",
@@ -293,7 +294,8 @@ async def test_switching_session_emits_stopped_outcome_for_old_one():
 async def _fail_activation(orchestrator: Orchestrator, monkeypatch) -> None:
     """让下一个 session 的激活前段失败（provider 校验不过）。"""
 
-    async def _reject(session) -> None:
+    async def _reject(candidate_config, native_session_id, *, fresh=False) -> None:
+        """Reject the candidate binding before the session is activated."""
         raise ValueError("provider validation failed")
 
     monkeypatch.setattr(orchestrator, "_validate_session_provider_bindings", _reject)

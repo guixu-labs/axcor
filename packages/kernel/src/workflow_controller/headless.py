@@ -47,6 +47,18 @@ def _emit_stdout(message: str) -> None:
         stream_handler.close()
 
 
+class BootExitError(Exception):
+    """headless boot 失败：携带进程退出码，由主进程入口转 SystemExit。"""
+
+    def __init__(self, exit_code: int) -> None:
+        super().__init__(f"headless boot failed, exit code {exit_code}")
+        self.exit_code = exit_code
+
+
+# 事件增量读的单批行数：满批即继续读，不足一批视为追平
+_DRAIN_BATCH = 500
+
+
 class HeadlessRunner:
     """Headless 模式 runner。
 
@@ -59,11 +71,14 @@ class HeadlessRunner:
         config_path: str = "workflow-controller-config.yaml",
         settings_dir: str | None = None,
         hook_port: int | None = None,
+        *,
+        provider_index: int | None = None,
     ) -> None:
         self._config = config
         self._config_path = config_path
         self._settings_dir = settings_dir
         self._hook_port = hook_port
+        self._provider_index = provider_index
         self._orchestrator: Orchestrator | None = None
         self._api: CoreAPI | None = None
 
@@ -86,7 +101,7 @@ class HeadlessRunner:
             )
         except BootError as exc:
             self._emit({"event": "error", "msg": str(exc)})
-            raise SystemExit(3) from None
+            raise BootExitError(3) from None
 
         self._api.session.set_reviewer_mode("auto")
         self._emit_auth_status(self._orchestrator)
@@ -126,14 +141,14 @@ class HeadlessRunner:
                 {
                     "event": "auth",
                     "mode": rotator.get_mode().value,
-                    "api_keys": rotator.get_available_count(),
+                    "api_keys": rotator.get_available_count(provider_type="api_key"),
                 }
             )
 
     async def _start_session(self, api: CoreAPI, project_dir: str) -> str | None:
         """启动会话并输出 session_started；失败输出 error 并返回 None。"""
         try:
-            result = await api.session.start(project_dir)
+            result = await api.session.start(project_dir, provider_index=self._provider_index)
             if result.get("error"):
                 self._emit({"event": "error", "msg": result["error"]})
                 return None
@@ -156,9 +171,9 @@ class HeadlessRunner:
             _prev_pipeline = self._emit_pipeline(api, _prev_pipeline)
 
     def _drain_events(self, api: CoreAPI, event_cursor: str) -> str:
-        """输出自上次游标以来的事件行，返回新游标。"""
-        event_cursor, events = api.event.get_since_cursor(event_cursor)
-        if events:
+        """输出自上次游标以来的事件行（分批读到追平），返回新游标。"""
+        while True:
+            event_cursor, events = api.event.get_since_cursor(event_cursor, limit=_DRAIN_BATCH)
             for ev in events:
                 data = dict(ev.data) if isinstance(ev.data, dict) else {}
                 if ev.event_type == "assistant_message":
@@ -176,7 +191,8 @@ class HeadlessRunner:
                         "data": data,
                     }
                 )
-        return event_cursor
+            if len(events) < _DRAIN_BATCH:
+                return event_cursor
 
     def _emit_sessions_snapshot(
         self, api: CoreAPI, prev: dict[str, Any]

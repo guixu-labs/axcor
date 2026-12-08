@@ -16,14 +16,19 @@
 
 from __future__ import annotations
 
+import os
 from abc import ABC, abstractmethod
+from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING
+
+from workflow_controller.driver.provider_env_builder import DEFAULT_PROVIDER_ENV_BUILDER
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
-    from pathlib import Path
 
     from workflow_controller.driver.hooks import DriverHooks
+    from workflow_controller.driver.provider_env_builder import ProviderSettings
     from workflow_controller.session.events import Event
 
 
@@ -44,15 +49,46 @@ READ_ONLY_BASE_DISALLOWED_TOOLS = [
 ]
 
 
+@dataclass(frozen=True)
+class SubscriptionBinding:
+    """Bind a driver query to the local subscription directory."""
+
+    home: Path
+
+
 class Driver(ABC):
     """Abstract driver for running an AI coding agent."""
 
     #: 反馈评估的默认模型；基类保持运行时中立（空串交各驱动自决），
     #: Claude 驱动覆写为各自默认模型，opencode 走其配置默认。
     evaluation_default_model: str = ""
+    provider_env_builder = DEFAULT_PROVIDER_ENV_BUILDER
+
+    _supports_subscription_binding = False
 
     def __init__(self, *, permission_mode: str = "bypassPermissions") -> None:
         self._permission_mode = permission_mode
+        self._prepared_execution: (
+            tuple[Path | None, SubscriptionBinding | None, dict[str, str], str | None, bool] | None
+        ) = None
+
+    def prepare_model_and_env(
+        self,
+        requested_model: str,
+        *,
+        settings: ProviderSettings | None,
+        host_env: dict[str, str],
+        env_overrides: dict[str, str] | None = None,
+        for_provider_probe: bool = False,
+    ) -> tuple[str, dict[str, str]]:
+        """Prepare this driver's model and provider environment for one query."""
+        return self.provider_env_builder.prepare_model_and_env(
+            requested_model,
+            settings=settings,
+            host_env=host_env,
+            env_overrides=env_overrides,
+            for_provider_probe=for_provider_probe,
+        )
 
     @property
     @abstractmethod
@@ -74,20 +110,94 @@ class Driver(ABC):
         disallowed_tools: list[str] | None = None,
         permission_mode: str = "",
         env: dict[str, str] | None = None,
+        provider_binding: SubscriptionBinding | None = None,
         hooks: DriverHooks | None = None,
         system_prompt: str = "",
         agent_name: str = "",
     ) -> AsyncIterator[Event]:
         """Run the agent and stream Event objects.
 
-        ``hooks`` lets in-process runtimes (SDK/opencode) route tool-use / stop
-        interception to the reviewer; the CLI runtime ignores it (it uses the
-        HTTP hook server configured via .claude/settings.json).
+        ``hooks`` supplies runtime callbacks and managed hook validation, including
+        the HTTP hook configuration required by CLI runtimes.
+        Drivers must reject a subscription binding unless they support it.
         """
         ...
 
+    async def prepare_and_query(
+        self,
+        prompt: str,
+        *,
+        iteration: int = 1,
+        session_id: str = "",
+        model: str = "",
+        cwd: str | None = None,
+        max_turns: int | None = None,
+        allowed_tools: list[str] | None = None,
+        disallowed_tools: list[str] | None = None,
+        permission_mode: str = "",
+        env: dict[str, str] | None = None,
+        provider_binding: SubscriptionBinding | None = None,
+        hooks: DriverHooks | None = None,
+        system_prompt: str = "",
+        agent_name: str = "",
+    ) -> AsyncIterator[Event]:
+        """Prepare this execution context once, then use the ordinary query path."""
+        from workflow_controller.session.events import Event, EventType
+
+        project = Path(cwd).expanduser().resolve() if cwd else None
+        preparation_env = env or {}
+        scope = (
+            project,
+            provider_binding,
+            os.environ | preparation_env,
+            hooks.hook_server_base_url if hooks else None,
+            hooks is not None and hooks.runtime_hook_config_valid is not None,
+        )
+        if scope != self._prepared_execution:
+            try:
+                await self.prepare_execution(
+                    project, provider_binding=provider_binding, env=preparation_env, hooks=hooks
+                )
+            except ValueError as exc:
+                yield Event.create(
+                    session_id=session_id,
+                    iteration=iteration,
+                    event_type=EventType.ERROR,
+                    data={"error": str(exc)},
+                )
+                yield Event.create(
+                    session_id=session_id,
+                    iteration=iteration,
+                    event_type=EventType.ITERATION_END,
+                    data={"reason": "error"},
+                )
+                return
+            self._prepared_execution = scope
+        async for event in self.query(
+            prompt,
+            iteration=iteration,
+            session_id=session_id,
+            model=model,
+            cwd=cwd,
+            max_turns=max_turns,
+            allowed_tools=allowed_tools,
+            disallowed_tools=disallowed_tools,
+            permission_mode=permission_mode,
+            env=env,
+            provider_binding=provider_binding,
+            hooks=hooks,
+            system_prompt=system_prompt,
+            agent_name=agent_name,
+        ):
+            yield event
+
     def query_for_evaluation(
-        self, prompt: str, *, model: str | None, env: dict[str, str]
+        self,
+        prompt: str,
+        *,
+        model: str | None,
+        env: dict[str, str],
+        provider_binding: SubscriptionBinding | None = None,
     ) -> AsyncIterator[Event]:
         """Query once for a feedback evaluation with the evaluation tool restrictions.
 
@@ -101,7 +211,37 @@ class Driver(ABC):
             allowed_tools=[],
             disallowed_tools=[*READ_ONLY_BASE_DISALLOWED_TOOLS, "NotebookRead", "Read"],
             env=env,
+            **({"provider_binding": provider_binding} if provider_binding is not None else {}),
         )
+
+    async def query_for_worker_probe(
+        self,
+        prompt: str,
+        *,
+        model: str,
+        cwd: str,
+        env: dict[str, str],
+        provider_binding: SubscriptionBinding | None = None,
+    ) -> AsyncIterator[Event]:
+        """Run a restricted probe through its first successful response."""
+        from workflow_controller.session.events import EventType
+
+        async for event in self.query(
+            prompt,
+            model=model,
+            cwd=cwd,
+            max_turns=1,
+            allowed_tools=["Read"],
+            disallowed_tools=list(READ_ONLY_BASE_DISALLOWED_TOOLS),
+            permission_mode="",
+            env=env,
+            **({"provider_binding": provider_binding} if provider_binding is not None else {}),
+        ):
+            yield event
+            if event.event_type == EventType.ASSISTANT_MESSAGE or (
+                event.event_type == EventType.STEP_FINISH and not event.data.get("is_error")
+            ):
+                return
 
     @abstractmethod
     async def stop(self) -> None:
@@ -137,3 +277,15 @@ class Driver(ABC):
         hook_server_port: int,
     ) -> None:
         """Prepare runtime-local hook configuration before activation."""
+
+    async def prepare_execution(
+        self,
+        project_dir: Path | None,
+        *,
+        provider_binding: SubscriptionBinding | None,
+        env: dict[str, str],
+        hooks: DriverHooks | None,
+    ) -> None:
+        """Prepare runtime prerequisites before activation or a standalone query."""
+        if provider_binding is not None and not self._supports_subscription_binding:
+            raise ValueError("This driver does not support subscription bindings")

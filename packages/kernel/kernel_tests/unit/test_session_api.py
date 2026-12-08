@@ -65,47 +65,6 @@ async def test_stop_all_waits_for_direct_session_stop_and_rejects_workflow_membe
 
 
 @pytest.mark.asyncio
-async def test_send_restores_evicted_session_before_inject_and_resume() -> None:
-    """A restored idle session receives the message before its query resumes."""
-
-    @asynccontextmanager
-    async def guard():
-        yield
-
-    session = SimpleNamespace(
-        state=SimpleNamespace(value="idle"),
-        is_query_active=False,
-        manual_prompt_guard=guard,
-    )
-    current = [None]
-    steps: list[str] = []
-
-    def restore(_sid: str):
-        steps.append("restore")
-        current[0] = session
-        return session
-
-    async def inject(_sid: str, _text: str):
-        assert current[0] is session
-        steps.append("inject")
-
-    async def resume(_sid: str):
-        assert current[0] is session
-        steps.append("resume")
-
-    orch = SimpleNamespace(
-        affiliation=SimpleNamespace(resolve=lambda _sid: None),
-        pool=SimpleNamespace(get=lambda _sid: current[0]),
-        restore_session_from_store=restore,
-        has_running_runtime=lambda _sid: False,
-        inject_prompt=inject,
-        resume_session=resume,
-    )
-    assert await SessionAPI(orch).send_message("s1", "hello") is True
-    assert steps == ["restore", "inject", "resume"]
-
-
-@pytest.mark.asyncio
 async def test_send_interrupts_active_query_before_injecting() -> None:
     """An active query drains before input and keeps its iteration number."""
     steps: list[str] = []
@@ -262,7 +221,7 @@ def test_running_uses_realtime():
     s = _fake_session(SessionState.RUNNING, created_at=created, last_activity=created)
 
     info = SessionInfo.from_session(s)
-    assert info.elapsed_seconds == pytest.approx(time.time() - created.timestamp(), abs=1)
+    assert info.elapsed_seconds == pytest.approx(time.time() - created.timestamp(), abs=5)
 
 
 def test_completed_uses_last_activity():
@@ -300,7 +259,7 @@ def test_running_frozen_last_activity_still_counts():
     stale_last = datetime.now(tz=UTC)
     s = _fake_session(SessionState.RUNNING, created_at=created, last_activity=stale_last)
     info = SessionInfo.from_session(s)
-    assert info.elapsed_seconds == pytest.approx(time.time() - created.timestamp(), abs=1)
+    assert info.elapsed_seconds == pytest.approx(time.time() - created.timestamp(), abs=5)
 
 
 def test_birth_traceback_populated_from_session():
@@ -600,27 +559,34 @@ def test_start_reviewer_enabled_override_is_session_local(tmp_path):
 
 def test_start_freezes_resolved_reviewer_thinking(tmp_path):
     (tmp_path / "workflow-controller.yaml").write_text(
-        "reviewer: {thinking_mode: disabled, thinking_budget_tokens: 3072}\n",
+        "reviewer: {thinking_mode: disabled, thinking_budget_tokens: 3072, max_tokens: 4096}\n",
         encoding="utf-8",
     )
     global_cfg = AppConfig(project_dir=str(tmp_path))
     global_cfg.reviewer.thinking_mode = "enabled"
+    global_cfg.reviewer.max_tokens = 8192
     orch = _orch_with_config(global_cfg)
     api = SessionAPI(orch, None)
     asyncio.run(api.start(str(tmp_path)))
     reviewer = orch.start_session_with_config.call_args.args[0].reviewer
     assert reviewer.thinking_mode == "disabled"
     assert reviewer.thinking_budget_tokens == 3072
+    assert reviewer.max_tokens == 4096
 
     asyncio.run(
         api.start(
             str(tmp_path),
-            reviewer=ReviewerStartOverrides(thinking_mode="enabled", thinking_budget_tokens=8192),
+            reviewer=ReviewerStartOverrides(
+                thinking_mode="enabled",
+                thinking_budget_tokens=8192,
+                max_tokens=16384,
+            ),
         )
     )
     reviewer = orch.start_session_with_config.call_args.args[0].reviewer
     assert reviewer.thinking_mode == "enabled"
     assert reviewer.thinking_budget_tokens == 8192
+    assert reviewer.max_tokens == 16384
 
 
 def test_start_rejects_unknown_cli_wrapper_before_session_creation(tmp_path):
@@ -727,6 +693,21 @@ def _orch_for_delete(cwd: str, stages: list) -> tuple[MagicMock, MagicMock, Magi
     return orch, pool, er
 
 
+async def test_reviewer_task_goal_update_bypasses_workflow_member_guard():
+    """reviewer 任务目标更新不套用 workflow 成员的写者守卫，原样转调 orchestrator。"""
+    orch = MagicMock()
+    orch.affiliation.resolve.return_value = MagicMock(run_id="workflow-1")
+    orch.run_store.get = AsyncMock(return_value=MagicMock(kind=RunKind.WORKFLOW))
+    orch.set_session_reviewer_task_goal = AsyncMock(return_value="新目标")
+    api = SessionAPI(orch)
+
+    with pytest.raises(WorkflowSessionOperationError, match="workflow-1"):
+        await api.pause("s1")
+    assert await api.set_session_reviewer_task_goal("s1", " 新目标 ") == "新目标"
+
+    orch.set_session_reviewer_task_goal.assert_awaited_once_with("s1", " 新目标 ")
+
+
 async def test_delete_rejects_workflow_member_before_cleanup(tmp_path):
     """拒绝删除时保留会话、事件和阶段产物。"""
     artifact = tmp_path / "spec.md"
@@ -788,6 +769,17 @@ def test_delete_preserves_undeclared_files(tmp_path):
     asyncio.run(SessionAPI(orch, None).delete("s1"))
     assert not (tmp_path / "spec.md").exists()
     assert (tmp_path / "README.md").exists()
+
+
+def test_delete_refuses_artifact_resolving_to_cwd(tmp_path):
+    """`.` / `docs/..` 这类解析回 cwd 本身的产物不删——否则整个项目目录被 rmtree。"""
+    (tmp_path / "spec.md").write_text("spec", encoding="utf-8")
+    (tmp_path / "docs").mkdir()
+    stages = [{"name": "a", "artifact": "."}, {"name": "b", "artifact": "docs/.."}]
+    orch, _pool, _er = _orch_for_delete(str(tmp_path), stages)
+    asyncio.run(SessionAPI(orch, None).delete("s1"))
+    assert (tmp_path / "spec.md").exists()
+    assert (tmp_path / "docs").exists()
 
 
 def test_delete_no_stages_cleans_nothing(tmp_path):

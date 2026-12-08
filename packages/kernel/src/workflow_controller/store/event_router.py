@@ -46,6 +46,8 @@ logger = logging.getLogger(__name__)
 # SSE 全局通道单拍推送 run 键事件的行数上限：突发输出分多拍推送，单拍内存/序列化有界，
 # 游标只推进到已读的最大 id，余量交下一拍补齐（与前端 cursor 分页语义对齐）
 _RUN_EVENTS_PUSH_LIMIT = 500
+# 会话键事件增量读的同一上界：重连回放不把游标之后的全部事件一次读入内存
+_EVENTS_PUSH_LIMIT = 500
 
 
 def _decode_cursor(cursor: str) -> int:
@@ -225,8 +227,11 @@ class EventStoreRouter:
         self,
         cursor: str,
         session_id: str = "",
+        limit: int | None = None,
     ) -> tuple[str, list[Event]]:
-        new_max, events = self._store().get_events_since_sync(_decode_cursor(cursor))
+        """``id > cursor`` 增量读：limit 省略取单拍上界、非正 = 不限；返回批内最大 ``id`` 作下一游标。"""
+        batch = _EVENTS_PUSH_LIMIT if limit is None else limit
+        new_max, events = self._store().get_events_since_sync(_decode_cursor(cursor), limit=batch)
         if session_id:
             events = [e for e in events if e.session_id == session_id]
         return str(new_max), events
@@ -236,9 +241,6 @@ class EventStoreRouter:
         events = self._store().get_events_since_ts(ts, session_id=session_id)
         new_ts = max((e.timestamp.isoformat() for e in events), default=ts)
         return new_ts, events
-
-    def get_all_events_sync(self) -> list[Event]:
-        return self._store().get_all_events_sync()
 
     def get_usage_events_sync(self) -> list[Event]:
         return self._store().get_usage_events_sync()
@@ -250,9 +252,8 @@ class EventStoreRouter:
         return self._store().get_latest_session_outcome_sync(session_id)
 
     def get_recent(self, limit: int = 50) -> list[Event]:
-        """最近 N 条（按 id 升序返回，取尾部 limit）。"""
-        events = self.get_all_events_sync()
-        return events[-limit:] if limit > 0 else events
+        """最近 N 条（按 id 升序返回，取尾部 limit）；limit 非正返回空。"""
+        return self._store().get_recent_sync(limit)
 
     async def store_session(self, session_id: str, **kwargs: Any) -> None:
         fields = dict(kwargs)

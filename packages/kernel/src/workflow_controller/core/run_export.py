@@ -290,7 +290,7 @@ class RunExportService:
 
         progress_cb(done, total)：逐会话单元生产进度回调（后台导出线程
         逐条上报，供前端进度条轮询）。done/total 均按 session 单元计数。
-        archive_name：zip 文件名（相对 export/ 目录）；缺省按 run 固定命名
+        archive_name：zip 文件名（只取 basename，落点限定在 export/ 目录内）；缺省按 run 固定命名
         ``{run_id}-bundle.zip``。后台异步导出按任务传入唯一名，使每次导出的
         zip 归属独立，下载字节与统计头不会串到同 run 的更新导出。
         """
@@ -680,7 +680,9 @@ class RunExportService:
         """目录包发布后写 zip；失败抛 503 约定错误（目录包不回滚）。"""
         if not archive:
             return None
-        archive_path = export_root / (archive_name or f"{run_id}-bundle.zip")
+        # 只取文件名：绝对路径会覆盖前缀、`../` 会写出 export 目录
+        name = posixpath.basename(archive_name.strip()) if archive_name else ""
+        archive_path = export_root / ("" if name in (".", "..") else name or f"{run_id}-bundle.zip")
         try:
             await asyncio.to_thread(write_bundle_zip, bundle_dir, archive_path)
         except OSError as e:

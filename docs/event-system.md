@@ -54,7 +54,7 @@ class Event:
 | | `"gate_question"` | opencode per-query MCP gate 触发的问答 | orchestrator（`_resolve_gate_question`） | reviewer 拦截器（auto→reviewer AUQ / manual→人工队列），inline 返回 InterceptResult |
 | | `"session_complete"` | session loop 跑完（`loop_status=no`+完成 stop_reason）| orchestrator（loop 回调）| 插件 `bus.observe("session_complete", ...)`（fire-and-forget，终态快照/清理）|
 | | `"session_delete"` | session 被删除（核心表清完之后）| orchestrator（`SessionAPI.delete`）| 插件 `bus.intercept("session_delete", ...)`（**inline 拦截器**，sync 清理如 rmtree fork_root）|
-| **系统日志** | `LOG_AUTO` | orchestrator 自动审计（session 启停、hook 决策）| orchestrator | 前端展示 |
+| **系统日志** | `LOG_AUTO` | orchestrator 自动审计（session 启停、hook 决策、reviewer 目标更新）| orchestrator | 前端展示 |
 | | `LOG_QUERY` | loop prompt 渲染 | loop engine | 前端展示 |
 | | `LOG_EVAL` | evaluator 结果 | loop engine | 前端展示 |
 | | `LOG_LOOP` | loop 决策（stop/block/continue）| loop engine（10 处）| 前端展示 |
@@ -322,10 +322,10 @@ CREATE TABLE IF NOT EXISTS events (
 
 `src/workflow_controller/api/event_api.py:38`
 
-纯代理 EventStoreRouter，提供两个方法供 SSE 和 Web API（控制台侧）调用：
+纯代理 EventStoreRouter，提供两个方法供 SSE 和内核 HTTP API（`api/http/routes`）调用：
 
 - `get_since(last_ts, session_id="")` → `(new_ts, list[EventInfo])`：timestamp 高水位增量查询
-- `get_recent(limit=50)` → `list[EventInfo]`：跨库最近 N 条
+- `get_recent(limit=50)` → `list[EventInfo]`：跨库最近 N 条（SQL `ORDER BY id DESC LIMIT` 取尾部后反转，不读全表）
 
 `EventInfo`（event_api.py:15）是 Event 的扁平化 dataclass，`event_type` 是字符串（非 enum），`rowid` 字段保留但始终为 0（多 db 路由后无意义）。
 
@@ -411,6 +411,7 @@ opencode 的 task 工具在一个已完成 tool_use 事件里（call + result �
 | subagent progress | `SUBAGENT_PROGRESS` | 889 |
 | subagent stop | `SUBAGENT_STOP` | 917 |
 | hook 决策审计 | `LOG_AUTO` | 1865（11 个调用点）|
+| reviewer 任务目标更新 | `LOG_AUTO`（`action=reviewer_task_goal_updated`，记新值与发生变化那一处的旧值；时间线不展示）| 1048 |
 
 `SubagentTracker.on_start` / `on_progress` / `on_stop` 是 driver hooks 的接收端——driver（opencode 或 claude_sdk/cli）通过 `DriverHooks` 回调这些方法，它们再 `bus.emit` 发对应类型的 SUBAGENT_* 事件。
 
@@ -436,7 +437,7 @@ opencode 的 task 工具在一个已完成 tool_use 事件里（call + result �
 
 ### 5.3 SSE 推送
 
-`web/routes/sse_routes.py`（控制台侧）
+`src/workflow_controller/api/http/routes/sse_routes.py`（内核 HTTP 表现层；`workflow-controller serve` 与控制台 `web` 共用同一实现）
 
 SSE 不走 EventBus 观察者，而是 250ms 轮询 `api.event.get_since(last_event_ts)`：
 
@@ -502,7 +503,27 @@ SSE event_stream (sse_routes.py:48)
   → VirtualLog / SessionDetailView / WatchdogAlerts 渲染
 ```
 
-## 7. 已知问题与注意事项
+## 7. Run 平面事件（`run_events`）
+
+run 平面的事件不走 session 事件总线，写守护进程级单库里的 `run_events` 表（RunStore 管理 schema），按 run 聚合，经内核 HTTP `GET /api/v1/runs/{id}/events?cursor=&limit=` 增量读取（应答 `{events, next_cursor, limit}`，游标翻页；run 键事件与 run 名下成员会话的事件两表合并有序）。两类来源：
+
+- **驱动发出**：驱动的 `EmitEvent(event_type, data)` 动作由 RunHost 的 `emit_run_event` 落表。
+- **协调器发出**：工作区动作的故障与预检结果尽力落表（`_emit_run_event_best_effort`，落表失败只记日志，不影响动作回执）。
+
+| 事件 | 时机 | 数据要点 |
+|---|---|---|
+| `node_history` | 节点每次相位变化（`running` / `passed` / `failed` / `stopped`） | `graph_id`、`node_id`、`attempt`、`status`、`gen`、`started_at` / `finished_at`、执行会话与验收字段；`running` 且工作区已建区时带 `checkpoint: {kind: "git", ref, commit}`（本次尝试的 `scope_start` 检查点引用，可直接作回滚请求的 `checkpoint_id`） |
+| `node_state`、`graph_started` / `graph_paused` / `graph_resumed` / `graph_failed` 等按图状态命名的事件 | 节点与图状态变化 | `graph_id`、`node_id` + `status`；`graph_failed` 带失败节点列表 |
+| `projection_updated` | 驱动投影有变更 | 通知消费方重新读取 `GET /api/v1/runs/{id}/state` |
+| `node_rollback` / `nodes_rollback` | 回滚链落账 | 实际重置集 `reset`、`discarded`、`restored`、`new_gen`、`new_root_epoch`、`reason`；批量事件另带 `targets`、`merged_from`、`line_retracted_to`、`preserved` |
+| `definition_reloaded` | 暂停态重载工作流定义成功 | `workflow`、`added_nodes`、`yaml_path` |
+| `fault.workspace_conflict` | 节点集成冲突 | `scope_id`、`parent_scope_id`、`conflict_paths`、`base_commit`、`writer_head`、`parent_head` |
+| `fault.scope_quiesce_failed` | 工作区闸门未能静止、操作未执行 | `action`、`error` |
+| `workspace.claim_rejected` | `claims.enforce` 开启时节点建区被拒 | `scope_key`、`claims`、`conflicts[{holder_scope_id, claims}]` |
+
+`fault.*` 是 watchdog 的开放词表前缀（`watchdog/fault.py`）。上表两个 run 平面故障事件的产生源是协调器的工作区桥，不经检测规则，payload 是领域事实而非 `Alert` 序列化；外部适配器把它们与超时信号同级当作停止信号消费。`graph_paused` 与图终态事件在场是适配器自算节点累计超时的前提（暂停不计时）。
+
+## 8. 已知问题与注意事项
 
 1. **EventBus 无 unsubscribe**：`observe`/`intercept` 只 append，无移除 API。插件卸载后回调留在列表里，但回调内部检查 `_orchestrator is None` 后早返回，不会崩溃。
 2. **观察者串行阻塞**：`_process_observers` 单 task，同 type 观察者按注册顺序串行 await，一个慢观察者会阻塞后续事件（含其他观察者的事件）。watchdog/breather 的 `on_event` 都是纯内存操作，不会慢；自定义插件需注意。拦截器通道 inline 阻塞调用方，但控制事件频率低、链短。

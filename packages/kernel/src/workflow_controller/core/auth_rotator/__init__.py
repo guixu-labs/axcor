@@ -26,7 +26,6 @@ __all__ = [
     "KeyStatus",
     "ProviderValidation",
     "ValidationStatus",
-    "build_default_rotator",
     "default_config_dir",
 ]
 
@@ -40,7 +39,7 @@ import tempfile
 import time
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import TYPE_CHECKING, Any
 
 from workflow_controller.core.auth_rotator.persistence import (
     MAX_PERSISTED_ERROR_CHARS,
@@ -53,6 +52,12 @@ from workflow_controller.core.auth_rotator.persistence import (
     KeyStatus,
     ProviderValidation,
     ValidationStatus,
+    key_fingerprint,
+)
+from workflow_controller.driver.protocol import SubscriptionBinding
+from workflow_controller.driver.provider_env_builder import (
+    ProviderSettings,
+    filter_driver_env,
 )
 
 logger = logging.getLogger(__name__)
@@ -60,15 +65,6 @@ logger = logging.getLogger(__name__)
 _RESET_BUFFER_SECONDS: float = 60.0
 _INVALID_VALIDATION_RETRY_SECONDS: float = 60.0
 _PROBE_KIND_TTL_SECONDS: float = 300.0
-# 已知模型的 opencode context/output 上限（models.dev 官方值）。注入 opencode
-# provider 定义时写入 model.limit —— opencode 的自动 compaction（compaction.auto）
-# 以 model.limit.context 判断上下文是否溢出，limit.context 缺省/为 0 时其触发
-# 判断被短路、永不 compact（会话 token 只增不减）。未列出的模型不注入 limit，
-# 避免编造未知窗口，保持既往行为。
-_KNOWN_MODEL_LIMITS: dict[str, dict[str, int]] = {
-    "deepseek-v4-pro": {"context": 1048576, "output": 16384},
-}
-
 if TYPE_CHECKING:
     from collections.abc import Callable
 
@@ -99,6 +95,9 @@ class AuthRotator:
         self._state_store = AuthStateStore(state_path)
         self._key_store = APIKeyStore(env_path)
         self._config_dir = state_path.parent
+        self._subscription_home = (
+            Path(os.environ.get("CODEX_HOME") or "~/.codex").expanduser().absolute()
+        )
 
         self._quota_warning_callbacks: list[Callable[..., None]] = []
         self._loop_engine_hook: Callable[[], None] | None = None
@@ -133,47 +132,6 @@ class AuthRotator:
     # --- Public API --------------------------------------------------------
 
     @staticmethod
-    def _inject_opencode_provider(
-        out: dict[str, str],
-        provider: AuthProvider,
-        base_url: str,
-        npm: str,
-        model: str,
-    ) -> str:
-        """把池条目序列化为 opencode provider 定义，并入 OPENCODE_CONFIG_CONTENT。
-
-        model 为已解析的 effective model（provider.model 或 settings.default_model
-        回退），不是 provider.model 本身。已有 OPENCODE_CONFIG_CONTENT（driver 的
-        build_config_content 也会再合并一次）按 JSON object 合并注入；provider 名
-        取 model 的 provider 前缀（volc-gateway/glm-5.2 → volc-gateway），裸 model
-        名用 workflow-controller-pool。npm（协议包）由调用方给事实值（探测写回或显式配置），
-        本方法不猜。返回注入后的 opencode 路由名（prov/model）：裸 model 合成
-        workflow-controller-pool 时与传入 model 不同，调用方需把 -m/ANTHROPIC_MODEL 切到该
-        路由，否则 opencode 会回落到默认 provider。
-        """
-        prov_name = model.split("/", 1)[0] if "/" in model else "workflow-controller-pool"
-        model_name = model.split("/", 1)[1] if "/" in model else model
-        model_def: dict[str, Any] = {"name": model_name}
-        limit = _KNOWN_MODEL_LIMITS.get(model_name)
-        if limit is not None:
-            model_def["limit"] = limit
-        prov_def: dict[str, Any] = {
-            "npm": npm,
-            "options": {"baseURL": base_url, "apiKey": provider.key},
-            "models": {model_name: model_def},
-        }
-        try:
-            existing = json.loads(out.get("OPENCODE_CONFIG_CONTENT", "") or "{}")
-            if not isinstance(existing, dict):
-                existing = {}
-        except ValueError:
-            existing = {}
-        existing.setdefault("provider", {})
-        existing["provider"][prov_name] = prov_def
-        out["OPENCODE_CONFIG_CONTENT"] = json.dumps(existing, ensure_ascii=False)
-        return f"{prov_name}/{model_name}"
-
-    @staticmethod
     def _validation_cache_fresh(validation: ProviderValidation) -> bool:
         if validation.status == ValidationStatus.VALID:
             return True
@@ -205,7 +163,7 @@ class AuthRotator:
 
         known_errors = {
             ANTHROPIC_MESSAGES_FORMAT_ERROR,
-            "thinking output reached max_tokens",
+            "output reached max_tokens",
             "thinking response has no text block",
             "response has no text content",
             "reviewer response has no text content",
@@ -301,9 +259,14 @@ class AuthRotator:
     def get_provider_count(self) -> int:
         return len(self._providers)
 
-    def get_available_count(self) -> int:
-        """Count available providers."""
-        return sum(1 for p in self._providers if p.status in (KeyStatus.UNUSED, KeyStatus.ACTIVE))
+    def get_available_count(self, *, provider_type: str | None = None) -> int:
+        """Count available providers, optionally restricted to an authentication type."""
+        return sum(
+            1
+            for p in self._providers
+            if (provider_type is None or p.provider_type.value == provider_type)
+            and p.status in (KeyStatus.UNUSED, KeyStatus.ACTIVE)
+        )
 
     def get_exhausted_count(self) -> int:
         return sum(
@@ -346,7 +309,8 @@ class AuthRotator:
             "provider_count": len(self._providers),
             "available_count": self.get_available_count(),
             "exhausted_count": self.get_exhausted_count(),
-            "has_api_key": self.has_available_provider(),
+            "has_api_key": self.get_available_count(provider_type=AuthProviderType.API_KEY.value)
+            > 0,
             "auth_ok": self._last_auth_check_ok,
             "auth_error": self._last_auth_check_error,
             "oauth_ok": self._last_oauth_ok,
@@ -362,7 +326,28 @@ class AuthRotator:
         """Build env with an explicitly bound provider or the UI default."""
         out = dict(base)
         provider = self.get_provider(provider_index)
+        if provider.provider_type == AuthProviderType.CHATGPT_SUBSCRIPTION and (
+            provider_index is None or not 0 <= provider_index < len(self._providers)
+        ):
+            return out
         return self._build_api_env(out, provider)
+
+    def resolve_provider_binding(
+        self, provider_index: int | None, *, recorded_home: str | None = None
+    ) -> SubscriptionBinding | None:
+        """Resolve a typed subscription binding only for an explicitly selected slot."""
+        if provider_index is None or not 0 <= provider_index < len(self._providers):
+            return None
+        binding = self._build_subscription_binding(self._providers[provider_index])
+        if binding is not None and recorded_home:
+            return SubscriptionBinding(Path(recorded_home))
+        return binding
+
+    def _build_subscription_binding(self, provider: AuthProvider) -> SubscriptionBinding | None:
+        """Construct the local login binding used by queries and candidate probes."""
+        if provider.provider_type == AuthProviderType.CHATGPT_SUBSCRIPTION:
+            return SubscriptionBinding(self._subscription_home)
+        return None
 
     def get_provider(self, provider_index: int | None = None) -> AuthProvider:
         if provider_index is not None and 0 <= provider_index < len(self._providers):
@@ -414,7 +399,9 @@ class AuthRotator:
             (
                 idx
                 for idx, candidate in enumerate(self._providers)
-                if idx != provider_index and self._provider_usable(candidate, runtime, capability)
+                if idx != provider_index
+                and candidate.provider_type == provider.provider_type
+                and self._provider_usable(candidate, runtime, capability)
             ),
             None,
         )
@@ -453,20 +440,15 @@ class AuthRotator:
         provider_index: int,
         runtime: str | None = None,
         capability: str = "worker",
+        *,
+        recorded_home: str | None = None,
     ) -> int | None:
         """Return the binding when usable, otherwise select an available replacement."""
         if 0 <= provider_index < len(self._providers):
             provider = self._providers[provider_index]
-            if self._provider_usable(provider, runtime, capability):
+            if self._provider_usable(provider, runtime, capability, recorded_home=recorded_home):
                 return provider_index
-        replacement = next(
-            (
-                idx
-                for idx, candidate in enumerate(self._providers)
-                if self._provider_usable(candidate, runtime, capability)
-            ),
-            None,
-        )
+        replacement = self.find_alternative_provider(provider_index, runtime, capability)
         if replacement is not None and self._active_index == provider_index:
             self._set_active(replacement)
         return replacement
@@ -477,12 +459,19 @@ class AuthRotator:
         runtime: str | None = None,
         capability: str = "worker",
     ) -> int | None:
-        """Find another usable provider without changing global defaults or status."""
+        """Find another usable provider in the same authentication mode."""
+        provider_type = (
+            self._providers[provider_index].provider_type
+            if 0 <= provider_index < len(self._providers)
+            else AuthProviderType.API_KEY
+        )
         return next(
             (
                 idx
                 for idx, candidate in enumerate(self._providers)
-                if idx != provider_index and self._provider_usable(candidate, runtime, capability)
+                if idx != provider_index
+                and candidate.provider_type == provider_type
+                and self._provider_usable(candidate, runtime, capability)
             ),
             None,
         )
@@ -504,20 +493,18 @@ class AuthRotator:
         OPENCODE_CONFIG_CONTENT 与 Codex 的 model_catalog_path 是内部 provider
         字段而非进程环境变量，也经此透传；对应 driver 负责消费并在 spawn 前剥离。
         """
-        provider_base = {key: value for key, value in base.items() if key != "model_catalog_path"}
-        full = self.build_env(provider_base, provider_index)
-        sdk_env = {}
-        for k in (
-            "ANTHROPIC_AUTH_TOKEN",
-            "ANTHROPIC_API_KEY",
-            "ANTHROPIC_BASE_URL",
-            "ANTHROPIC_MODEL",
-            "OPENCODE_CONFIG_CONTENT",
-            "model_catalog_path",
+        base_env = {key: value for key, value in base.items() if key != "model_catalog_path"}
+        merged_env = self.build_env(base_env, provider_index)
+        return filter_driver_env(merged_env)
+
+    def provider_settings(self, provider_index: int | None = None) -> ProviderSettings | None:
+        """Supply the bound provider and defaults without selecting a driver."""
+        provider = self.get_provider(provider_index)
+        if provider.provider_type == AuthProviderType.CHATGPT_SUBSCRIPTION and (
+            provider_index is None or not 0 <= provider_index < len(self._providers)
         ):
-            if full.get(k):
-                sdk_env[k] = str(full[k])
-        return sdk_env
+            return None
+        return self._snapshot_provider_settings(provider)
 
     async def probe_provider_kind(
         self,
@@ -587,6 +574,12 @@ class AuthRotator:
         # boot-time global when absent (legacy entries / env-only setups).
         effective_runtime = provider.runtime or runtime or self._runtime
 
+        if provider.provider_type == AuthProviderType.CHATGPT_SUBSCRIPTION:
+            result = await self.validate_provider(self._active_index, force=True)
+            self._last_auth_check_ok = bool(result["success"])
+            self._last_auth_check_error = result.get("error") or ""
+            return self._last_auth_check_ok, self._last_auth_check_error or None
+
         await self._check_auth_api_key(provider, settings, effective_runtime)
 
         # --- test OAuth (CLI only) ---
@@ -645,6 +638,7 @@ class AuthRotator:
         cwd: str | None = None,
         provider_kind: str | None = None,
         model_catalog_path: str | None = None,
+        provider_type: str | None = None,
     ) -> dict[str, Any]:
         """Validate the two execution paths used by workers and reviewers."""
         from workflow_controller.driver.factory import resolve_runtime
@@ -656,8 +650,38 @@ class AuthRotator:
         # 回落默认 provider）。
         effective_runtime = resolve_runtime(runtime, default=self._runtime)
         provider = _candidate_provider(
-            key, model, base_url, effective_runtime, provider_kind, model_catalog_path
+            key,
+            model,
+            base_url,
+            effective_runtime,
+            provider_kind,
+            model_catalog_path,
+            provider_type=AuthProviderType(provider_type or AuthProviderType.API_KEY.value),
         )
+        if provider.provider_type == AuthProviderType.CHATGPT_SUBSCRIPTION:
+            from workflow_controller.core.auth_rotator.key_store import parse_key_entry
+
+            parse_key_entry(
+                {
+                    "type": provider.provider_type.value,
+                    "runtime": runtime or "",
+                    "model": model,
+                    "key": key,
+                    "base_url": base_url,
+                    "provider_kind": provider_kind or "",
+                    "model_catalog_path": model_catalog_path or "",
+                }
+            )
+            if effective_runtime != "codex_cli":
+                raise ValueError("chatgpt_subscription requires effective runtime codex_cli")
+            return await self._probe_validations(
+                provider,
+                runtime=effective_runtime,
+                catalog_status=None,
+                catalog_name=None,
+                force=force,
+                cwd=cwd,
+            )
         # opencode 运行时先实测端点协议（OpenAI 兼容 vs Anthropic），写回
         # provider_kind——注入只信这个事实，不做 URL 猜测。探测失败不拦
         # 整体验证（端点可能只支持其中一种协议而模型探测走另一路），
@@ -711,9 +735,14 @@ class AuthRotator:
         fingerprint = self._provider_fingerprint(provider)
         cached_current = (
             provider.worker_validation.fingerprint == fingerprint
-            and provider.reviewer_validation.fingerprint == fingerprint
             and self._validation_cache_fresh(provider.worker_validation)
-            and self._validation_cache_fresh(provider.reviewer_validation)
+            and (
+                provider.provider_type == AuthProviderType.CHATGPT_SUBSCRIPTION
+                or (
+                    provider.reviewer_validation.fingerprint == fingerprint
+                    and self._validation_cache_fresh(provider.reviewer_validation)
+                )
+            )
         )
         if cached_current and not force:
             return self._validation_payload(provider, fingerprint)
@@ -727,7 +756,14 @@ class AuthRotator:
             cwd=cwd,
             provider_kind=entry_kind,
             model_catalog_path=provider.model_catalog_path,
+            provider_type=provider.provider_type.value,
         )
+        if not (
+            0 <= provider_index < len(self._providers)
+            and self._providers[provider_index] is provider
+            and self._provider_fingerprint(provider) == fingerprint
+        ):
+            raise ValueError(f"provider {provider_index} changed during validation")
         # 探测写回持久化 provider：本次 worker 验证依赖的临时 kind 必须落到
         # provider 上，否则后续 opencode session 的注入会因无 kind 被跳过；
         # kind 只对该次验证解析的 effective URL 有效，一并记录。入参无 kind
@@ -746,20 +782,47 @@ class AuthRotator:
         *,
         runtime: str | None = None,
         cwd: str | None = None,
+        provider_binding: SubscriptionBinding | None = None,
     ) -> None:
         provider = self.get_provider(provider_index)
+        if (
+            capability != "worker"
+            and provider.provider_type == AuthProviderType.CHATGPT_SUBSCRIPTION
+        ):
+            raise ValueError("chatgpt_subscription supports Codex workers only")
         if capability == "worker" and runtime and (provider.runtime or self._runtime) != runtime:
             raise ValueError(
                 f"provider {provider_index} is bound to {provider.runtime or self._runtime}, not {runtime}"
             )
-        result = await self.validate_provider(provider_index, cwd=cwd)
-        validation = result["worker" if capability == "worker" else "reviewer"]
+        default_binding = self.resolve_provider_binding(provider_index)
+        if provider_binding is not None and provider_binding != default_binding:
+            if default_binding is None:
+                raise ValueError(
+                    "Codex session belongs to a different authentication configuration"
+                )
+            # A probe for a recorded home must not update the default home's validation.
+            fingerprint = self._provider_fingerprint(provider, provider_binding=provider_binding)
+            probe = await self._probe_worker(provider, cwd=cwd, provider_binding=provider_binding)
+            if self.resolve_provider_binding(provider_index) != default_binding or (
+                self.get_provider(provider_index) is not provider
+                or self._provider_fingerprint(provider, provider_binding=provider_binding)
+                != fingerprint
+            ):
+                raise ValueError(f"provider {provider_index} changed during validation")
+            validation = probe.to_dict()
+        else:
+            result = await self.validate_provider(provider_index, cwd=cwd)
+            validation = result["worker" if capability == "worker" else "reviewer"]
         if validation.get("status") != ValidationStatus.VALID.value:
             error = validation.get("error") or f"{capability} validation failed"
             raise ValueError(f"provider {provider_index} {capability} validation failed: {error}")
 
     async def set_keys_validated(self, keys: list[dict[str, str]]) -> None:
         """Validate entries independently before replacing settings.conf."""
+        from workflow_controller.core.auth_rotator.key_store import parse_keys
+        from workflow_controller.core.auth_rotator.settings import normalize_keys
+
+        parse_keys(normalize_keys(keys))
         validated: list[dict[str, Any]] = []
         normalized: list[dict[str, str]] = []
         kind_sources: list[str | None] = []
@@ -776,27 +839,9 @@ class AuthRotator:
             existing, kind_source, fingerprint = self._entry_kind_context(
                 candidate, entry, used_existing, seen_fingerprints
             )
-            custom_name = entry["custom_name"]
-            if custom_name:
-                if custom_name in claimed_custom_names:
-                    raise ValueError(f"自定义名重复：{custom_name}")
-            else:
-                # 整池提交：已有条目优先继承旧名（旧客户端未回传时不重测不重名）；
-                # 新条目模型名未被任何自定义名占用即自动命名，否则要求手动输入。
-                # 模型是可选字段：空模型以条目序号命名，不强制手动输入。
-                inherited = (existing.custom_name or "").strip() if existing else ""
-                model_name = entry["model"].strip()
-                auto_name = model_name or f"provider-{position + 1}"
-                if inherited and inherited not in claimed_custom_names:
-                    custom_name = inherited
-                elif auto_name not in claimed_custom_names:
-                    custom_name = auto_name
-                elif model_name:
-                    raise ValueError(f"模型名 {auto_name} 已被自定义名占用，请输入自定义名")
-                else:
-                    raise ValueError(f"自动命名 {auto_name} 已被占用，请输入自定义名")
-            claimed_custom_names.add(custom_name)
-            entry["custom_name"] = custom_name
+            entry["custom_name"] = _resolve_custom_name(
+                existing, entry, position, claimed_custom_names
+            )
             if existing is not None and _existing_validations_match(existing, fingerprint):
                 result = self._validation_payload(existing, fingerprint)
             else:
@@ -807,29 +852,12 @@ class AuthRotator:
                     entry["runtime"],
                     provider_kind=candidate.provider_kind,
                     model_catalog_path=candidate.model_catalog_path,
+                    provider_type=entry.get("type"),
                 )
             if result.get("provider_kind") and kind_source is None:
                 # 候选验证时无 kind，结果里的 kind 是本次实测探测所得
                 kind_source = "probe"
-            if not result.get("success"):
-                error = (
-                    result["worker"].get("error")
-                    or result["reviewer"].get("error")
-                    or "no usable worker or reviewer capability"
-                )
-                if existing is None:
-                    raise ValueError(f"provider validation failed: {error}")
-                logger.warning(
-                    "existing provider %s validation failed (saved state): %s",
-                    entry["model"] or "provider",
-                    error,
-                )
-            elif result["worker"].get("status") != ValidationStatus.VALID.value:
-                logger.warning(
-                    "provider %s worker validation failed (saved reviewer-only): %s",
-                    entry["model"] or "provider",
-                    result.get("error") or "unknown error",
-                )
+            _report_validation_outcome(result, existing, entry)
             validated.append(result)
             kind_sources.append(kind_source)
             normalized.append({k: v for k, v in entry.items() if v})
@@ -872,7 +900,7 @@ class AuthRotator:
             return False
         current = self._active_index
         for i, p in enumerate(self._providers):
-            if i == current:
+            if i == current or p.provider_type != self._active_provider.provider_type:
                 continue
             if p.status in (KeyStatus.UNUSED, KeyStatus.ACTIVE):
                 self._set_active(i)
@@ -901,8 +929,12 @@ class AuthRotator:
         from workflow_controller.core.auth_rotator.key_store import parse_keys
         from workflow_controller.core.auth_rotator.settings import GlobalSettings
 
-        settings = GlobalSettings.load(self._config_dir / "settings.conf")
-        parsed = parse_keys(settings.api_keys)
+        settings_path = self._config_dir / "settings.conf"
+        settings = GlobalSettings.load(settings_path)
+        try:
+            parsed = parse_keys(settings.api_keys)
+        except ValueError as exc:
+            raise ValueError(f"invalid provider entry in {settings_path}: {exc}") from exc
 
         old_providers = list(self._providers)
         used_old: set[int] = set()
@@ -935,7 +967,9 @@ class AuthRotator:
         entry = settings.api_keys[provider_index]
         provider = self._providers[provider_index]
         entry_matches = (
-            entry.get("key") == provider.key
+            (entry.get("key") or None) == provider.key
+            and (entry.get("type") or AuthProviderType.API_KEY.value)
+            == provider.provider_type.value
             and (entry.get("model") or "") == (provider.model or "")
             and (entry.get("base_url") or "") == (provider.base_url or "")
             and (entry.get("runtime") or self._runtime) == (provider.runtime or self._runtime)
@@ -955,23 +989,29 @@ class AuthRotator:
 
     def rotate_to_next_key(self) -> bool:
         """Rotate to the next available provider. Returns False if none available."""
+        provider_type = self._active_provider.provider_type
         # Forward from current+1 to end
         for i in range(self._active_index + 1, len(self._providers)):
             p = self._providers[i]
-            if p.status in (KeyStatus.UNUSED,):
+            if p.status in (KeyStatus.UNUSED,) and p.provider_type == provider_type:
                 self._set_active(i)
                 return True
 
         # Wrap from 0 back to current
         for i in range(0, self._active_index):
             p = self._providers[i]
-            if p.status in (KeyStatus.UNUSED,):
+            if p.status in (KeyStatus.UNUSED,) and p.provider_type == provider_type:
                 self._set_active(i)
                 return True
 
         # Stale exhausted with passed reset_at
         for i, p in enumerate(self._providers):
-            if p.status == KeyStatus.EXHAUSTED and p.reset_at and p.reset_at < datetime.now(tz=UTC):
+            if (
+                p.provider_type == provider_type
+                and p.status == KeyStatus.EXHAUSTED
+                and p.reset_at
+                and p.reset_at < datetime.now(tz=UTC)
+            ):
                 p.scope = None
                 p.reset_at = None
                 self._set_active(i)
@@ -984,8 +1024,10 @@ class AuthRotator:
 
         Each entry is a dict with 'key' (required), 'model' (required), 'base_url' (required).
         """
-        from workflow_controller.core.auth_rotator.settings import GlobalSettings
+        from workflow_controller.core.auth_rotator.key_store import parse_keys
+        from workflow_controller.core.auth_rotator.settings import GlobalSettings, normalize_keys
 
+        parse_keys(normalize_keys(keys))
         settings = GlobalSettings.load(self._config_dir / "settings.conf")
         settings.api_keys = keys
         settings.save(self._config_dir / "settings.conf")
@@ -1003,18 +1045,52 @@ class AuthRotator:
 
     def set_global_settings(self, **kwargs: Any) -> None:
         """Update global settings.conf fields."""
-        from workflow_controller.core.auth_rotator.settings import GlobalSettings
+        from workflow_controller.core.auth_rotator.key_store import parse_keys
+        from workflow_controller.core.auth_rotator.settings import GlobalSettings, normalize_keys
 
         settings = GlobalSettings.load(self._config_dir / "settings.conf")
+        keys = kwargs.pop("api_keys", None)
+        if keys is not None:
+            if not isinstance(keys, list):
+                raise ValueError("api_keys must be a list")
+            settings.api_keys = normalize_keys(keys)
+            parse_keys(settings.api_keys)
         for k, v in kwargs.items():
             if hasattr(settings, k) and v is not None:
                 setattr(settings, k, v)
         settings.save(self._config_dir / "settings.conf")
-        if "default_url" in kwargs:
+        if keys is not None or "default_url" in kwargs:
             # default_url 是省略 base_url 条目的 effective URL 组成部分：
             # 变了即可能换端点/换协议——sync 按 provider_kind_url 清失效
             # kind，指纹含 effective URL 使旧 VALID 验证不再复用。
             self.sync_providers_from_config()
+
+    def find_changed_provider_slots(self, keys: Any) -> list[int]:
+        """Identify existing slots that an update would change or remove."""
+        from workflow_controller.core.auth_rotator.key_store import parse_keys
+        from workflow_controller.core.auth_rotator.settings import normalize_keys
+
+        if not isinstance(keys, list):
+            raise ValueError("api_keys must be a list")
+        parsed = parse_keys(normalize_keys(keys))
+        return [
+            index
+            for index, provider in enumerate(self._providers)
+            if index >= len(parsed) or not self._matches_provider_entry(provider, parsed[index])
+        ]
+
+    def _matches_provider_entry(self, provider: AuthProvider, entry: ParsedKey) -> bool:
+        """Compare provider settings that affect execution."""
+        return (
+            entry.provider_type == provider.provider_type
+            and entry.key == provider.key
+            and entry.model == provider.model
+            and entry.base_url == provider.base_url
+            and (entry.runtime or self._runtime) == (provider.runtime or self._runtime)
+            and entry.model_catalog_path == provider.model_catalog_path
+            and entry.provider_kind
+            == (provider.provider_kind if provider.provider_kind_source == "explicit" else None)
+        )
 
     def get_global_settings_dict(self) -> dict[str, Any]:
         s = self._load_global_settings()
@@ -1030,7 +1106,9 @@ class AuthRotator:
             if entry.get("runtime"):
                 masked_entry["runtime"] = entry["runtime"]
             custom_name = entry.get("custom_name")
-            if key.strip():
+            if entry.get("type"):
+                masked_entry["type"] = entry["type"]
+            if key.strip() or entry.get("type") == AuthProviderType.CHATGPT_SUBSCRIPTION.value:
                 if not custom_name:
                     provider = (
                         self._providers[provider_index]
@@ -1057,13 +1135,15 @@ class AuthRotator:
         provider_index = 0
         for entry in settings.api_keys:
             key = entry.get("key", "")
-            if not key.strip():
+            if not key.strip() and entry.get("type") != AuthProviderType.CHATGPT_SUBSCRIPTION.value:
                 continue
             item: dict[str, Any] = {
                 "key": key,
                 "masked": _mask_key_for_display(key),
                 "provider_index": provider_index,
             }
+            if entry.get("type"):
+                item["type"] = entry["type"]
             if entry.get("model"):
                 item["model"] = entry["model"]
             if entry.get("base_url"):
@@ -1092,7 +1172,11 @@ class AuthRotator:
         self._reset_at = None
         for i in range(1, len(self._providers)):
             idx = (self._active_index + i) % len(self._providers)
-            if self._providers[idx].status in (KeyStatus.UNUSED, KeyStatus.ACTIVE):
+            provider = self._providers[idx]
+            if (
+                provider.provider_type == self._active_provider.provider_type
+                and provider.status in (KeyStatus.UNUSED, KeyStatus.ACTIVE)
+            ):
                 self._set_active(idx)
                 self._fire_loop_engine_hook()
                 return True
@@ -1191,78 +1275,41 @@ class AuthRotator:
         preference = preferences.get(requested, preferences["disabled"])
         return next(mode for mode in preference if mode in modes)
 
-    def _build_api_env(self, out: dict[str, str], provider: AuthProvider) -> dict[str, str]:
-        from workflow_controller.driver.factory import resolve_runtime
-
+    def _snapshot_provider_settings(self, provider: AuthProvider) -> ProviderSettings:
+        """Snapshot provider fields with the current global defaults."""
         settings = self._load_global_settings()
-        key = provider.key
-        if not key:
-            return out
-        out["ANTHROPIC_API_KEY"] = key
-        runtime = resolve_runtime(provider.runtime, default=self._runtime)
-        base_url = provider.base_url
-        if runtime != "codex_cli":
-            base_url = base_url or settings.default_url
-        if base_url:
-            out["ANTHROPIC_BASE_URL"] = base_url
-            out["ANTHROPIC_AUTH_TOKEN"] = key
-        elif runtime == "codex_cli":
-            out.pop("ANTHROPIC_BASE_URL", None)
-            out.pop("ANTHROPIC_AUTH_TOKEN", None)
-        model = (
-            provider.model if runtime == "codex_cli" else provider.model or settings.default_model
+        return ProviderSettings(
+            key=provider.key,
+            model=provider.model,
+            is_subscription=provider.provider_type == AuthProviderType.CHATGPT_SUBSCRIPTION,
+            base_url=provider.base_url,
+            default_model=settings.default_model,
+            default_url=settings.default_url,
+            model_catalog_path=provider.model_catalog_path,
+            provider_kind=provider.provider_kind,
+            provider_kind_url=provider.provider_kind_url,
         )
-        if model:
-            out["ANTHROPIC_MODEL"] = model
-        elif runtime == "codex_cli":
-            out.pop("ANTHROPIC_MODEL", None)
-        if runtime == "codex_cli" and provider.model_catalog_path:
-            out["model_catalog_path"] = provider.model_catalog_path
-        # opencode 运行时：把本条 provider 同时注入 OPENCODE_CONFIG_CONTENT——
-        # opencode 子进程不读密钥池的 ANTHROPIC_* env，其 provider 定义来自项目
-        # .opencode/*.json；经此注入后池条目与项目配置合并生效（不同名并存，
-        # 同名项目优先），任意 project dir 下池条目模型均可被 -m 选用。
-        # 协议（npm 包）只信两个事实来源：探测写回的 provider_kind，或
-        # settings.conf 显式配置——不做 URL 猜测（猜错协议注入即坏）。
-        # 定义用已解析的 effective model（provider.model 或 settings.default_model
-        # 回退）；裸 model 合成 workflow-controller-pool 路由后 ANTHROPIC_MODEL 同步改写，
-        # -m 才能命中注入的 provider。
-        # 缺省 runtime 与本类其余路径同语义（_provider_usable/_probe_worker/
-        # check_auth 均按 self._runtime 回退）：全局 runtime=opencode 时，省略
-        # runtime 的条目同样注入。effective runtime 经 resolve_runtime 与
-        # create_driver/session 判定同规则（WORKFLOW_CONTROLLER_DRIVER 覆盖同样生效）：
-        # 否则全局 claude_sdk + WORKFLOW_CONTROLLER_DRIVER=opencode 时 driver 已切 opencode
-        # 而 env 仍按 claude_sdk 生成，裸 model 丢注入定义、回落默认 provider。
-        if runtime == "opencode" and base_url and model:
-            # kind 只对 provider_kind_url（实测/显式配置时的 effective URL）
-            # 有效：URL 已变而 sync 未及清理时（如运行中手改 settings.conf 的
-            # default_url），不把旧协议注入新端点。
-            kind = provider.provider_kind
-            if kind and provider.provider_kind_url not in (None, base_url):
-                kind = None
-            if kind:
-                route = self._inject_opencode_provider(
-                    out,
-                    provider,
-                    base_url,
-                    kind,
-                    model,
-                )
-                if route != model:
-                    out["ANTHROPIC_MODEL"] = route
-            else:
-                logger.debug(
-                    "opencode provider %s: no probed provider_kind, skipping "
-                    "OPENCODE_CONFIG_CONTENT injection (run test-key to probe)",
-                    model,
-                )
-        return out
+
+    def _build_api_env(self, out: dict[str, str], provider: AuthProvider) -> dict[str, str]:
+        from workflow_controller.driver.factory import (
+            get_provider_env_builder,
+            resolve_runtime,
+        )
+
+        settings = self._snapshot_provider_settings(provider)
+        if not settings.key and not settings.is_subscription:
+            return out
+        runtime = resolve_runtime(provider.runtime, default=self._runtime)
+        return get_provider_env_builder(runtime).apply_provider_settings(out, settings)
 
     def _persist_provider_catalog_path(
         self,
         provider_index: int,
+        provider: AuthProvider,
         model_catalog_path: str,
     ) -> None:
+        """Persist a resolved catalog only while its settings slot still matches."""
+        from workflow_controller.core.auth_rotator.key_store import parse_key_entry
         from workflow_controller.core.auth_rotator.settings import GlobalSettings
 
         settings_path = self._config_dir / "settings.conf"
@@ -1274,6 +1321,9 @@ class AuthRotator:
             )
             return
         entry = settings.api_keys[provider_index]
+        parsed = parse_key_entry(entry)
+        if parsed is None or not self._matches_provider_entry(provider, parsed):
+            return
         if entry.get("model_catalog_path") == model_catalog_path:
             return
         entry["model_catalog_path"] = model_catalog_path
@@ -1286,8 +1336,10 @@ class AuthRotator:
         provider: AuthProvider,
         *,
         cwd: str | None = None,
+        provider_binding: SubscriptionBinding | None = None,
     ) -> ProviderValidation:
-        fingerprint = self._provider_fingerprint(provider)
+        binding = provider_binding or self._build_subscription_binding(provider)
+        fingerprint = self._provider_fingerprint(provider, provider_binding=binding)
         capability = f"worker/{provider.runtime or self._runtime}"
         checked_at = datetime.now(tz=UTC)
         # driver/error/saw_success 经 dict 传出：超时取消协程后宿主仍能拿到
@@ -1296,14 +1348,16 @@ class AuthRotator:
 
         try:
             if cwd:
-                await asyncio.wait_for(self._consume_worker_probe(provider, cwd, state), timeout=45)
+                await asyncio.wait_for(
+                    self._consume_worker_probe(provider, cwd, state, binding), timeout=45
+                )
             else:
                 with tempfile.TemporaryDirectory(
                     prefix="workflow-controller-provider-probe-",
                     ignore_cleanup_errors=True,
                 ) as tmp:
                     await asyncio.wait_for(
-                        self._consume_worker_probe(provider, tmp, state), timeout=45
+                        self._consume_worker_probe(provider, tmp, state, binding), timeout=45
                     )
         except TimeoutError:
             state["error"] = "worker validation timed out after 45s"
@@ -1333,61 +1387,38 @@ class AuthRotator:
         provider: AuthProvider,
         probe_cwd: str,
         state: dict[str, Any],
+        binding: SubscriptionBinding | None,
     ) -> None:
         """执行一次 worker 探测查询；进度经 state 传出（超时取消后宿主仍可见）。"""
-        from workflow_controller.driver.factory import create_driver, resolve_runtime
-
-        runtime = resolve_runtime(provider.runtime, default=self._runtime)
-        driver = create_driver(runtime)
-        state["driver"] = driver
-        # 探测目录是内部 scratch 目录而非用户选定的 workspace：claude_cli 的
-        # 信任预写在此关闭，避免每次校验把临时目录累积写进用户全局 Claude 配置
-        query_kwargs: dict[str, Any] = {"pre_trust": False} if runtime == "claude_cli" else {}
-        env = self._build_api_env({}, provider)
-        probe = _probe_settings(runtime, self._runtime)
-        async for event in driver.query(
-            "Reply with exactly OK. Do not use tools.",
-            # env 的 ANTHROPIC_MODEL 已解析 default_model 回退与裸 model 的
-            # workflow-controller-pool 合成路由，优先于 provider.model，-m 才命中注入的
-            # provider（否则测的是 opencode 默认 provider）
-            model=env.get("ANTHROPIC_MODEL") or provider.model or "",
-            cwd=probe_cwd,
-            max_turns=probe.max_turns,
-            allowed_tools=probe.allowed_tools,
-            disallowed_tools=probe.disallowed_tools,
-            permission_mode=probe.permission_mode,
-            env=env,
-            **query_kwargs,
-        ):
-            if self._consume_probe_event(event, provider, probe, state):
-                break
-
-    def _consume_probe_event(
-        self,
-        event: Event,
-        provider: AuthProvider,
-        probe: _ProbeSettings,
-        state: dict[str, Any],
-    ) -> bool:
-        """消费单个探测事件：进度写 state，返回是否终止探测流。"""
+        from workflow_controller.driver.factory import create_driver
         from workflow_controller.session.events import EventType
 
-        if event.event_type in (EventType.ERROR, EventType.RATE_LIMIT):
-            raw_error = event.data.get("error", event.data)
-            state["error"] = self._sanitize_probe_error(raw_error, provider.key)
-            return True
-        if event.event_type == EventType.STEP_FINISH:
-            if event.data.get("is_error"):
-                state["error"] = self._sanitize_probe_error(event.data, provider.key)
-                return True
-            state["saw_success"] = True
-            return not probe.codex_probe
-        if event.event_type == EventType.ASSISTANT_MESSAGE:
-            # opencode v2 的纯文本回合不再发 step_finish（带工具的
-            # 回合才有）：模型的文本回复即 provider 可用的成功信号
-            state["saw_success"] = True
-            return not probe.codex_probe
-        return False
+        driver = create_driver(provider.runtime or self._runtime, for_provider_probe=True)
+        state["driver"] = driver
+        model, driver_env = driver.prepare_model_and_env(
+            provider.model or "",
+            settings=self._snapshot_provider_settings(provider),
+            host_env={},
+            for_provider_probe=True,
+        )
+        async for event in driver.query_for_worker_probe(
+            "Reply with exactly OK. Do not use tools.",
+            model=model,
+            cwd=probe_cwd,
+            env=driver_env,
+            **({"provider_binding": binding} if binding is not None else {}),
+        ):
+            if event.event_type in (EventType.ERROR, EventType.RATE_LIMIT):
+                raw_error = event.data.get("error", event.data)
+                state["error"] = self._sanitize_probe_error(raw_error, provider.key)
+                break
+            if event.event_type == EventType.STEP_FINISH:
+                if event.data.get("is_error"):
+                    state["error"] = self._sanitize_probe_error(event.data, provider.key)
+                    break
+                state["saw_success"] = True
+            elif event.event_type == EventType.ASSISTANT_MESSAGE:
+                state["saw_success"] = True
 
     async def _probe_reviewer(
         self,
@@ -1464,6 +1495,7 @@ class AuthRotator:
         provider: AuthProvider,
         *,
         include_kind: bool = True,
+        provider_binding: SubscriptionBinding | None = None,
     ) -> str:
         # provider_kind 决定 opencode 实际加载的 ai-sdk 包（npm/provider 行为
         # 不同），必须入指纹：显式改 kind 不能命中旧 VALID 缓存。base_url 与
@@ -1490,6 +1522,9 @@ class AuthRotator:
         ]
         if include_kind:
             parts.append(provider.provider_kind or "")
+        binding = provider_binding or self._build_subscription_binding(provider)
+        if binding is not None:
+            parts.extend((provider.provider_type.value, str(binding.home)))
         material = [self._FINGERPRINT_VERSION, *parts]
         return hashlib.sha256("\0".join(material).encode("utf-8")).hexdigest()
 
@@ -1630,7 +1665,16 @@ class AuthRotator:
         """按指纹取缓存或并发实测 worker/reviewer，组装候选验证结果。"""
         fingerprint = self._provider_fingerprint(provider)
         cached = self._probe_cache.get(fingerprint)
-        if cached is not None and not force:
+        if provider.provider_type == AuthProviderType.CHATGPT_SUBSCRIPTION:
+            worker = await self._probe_worker(provider, cwd=cwd)
+            reviewer = ProviderValidation(
+                capability="anthropic_http",
+                status=ValidationStatus.INVALID,
+                fingerprint=fingerprint,
+                checked_at=worker.checked_at,
+                error="chatgpt_subscription supports Codex workers only",
+            )
+        elif cached is not None and not force:
             worker, reviewer = cached
         else:
             worker, reviewer = await asyncio.gather(
@@ -1713,11 +1757,13 @@ class AuthRotator:
             if not entry_kind:
                 provider.provider_kind_source = "probe"
         if result.get("model_catalog_path"):
-            provider.model_catalog_path = str(result["model_catalog_path"])
+            catalog_path = str(result["model_catalog_path"])
             self._persist_provider_catalog_path(
                 provider_index,
-                provider.model_catalog_path,
+                provider,
+                catalog_path,
             )
+            provider.model_catalog_path = catalog_path
         provider.worker_validation = ProviderValidation.from_dict(
             result["worker"],
             f"worker/{provider.runtime}",
@@ -1832,9 +1878,15 @@ class AuthRotator:
                 and provider.model_catalog_path == pk.model_catalog_path
             )
             slot_unused = index not in used_old
-            same_key = provider.key == pk.key
+            same_key = (
+                provider.provider_type == pk.provider_type
+                and provider.effective_key_fingerprint() == key_fingerprint(pk.key)
+            )
+            same_subscription = (
+                provider.provider_type == pk.provider_type == AuthProviderType.CHATGPT_SUBSCRIPTION
+            )
             position_or_shape = index == position or same_shape
-            if slot_unused and same_key and position_or_shape:
+            if slot_unused and same_key and (same_subscription or position_or_shape):
                 used_old.add(index)
                 return index
         return None
@@ -1846,6 +1898,8 @@ class AuthRotator:
         kind_url: str | None,
     ) -> AuthProvider:
         """把 settings.conf 条目合并进匹配到的旧 provider，保留探测 kind 缓存语义。"""
+        # 明文 key 只在 settings.conf：落盘恢复的 provider 先回填 key，配置指纹才与持久化时一致
+        existing.key = pk.key
         old_fingerprint = self._provider_fingerprint(existing)
         worker_fingerprint_current = existing.worker_validation.fingerprint == old_fingerprint
         reviewer_fingerprint_current = existing.reviewer_validation.fingerprint == old_fingerprint
@@ -1926,7 +1980,11 @@ class AuthRotator:
             # Active provider is exhausted/invalid — try to rotate to an available one
             found = False
             for i, p in enumerate(self._providers):
-                if i != self._active_index and p.status == KeyStatus.UNUSED:
+                if (
+                    i != self._active_index
+                    and p.provider_type == active.provider_type
+                    and p.status == KeyStatus.UNUSED
+                ):
                     self._set_active(i)
                     found = True
                     break
@@ -2112,15 +2170,28 @@ class AuthRotator:
         provider: AuthProvider,
         runtime: str | None,
         capability: str,
+        *,
+        recorded_home: str | None = None,
     ) -> bool:
-        if provider.status not in (KeyStatus.UNUSED, KeyStatus.ACTIVE):
-            return False
         if capability == "worker":
             effective_runtime = runtime or self._runtime
             if (provider.runtime or self._runtime) != effective_runtime:
                 return False
+            if (
+                recorded_home
+                and provider.provider_type == AuthProviderType.CHATGPT_SUBSCRIPTION
+                and Path(recorded_home) != self._subscription_home
+            ):
+                # A resumed session passed activation against its recorded home.
+                return True
+        if provider.status not in (KeyStatus.UNUSED, KeyStatus.ACTIVE):
+            return False
+        if capability == "worker":
             return provider.worker_validation.status != ValidationStatus.INVALID
-        return provider.reviewer_validation.status != ValidationStatus.INVALID
+        return (
+            provider.provider_type == AuthProviderType.API_KEY
+            and provider.reviewer_validation.status != ValidationStatus.INVALID
+        )
 
     def _fire_loop_engine_hook(self) -> None:
         """轮换生效后触发 LoopEngine 回调（回调失败只记日志不阻断）。"""
@@ -2129,39 +2200,6 @@ class AuthRotator:
                 self._loop_engine_hook()
             except Exception:
                 logger.exception("LoopEngine hook failed")
-
-
-class _ProbeSettings(NamedTuple):
-    """worker 探测查询的 runtime 差异参数（codex 与其余 runtime 探测面不同）。"""
-
-    codex_probe: bool
-    max_turns: int | None
-    allowed_tools: list[str]
-    disallowed_tools: list[str]
-    permission_mode: str
-
-
-def _probe_settings(runtime: str, default_runtime: str) -> _ProbeSettings:
-    """按 effective runtime 一次判定探测查询参数。"""
-    from workflow_controller.driver.factory import resolve_runtime
-    from workflow_controller.driver.protocol import READ_ONLY_BASE_DISALLOWED_TOOLS
-
-    codex_probe = resolve_runtime(runtime, default=default_runtime) == "codex_cli"
-    if codex_probe:
-        return _ProbeSettings(
-            codex_probe=True,
-            max_turns=None,
-            allowed_tools=[],
-            disallowed_tools=[],
-            permission_mode="read-only",
-        )
-    return _ProbeSettings(
-        codex_probe=False,
-        max_turns=1,
-        allowed_tools=["Read"],
-        disallowed_tools=list(READ_ONLY_BASE_DISALLOWED_TOOLS),
-        permission_mode="",
-    )
 
 
 def _fresh_probed_kind(
@@ -2237,11 +2275,13 @@ def _candidate_provider(
     runtime: str,
     provider_kind: str | None,
     model_catalog_path: str | None,
+    *,
+    provider_type: AuthProviderType = AuthProviderType.API_KEY,
 ) -> AuthProvider:
     """Build the candidate AuthProvider for a validation round."""
     return AuthProvider(
-        provider_type=AuthProviderType.API_KEY,
-        key=key,
+        provider_type=provider_type,
+        key=None if provider_type == AuthProviderType.CHATGPT_SUBSCRIPTION else key,
         model=model or None,
         base_url=base_url or None,
         runtime=runtime,
@@ -2278,14 +2318,15 @@ async def _resolve_settings_entry(
     default_runtime: str,
 ) -> tuple[str, dict[str, str], AuthProvider] | None:
     """解析一条待保存条目：catalog 路径、settings.conf entry 与候选 provider。"""
+    provider_type = AuthProviderType(raw.get("type") or AuthProviderType.API_KEY.value)
     key = str(raw.get("key") or "").strip()
-    if not key:
+    if provider_type == AuthProviderType.API_KEY and not key:
         return None
     runtime = str(raw.get("runtime") or default_runtime).strip()
     model_catalog_path = (
         str(raw.get("model_catalog_path") or "").strip() if runtime == "codex_cli" else ""
     )
-    if runtime == "codex_cli":
+    if runtime == "codex_cli" and provider_type == AuthProviderType.API_KEY:
         _catalog_status, resolved_path, _ = await _resolve_codex_catalog_entry(
             model=str(raw.get("model") or "").strip(),
             config_dir=config_dir,
@@ -2293,6 +2334,7 @@ async def _resolve_settings_entry(
         )
         model_catalog_path = resolved_path or ""
     entry = {
+        "type": raw.get("type") or "",
         "key": key,
         "model": str(raw.get("model") or "").strip(),
         "base_url": str(raw.get("base_url") or "").strip(),
@@ -2314,8 +2356,66 @@ async def _resolve_settings_entry(
         runtime,
         entry["provider_kind"],
         model_catalog_path,
+        provider_type=provider_type,
     )
     return key, entry, candidate
+
+
+def _resolve_custom_name(
+    existing: AuthProvider | None,
+    entry: dict[str, str],
+    position: int,
+    claimed_custom_names: set[str],
+) -> str:
+    """解析条目自定义名并登记占用：重复即拒，缺省时继承旧名或自动命名。
+
+    整池提交：已有条目优先继承旧名（旧客户端未回传时不重测不重名）；
+    新条目模型名未被任何自定义名占用即自动命名，否则要求手动输入。
+    模型是可选字段：空模型以条目序号命名，不强制手动输入。
+    """
+    custom_name = entry["custom_name"]
+    if custom_name:
+        if custom_name in claimed_custom_names:
+            raise ValueError(f"自定义名重复：{custom_name}")
+    else:
+        inherited = (existing.custom_name or "").strip() if existing else ""
+        model_name = entry["model"].strip()
+        auto_name = model_name or f"provider-{position + 1}"
+        if inherited and inherited not in claimed_custom_names:
+            custom_name = inherited
+        elif auto_name not in claimed_custom_names:
+            custom_name = auto_name
+        elif model_name:
+            raise ValueError(f"模型名 {auto_name} 已被自定义名占用，请输入自定义名")
+        else:
+            raise ValueError(f"自动命名 {auto_name} 已被占用，请输入自定义名")
+    claimed_custom_names.add(custom_name)
+    return custom_name
+
+
+def _report_validation_outcome(
+    result: dict[str, Any], existing: AuthProvider | None, entry: dict[str, str]
+) -> None:
+    """校验结果处置：新条目失败即拒；已有条目保存态降级为告警日志。"""
+    if not result.get("success"):
+        error = (
+            result["worker"].get("error")
+            or result["reviewer"].get("error")
+            or "no usable worker or reviewer capability"
+        )
+        if existing is None:
+            raise ValueError(f"provider validation failed: {error}")
+        logger.warning(
+            "existing provider %s validation failed (saved state): %s",
+            entry["model"] or "provider",
+            error,
+        )
+    elif result["worker"].get("status") != ValidationStatus.VALID.value:
+        logger.warning(
+            "provider %s worker validation failed (saved reviewer-only): %s",
+            entry["model"] or "provider",
+            result.get("error") or "unknown error",
+        )
 
 
 def _existing_validations_match(existing: AuthProvider, fingerprint: str) -> bool:
@@ -2337,7 +2437,7 @@ def _existing_validations_match(existing: AuthProvider, fingerprint: str) -> boo
 def _new_provider_from_entry(pk: ParsedKey, kind_url: str | None) -> AuthProvider:
     """settings.conf 新条目对应的初始 UNUSED provider。"""
     return AuthProvider(
-        provider_type=AuthProviderType.API_KEY,
+        provider_type=pk.provider_type,
         key=pk.key,
         model=pk.model,
         base_url=pk.base_url,
@@ -2380,10 +2480,3 @@ def default_config_dir() -> Path:
     from platformdirs import user_config_dir
 
     return Path(user_config_dir("workflow-controller", appauthor=False))
-
-
-def build_default_rotator() -> AuthRotator:
-    cfg = default_config_dir()
-    rotator = AuthRotator(state_path=cfg / "auth_state.json", env_path=cfg / ".env")
-    rotator.sync_providers_from_config()
-    return rotator

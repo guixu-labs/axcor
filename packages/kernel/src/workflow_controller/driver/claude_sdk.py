@@ -24,7 +24,7 @@ import os
 import re
 import signal
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, override
 
 from workflow_controller.core._subagent import summarize_subagent_transcript
 from workflow_controller.core.auth_rotator.signal import LimitMatch, LimitSignal, Scope
@@ -137,11 +137,8 @@ class ClaudeSDKDriver(CLIDriverBase):
         with contextlib.suppress(ProcessLookupError, OSError):
             os.killpg(os.getpgid(pid), signal.SIGKILL)
 
-    def _query_events(self, prompt: str, opts: QueryOptions) -> AsyncIterator[Event]:
-        """返回 SDK 查询事件流。"""
-        return self._query_event_stream(prompt, opts)
-
-    async def _query_event_stream(self, prompt: str, opts: QueryOptions) -> AsyncIterator[Event]:
+    @override
+    async def _query_events(self, prompt: str, opts: QueryOptions) -> AsyncIterator[Event]:
         """执行一次 SDK 查询（消息转换见 ``_sdk_to_events``）。"""
         iteration = opts.iteration
         session_id = opts.session_id
@@ -417,7 +414,10 @@ def _sdk_system_events(
 
     # 初始化消息建立会话映射；task 消息只是子代理进度，不能作为 query 边界。
     data = {"type": "system", "subtype": subtype, **dict(getattr(msg, "data", {}) or {})}
-    sid = getattr(msg, "session_id", None)
+    # init 帧的原生会话标识随 data 下发，消息本身不带该属性
+    sid = getattr(msg, "session_id", None) or (
+        data.get("session_id") if subtype == "init" else None
+    )
     if sid:
         data["session_id"] = sid
     if sid and not subtype.startswith("task_"):

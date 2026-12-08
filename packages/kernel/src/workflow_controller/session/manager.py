@@ -70,6 +70,7 @@ class SessionPool:
             else None,
             "final_loop_status": fls,
             "retry_count": session.retry_count,
+            "last_stop_reason": session.last_stop_reason,
         }
 
     def set_event_router(self, router: Any) -> None:
@@ -86,9 +87,9 @@ class SessionPool:
         """
         self._affiliation_hook = hook
 
-    async def persist(self, session: Session) -> None:
-        """公开回写面：外部调用点（orchestrator 恢复链等）落 sessions 表投影。"""
-        await self._persist_session(session)
+    async def persist(self, session: Session) -> bool:
+        """公开回写面：外部调用点（orchestrator 恢复链等）落 sessions 表投影，返回是否写入成功。"""
+        return await self._persist_session(session)
 
     async def create(
         self,
@@ -172,6 +173,12 @@ class SessionPool:
         if session:
             await session.inject_prompt(prompt)
 
+    async def inject_feedback(self, session_id: str, feedback: str) -> None:
+        """向指定 session 注入程序化反馈。"""
+        session = self._sessions.get(session_id)
+        if session:
+            await session.inject_feedback(feedback)
+
     async def stop_all(self) -> None:
         await asyncio.gather(*(self.stop(sid) for sid in list(self._sessions)))
 
@@ -247,10 +254,10 @@ class SessionPool:
             logger.exception("Failed to load sessions from events.db")
         return count
 
-    async def _persist_session(self, session: Session) -> None:
-        """Persist session metadata to database if event_router is set."""
+    async def _persist_session(self, session: Session) -> bool:
+        """Persist session metadata to database if event_router is set; False when the write fails."""
         if self._event_router is None:
-            return
+            return True
         try:
             await self._event_router.store_session(
                 session.id,
@@ -258,6 +265,8 @@ class SessionPool:
             )
         except Exception:
             logger.exception("Failed to persist session %s", session.id)
+            return False
+        return True
 
     def _restore_session_from_entry(
         self,

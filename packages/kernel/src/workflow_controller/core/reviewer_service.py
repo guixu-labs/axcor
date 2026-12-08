@@ -63,6 +63,7 @@ class ReviewerRuntimeConfig:
     model: str
     timeout_seconds: float
     thinking_budget_tokens: int = 2048
+    max_tokens: int = 1024
     task_goal: str = ""
     thinking_mode: str = "disabled"
 
@@ -125,6 +126,10 @@ class ReviewerService:
 
     async def stop(self) -> None:
         """No-op tear-down (was needed when async tasks were tracked)."""
+
+    def set_task_goal(self, task_goal: str) -> None:
+        """改写后续评审使用的任务目标；进行中的评审不受影响。"""
+        self._config.task_goal = task_goal
 
     async def decide_stop(self, context: str) -> HookDecision:
         """Decide whether to let worker exit, called from Stop hook handler.
@@ -238,8 +243,12 @@ class ReviewerService:
             logger.warning("decide_auq: reviewer subprocess timed out")
             return parse_hook_decision_auq("", questions)
         except Exception as exc:
+            error_msg = str(exc)
             logger.exception("decide_auq: reviewer subprocess crashed: %s", exc)
-            return parse_hook_decision_auq("", questions)
+            decision = parse_hook_decision_auq("", questions)
+            if "output reached max_tokens" in error_msg:
+                decision.truncated = True
+            return decision
         return parse_hook_decision_auq(raw, questions)
 
     async def decide_nl_question(
@@ -282,5 +291,6 @@ class ReviewerService:
             model=self._config.model,
             timeout_seconds=self._config.timeout_seconds,
             thinking_budget_tokens=self._config.thinking_budget_tokens,
+            max_tokens=self._config.max_tokens,
             thinking_mode=self._config.thinking_mode,
         )

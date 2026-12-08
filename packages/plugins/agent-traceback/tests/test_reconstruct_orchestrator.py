@@ -43,6 +43,7 @@ from workflow_controller.plugins.agent_traceback.session_reconstructor.db_reader
 )
 from workflow_controller.plugins.agent_traceback.session_reconstructor.orchestrator import (
     ReconstructOrchestrator,
+    _ImportLogger,
     _infer_origin_cwd,
 )
 
@@ -852,3 +853,26 @@ class TestInferOriginCwd:
             self._file_tool_entry("/home/u/proj/src/b.py"),
         ]
         assert _infer_origin_cwd(tl) == ""
+
+
+def test_import_log_is_owner_only(tmp_path: Path):
+    """reconstruction.log 含重放命令摘要：创建即 0600，不留默认 umask 的可读窗口。"""
+    log_path = tmp_path / "reconstruct" / "reconstruction.log"
+    writer = _ImportLogger(log_path)
+    writer.write("step 1")
+
+    assert log_path.stat().st_mode & 0o777 == 0o600
+    assert "step 1" in log_path.read_text(encoding="utf-8")
+
+
+def test_import_log_recreated_owner_only_after_delete(tmp_path: Path):
+    """重放中的 rm -rf 会连日志目录一起删除：write 重建后仍是 0600 且续写。"""
+    log_path = tmp_path / "reconstruct" / "reconstruction.log"
+    writer = _ImportLogger(log_path)
+    writer.write("step 1")
+    shutil.rmtree(log_path.parent)
+
+    writer.write("step 2")
+
+    assert log_path.stat().st_mode & 0o777 == 0o600
+    assert "step 2" in log_path.read_text(encoding="utf-8")

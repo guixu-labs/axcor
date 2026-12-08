@@ -16,10 +16,14 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pytest
 
-# 裸 pytest 直跑（未安装包）时回退本仓 src；单仓与 workspace 布局按向上探测
+if TYPE_CHECKING:
+    from workflow_controller.core.orchestrator import Orchestrator
+
+# 裸 pytest 直跑（未安装包）时回退包内 src（向上探测内核包根）
 _src_root = next(
     (
         p / "src"
@@ -30,6 +34,22 @@ _src_root = next(
 )
 if _src_root is not None and str(_src_root) not in sys.path:
     sys.path.insert(0, str(_src_root))
+
+
+@pytest.fixture
+def orch(tmp_path: Path) -> Orchestrator:
+    """Attach an AuthRotator with temporary configuration to the orchestrator."""
+    from workflow_controller.config.settings import AppConfig
+    from workflow_controller.core.auth_rotator import AuthRotator
+    from workflow_controller.core.orchestrator import Orchestrator
+
+    config = AppConfig()
+    auth_rotator = AuthRotator(
+        state_path=tmp_path / "auth_state.json",
+        env_path=tmp_path / ".env",
+        runtime=config.runtime,
+    )
+    return Orchestrator(config=config, auth_rotator=auth_rotator)
 
 
 @pytest.fixture

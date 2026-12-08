@@ -118,19 +118,57 @@ def test_reviewer_thinking_config_api_keeps_inheritance_and_other_keys(tmp_path)
     yaml_path.write_text("reviewer: {model: old}\nstages: [{name: a}]\n", encoding="utf-8")
     api = ConfigAPI(_orch(AppConfig(project_dir=str(tmp_path))), tmp_path / "saved.yaml")
     assert api.get_project_config(str(tmp_path))["reviewer"]["thinking_mode"] is None
-    api.update_config({"reviewer": {"thinking_mode": "enabled", "thinking_budget_tokens": 4096}})
+    api.update_config(
+        {
+            "reviewer": {
+                "thinking_mode": "enabled",
+                "thinking_budget_tokens": 4096,
+                "max_tokens": 8192,
+            }
+        }
+    )
     assert api.get_config_dict()["reviewer"]["thinking_budget_tokens"] == 4096
+    assert api.get_config_dict()["reviewer"]["max_tokens"] == 8192
     result = api.update_project_config(
         str(tmp_path),
         {
-            "reviewer": {"thinking_mode": "disabled", "thinking_budget_tokens": 3072},
+            "reviewer": {
+                "thinking_mode": "disabled",
+                "thinking_budget_tokens": 3072,
+                "max_tokens": 4096,
+            },
         },
     )
     assert result["reviewer"]["thinking_mode"] == "disabled"
     assert result["reviewer"]["thinking_budget_tokens"] == 3072
+    assert result["reviewer"]["max_tokens"] == 4096
     saved = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
     assert saved["reviewer"]["model"] == "old"
     assert saved["stages"] == [{"name": "a"}]
+
+
+def test_project_reviewer_max_tokens_rejects_non_integer(tmp_path):
+    """项目 max_tokens 非整数时显式失败，避免保存假成功。"""
+    api = ConfigAPI(_orch(AppConfig(project_dir=str(tmp_path))), tmp_path / "saved.yaml")
+
+    with pytest.raises(ValueError, match=r"reviewer\.max_tokens must be an integer"):
+        api.update_project_config(
+            str(tmp_path),
+            {"reviewer": {"max_tokens": "4096 tokens"}},
+        )
+
+
+def test_project_reviewer_null_max_tokens_means_unconfigured(tmp_path):
+    """项目 max_tokens=null 表示未配置，回写不应保存失败。"""
+    api = ConfigAPI(_orch(AppConfig(project_dir=str(tmp_path))), tmp_path / "saved.yaml")
+    project = api.get_project_config(str(tmp_path))
+
+    result = api.update_project_config(
+        str(tmp_path),
+        {"reviewer": project["reviewer"]},
+    )
+
+    assert result["reviewer"]["max_tokens"] is None
 
 
 def test_reviewer_thinking_legacy_false_maps_to_disabled(tmp_path):
@@ -231,6 +269,20 @@ def test_update_config_persists_hook_server_enabled(tmp_path, enabled):
         api.update_config({"hook_server": {"port": 18766}})
     assert AppConfig.from_yaml(config_path).hook_server.enabled is enabled
     assert not hasattr(AppConfig.from_yaml(config_path).hook_server, "port")
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_update_config_persists_reviewer_enabled(tmp_path, enabled):
+    """全局 reviewer.enabled 是 get_config_dict 暴露的字段，update_config 必须能改并落盘。"""
+    config_path = tmp_path / "workflow-controller-config.yaml"
+    cfg = AppConfig()
+    cfg.reviewer.enabled = not enabled
+    api = ConfigAPI(_orch(cfg), config_path)
+
+    updated = api.update_config({"reviewer": {"enabled": enabled}})
+
+    assert updated["reviewer"]["enabled"] is enabled
+    assert AppConfig.from_yaml(config_path).reviewer.enabled is enabled
 
 
 # ── watchdog 配置：闭合模型，仅检测字段、仅全局 ─────────────────────────────

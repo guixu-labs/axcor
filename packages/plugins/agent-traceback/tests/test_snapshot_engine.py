@@ -320,6 +320,21 @@ class TestSnapshotEngine:
         assert eng.restore(r2.git_ref, dest2).ok
         assert (dest2 / "app.py").read_text() == "v1"
 
+    def test_restore_missing_ref_fails_and_dest_is_cleared(self, tmp_path: Path):
+        """ref 不存在返回 ok=False（不与空检查点混同）；复用 dest 不残留旧文件。"""
+        eng = self._engine(tmp_path)
+        (eng.project_dir / "app.py").write_text("v1")
+        r = _default_snapshot(eng, "cp_001")
+
+        assert eng.restore("0" * 40, tmp_path / "fork_missing").ok is False
+
+        dest = tmp_path / "fork_reuse"
+        dest.mkdir()
+        (dest / "stale.txt").write_text("old")
+        assert eng.restore(r.git_ref, dest).ok is True
+        assert not (dest / "stale.txt").exists()
+        assert (dest / "app.py").read_text() == "v1"
+
     def test_snapshot_captures_project_gitignored_files(self, tmp_path: Path):
         """Regression: the snapshot repo is independent of the project's
         .gitignore — a product file the project gitignores (e.g. greet.py /

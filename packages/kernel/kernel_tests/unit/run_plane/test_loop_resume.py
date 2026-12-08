@@ -99,7 +99,10 @@ class FakeSession:
     async def wait_if_paused(self) -> None:
         pass
 
-    async def poll_manual_prompt(self) -> None:
+    async def poll_manual_prompt(self) -> str | None:
+        return None
+
+    async def poll_feedback_prompt(self) -> str | None:
         return None
 
     def start_active(self) -> None:
@@ -214,7 +217,7 @@ async def test_resume_without_native_session_id_keeps_initial_and_pending_input(
     session.current_iteration = 3  # 保证 iteration > 1，命中恢复分支
     monkeypatch.setattr(session, "_resume_next", True)
     if pending_kind == "gate":
-        session._pending_gate_feedback = pending_value
+        monkeypatch.setattr(session, "_pending_gate_feedback", pending_value)
     else:
 
         async def poll_manual_prompt() -> str:
@@ -245,6 +248,25 @@ async def test_resume_without_native_session_id_keeps_gate_and_manual_input(monk
     assert prompts == [
         "创建 output/agent-2.txt\n\nreviewer 反馈：请重写输出\n\nUser intervention: 改用方案 B"
     ]
+
+
+async def test_resume_with_pending_feedback_uses_feedback_prompt(monkeypatch) -> None:
+    """暂停窗口内入队的框架反馈在恢复轮必须进入下一轮 prompt。"""
+    engine = _engine()
+    prompts: list[str] = []
+    session = FakeSession(prompts, [[]])
+    session.current_iteration = 3
+    session.native_session_id = "native-fake"
+    session._resume_next = True
+
+    async def poll_feedback_prompt() -> str | None:
+        return "reviewer 反馈：请重写输出"
+
+    monkeypatch.setattr(session, "poll_feedback_prompt", poll_feedback_prompt)
+
+    await getattr(engine, "_run_iteration")(session)
+
+    assert prompts == ["reviewer 反馈：请重写输出"]
 
 
 async def test_resume_after_zero_event_cancel_reprompts_initial(monkeypatch) -> None:
@@ -348,3 +370,53 @@ async def test_reprompt_flag_not_sticky(monkeypatch) -> None:
     monkeypatch.setattr(session, "_resume_next", True)
     await getattr(engine, "_run_iteration")(session)
     assert prompts[2] == "请继续你之前的工作。"
+
+
+async def test_headless_sees_subscription_failure_after_loop_exit(monkeypatch) -> None:
+    """The full worker loop leaves a terminal failure for the Headless poller."""
+    from workflow_controller.config.settings import AppConfig
+    from workflow_controller.headless import HeadlessRunner
+    from workflow_controller.session.session import Session
+
+    class FailingDriver:
+        def prepare_model_and_env(self, requested_model, **kwargs):
+            return requested_model, {}
+
+        async def query(self, prompt, *, session_id, iteration, **kwargs):
+            yield Event.create(
+                session_id=session_id,
+                iteration=iteration,
+                event_type=EventType.ERROR,
+                data={"error": "subscription unavailable"},
+            )
+            yield Event.create(
+                session_id=session_id,
+                iteration=iteration,
+                event_type=EventType.ITERATION_END,
+                data={"reason": "proc_exit"},
+            )
+
+    monkeypatch.setattr(
+        "workflow_controller.driver.factory.create_driver", lambda *args, **kwargs: FailingDriver()
+    )
+    session = Session(config=SessionConfig(name="worker", runtime="codex_cli"))
+    session.config.codex_subscription_home = "/subscription"
+    monkeypatch.setattr(session, "resolve_query_binding", lambda: None)
+    engine = SingleLoopEngine(FakeRouter(), FakeBus())
+    await engine.take_over(session)
+    await asyncio.wait_for(engine.run(), timeout=1)
+
+    info = SimpleNamespace(
+        id=session.id,
+        state=session.state.value,
+        current_iteration=session.current_iteration,
+        progress=0,
+        elapsed_seconds=0,
+    )
+    api = SimpleNamespace(session=SimpleNamespace(list_sessions=lambda: [info]))
+
+    _, done = HeadlessRunner(AppConfig())._emit_sessions_snapshot(api, {})
+    assert done
+    assert session.state.value == "failed"
+    assert session.stop_reason == "error"
+    assert session.last_error == "subscription unavailable"

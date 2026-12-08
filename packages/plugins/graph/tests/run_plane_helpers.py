@@ -40,6 +40,7 @@ from workflow_controller.session.events import Event, EventType, SessionOutcome
 from workflow_controller.store.event_store import EventStore
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
 
 
@@ -92,6 +93,14 @@ class FakeAgentSession:
         self.loop_status = "no"
         self.finished.set()
 
+    def pause(self) -> None:
+        """落用户暂停态（可续跑的断点）。"""
+        self.state.value = "idle"
+        self.state.name = "IDLE"
+        self.stop_reason = "user_pause"
+        self.pause_requested = True
+        self.loop_status = "no"
+
 
 class FakeRunSO:
     """编排器替身：成员 session 出生与终态事件 + 协调器消费的谓词面。"""
@@ -113,6 +122,8 @@ class FakeRunSO:
         self.sessions: dict[str, FakeAgentSession] = {}
         self.spawn_calls: list[dict[str, Any]] = []
         self.applied_overrides: list[tuple[str, dict[str, Any]]] = []
+        # 成员出生即落盘的替身动作（入参是成员配置）：模拟 agent 在自己工作目录的写入
+        self.on_member_spawn: Callable[[Any], None] | None = None
         # registry 替身：当前已装载插件实例（reload 时换内容）
         self.plugins: list[Any] = []
         self.config = SimpleNamespace(runtime="opencode", project_dir=str(tmp))
@@ -158,6 +169,8 @@ class FakeRunSO:
         self.spawn_calls.append({"cfg": cfg, "plugin_metadata": plugin_metadata})
         if cfg.run_id:
             await self._affiliation.attach(sid, cfg.run_id, role=cfg.role)
+        if self.on_member_spawn is not None:
+            self.on_member_spawn(cfg)
         # 激活回执：出生即运行时就绪
         await self.bus.emit(
             Event.create(
@@ -167,37 +180,40 @@ class FakeRunSO:
                 data={"ok": True, "error": None},
             )
         )
-
-        async def _conclude_and_report() -> None:
-            await session.conclude()
-            await self.bus.emit(
-                Event.create(
-                    session_id=sid,
-                    iteration=1,
-                    event_type=EventType.SESSION_OUTCOME,
-                    data=SessionOutcome(
-                        session_id=sid,
-                        kind="completed",
-                        stop_reason="reviewer_complete",
-                        last_error=None,
-                        result_digest="done",
-                        iteration=1,
-                        context=None,
-                    ).to_payload(),
-                )
-            )
-
-        asyncio.get_running_loop().create_task(_conclude_and_report())
+        asyncio.get_running_loop().create_task(self._report_outcome(session))
         return session
+
+    def restore_paused_session(self, sid: str) -> None:
+        """模拟重启后从持久层恢复出的用户暂停成员：留在池内可续跑，放行后落终态。"""
+        session = FakeAgentSession(sid, asyncio.Event())
+        session.pause()
+        self.sessions[sid] = session
+        asyncio.get_running_loop().create_task(self._report_outcome(session))
+
+    async def _report_outcome(self, session: FakeAgentSession) -> None:
+        """成员放行后落 completed 终态并回投结局事件。"""
+        await session.conclude()
+        await self.bus.emit(
+            Event.create(
+                session_id=session.id,
+                iteration=1,
+                event_type=EventType.SESSION_OUTCOME,
+                data=SessionOutcome(
+                    session_id=session.id,
+                    kind="completed",
+                    stop_reason="reviewer_complete",
+                    last_error=None,
+                    result_digest="done",
+                    iteration=1,
+                    context=None,
+                ).to_payload(),
+            )
+        )
 
     async def pause_session(self, sid: str) -> None:
         session = self.sessions.get(sid)
         if session is not None and session.loop_status == "yes":
-            session.loop_status = "no"
-            session.state.value = "idle"
-            session.state.name = "IDLE"
-            session.stop_reason = "user_pause"
-            session.pause_requested = True
+            session.pause()
             await self.bus.emit(
                 Event.create(
                     session_id=sid,
@@ -398,9 +414,10 @@ class GraphRunPlaneEnv:
         return self.driver_of(run_id).state.snapshot()["nodes"][node_id]
 
     async def recover(self) -> None:
-        """模拟重启后的 run 平面恢复（boot 时序里的 recover_at_boot）。"""
+        """模拟重启后的恢复（boot 时序）：归属缓存先重建，再恢复 run。"""
         if self.coord is None:
             raise RuntimeError("coord 未初始化（需先经 run 平面装配）")
+        await self.affiliation.rebuild()
         await self.coord.recover_at_boot()
 
 
@@ -435,4 +452,21 @@ async def await_graph_status(
             return
         if time.monotonic() > deadline:
             pytest.fail(f"run {run_id} 图状态未达 {targets}（当前 {status}）")
+        await asyncio.sleep(0.02)
+
+
+async def await_operation_succeeded(
+    env: GraphRunPlaneEnv, run_id: str, operation_id: str, timeout_s: float = 30.0
+) -> dict[str, Any]:
+    """轮询驱动操作账直至回滚操作成功，返回记录（暂停期推进的链不等 resume 即完成）。"""
+    deadline = time.monotonic() + timeout_s
+    while True:
+        record = env.driver_of(run_id).state.operation(operation_id)
+        if record is not None and record.get("phase") == "succeeded":
+            return record
+        if record is not None and record.get("phase") == "failed":
+            pytest.fail(f"回滚操作失败：{record.get('error')}")
+        if time.monotonic() > deadline:
+            phase = record.get("phase") if record is not None else None
+            pytest.fail(f"回滚操作未在限期内完成（当前 {phase}）")
         await asyncio.sleep(0.02)

@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from workflow_controller.driver.protocol import Driver
+    from workflow_controller.driver.provider_env_builder import ProviderEnvBuilder
 
 _config_runtime: str = "claude_sdk"
 
@@ -43,10 +44,29 @@ def resolve_runtime(runtime: str | None = None, *, default: str | None = None) -
     return resolved or "claude_sdk"
 
 
-def create_driver(runtime: str | None = None, **kwargs: Any) -> Driver:
+def get_provider_env_builder(runtime: str) -> ProviderEnvBuilder:
+    """Get the driver's policy for an already resolved runtime without creating a driver."""
+    if runtime == "codex_cli":
+        from workflow_controller.driver.codex_cli import CodexCLIDriver
+
+        return CodexCLIDriver.provider_env_builder
+    if runtime == "opencode":
+        from workflow_controller.driver.opencode import OpenCodeDriver
+
+        return OpenCodeDriver.provider_env_builder
+    from workflow_controller.driver.protocol import Driver
+
+    return Driver.provider_env_builder
+
+
+def create_driver(
+    runtime: str | None = None, *, for_provider_probe: bool = False, **kwargs: Any
+) -> Driver:
     """Create a Driver instance for the given runtime.
 
     Priority: WORKFLOW_CONTROLLER_DRIVER env var > config runtime > default.
+
+    ``for_provider_probe`` 将 Claude CLI 查询限制为凭证和模型探测。
 
     Supported runtimes:
     - claude_sdk / claude_code: Claude Agent SDK (in-process)
@@ -67,7 +87,7 @@ def create_driver(runtime: str | None = None, **kwargs: Any) -> Driver:
 
         if cli_wrapper == "cpx":
             kwargs["command_prefix"] = ["cpx"]
-        return ClaudeCLIDriver(**kwargs)
+        return ClaudeCLIDriver(for_provider_probe=for_provider_probe, **kwargs)
     if resolved == "opencode":
         from workflow_controller.driver.opencode import OpenCodeDriver
 

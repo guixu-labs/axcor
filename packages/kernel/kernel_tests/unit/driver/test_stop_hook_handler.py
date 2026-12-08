@@ -70,7 +70,8 @@ def _patch_reviewer(orch: Orchestrator, decision: HookDecision) -> list[str]:
 
 
 class TestStopHookBasicGating:
-    def test_stop_event_keeps_only_task_identity(self) -> None:
+    @staticmethod
+    def test_stop_event_keeps_only_task_identity() -> None:
         from workflow_controller.core.orchestrator_helpers import _build_stop_requested_event
 
         event = _build_stop_requested_event(

@@ -358,6 +358,29 @@ class TestStageReviewPrompt:
         assert "有内容" in prompt  # artifact 事实
 
     @staticmethod
+    def test_render_reads_plural_artifacts_contract() -> None:
+        """stage 约定是复数 artifacts：按 normalize_artifacts 的规则展示，不恒显示 `?`。"""
+        stage = {
+            "name": "spec",
+            "artifacts": [
+                {"artifact": "spec.md", "gate": "exists"},
+                {"artifact": "docs/", "gate": "exists"},
+            ],
+        }
+        next_stage = {
+            "name": "plan",
+            "artifacts": [{"artifact": ["plan.md", "risks.md"], "gate": "exists"}],
+        }
+
+        prompt = render_stage_review_prompt(
+            context="x", stage=stage, next_stage=next_stage, sandbox_root="/p", artifact_facts=""
+        )
+
+        assert "`spec.md, docs`" in prompt
+        assert "`plan.md, risks.md`" in prompt
+        assert "`?`" not in prompt
+
+    @staticmethod
     def test_parse_approve() -> None:
         d = parse_stage_review('{"action":"approve","feedback":"","rationale":"spec 实质"}')
         # approve → block_with_feedback（proceed），per-stage reviewer 永不 let_exit

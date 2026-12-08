@@ -49,7 +49,7 @@ import re
 import shutil
 import subprocess
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, NamedTuple
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, override
 
 from workflow_controller.core._subagent import truncate_subagent_content
 from workflow_controller.driver.cli_base import (
@@ -69,12 +69,14 @@ from workflow_controller.driver.opencode_session import (
     read_subagent_parts,
     read_subagent_type,
 )
+from workflow_controller.driver.provider_env_builder import ProviderEnvBuilder
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
 
     from workflow_controller.driver.hooks import DriverHooks
     from workflow_controller.driver.opencode_gate import PerQueryGate
+    from workflow_controller.driver.provider_env_builder import ProviderSettings
     from workflow_controller.session.events import Event
 
 logger = logging.getLogger(__name__)
@@ -202,8 +204,78 @@ def _collect_run_overlays(hooks: DriverHooks | None, cwd: str | None) -> _RunOve
     )
 
 
+# 已知模型的 opencode context/output 上限（models.dev 官方值）。注入 opencode
+# provider 定义时写入 model.limit —— opencode 的自动 compaction（compaction.auto）
+# 以 model.limit.context 判断上下文是否溢出，limit.context 缺省/为 0 时其触发
+# 判断被短路、永不 compact（会话 token 只增不减）。未列出的模型不注入 limit，
+# 避免编造未知窗口，保持既往行为。
+_KNOWN_MODEL_LIMITS: dict[str, dict[str, int]] = {
+    "deepseek-v4-pro": {"context": 1048576, "output": 16384},
+}
+
+
+def _inject_opencode_provider(
+    out: dict[str, str], settings: ProviderSettings, base_url: str, npm: str, model: str
+) -> str:
+    """Inject the provider definition and return the matching route."""
+    prov_name = model.split("/", 1)[0] if "/" in model else "workflow-controller-pool"
+    model_name = model.split("/", 1)[1] if "/" in model else model
+    model_def: dict[str, Any] = {"name": model_name}
+    limit = _KNOWN_MODEL_LIMITS.get(model_name)
+    if limit is not None:
+        model_def["limit"] = limit
+    prov_def: dict[str, Any] = {
+        "npm": npm,
+        "options": {"baseURL": base_url, "apiKey": settings.key},
+        "models": {model_name: model_def},
+    }
+    try:
+        existing = json.loads(out.get("OPENCODE_CONFIG_CONTENT", "") or "{}")
+        if not isinstance(existing, dict):
+            existing = {}
+    except ValueError:
+        existing = {}
+    existing.setdefault("provider", {})
+    existing["provider"][prov_name] = prov_def
+    out["OPENCODE_CONFIG_CONTENT"] = json.dumps(existing, ensure_ascii=False)
+    return f"{prov_name}/{model_name}"
+
+
+class _OpenCodeProviderEnvBuilder(ProviderEnvBuilder):
+    """Build OpenCode's injected provider configuration and model route."""
+
+    def apply_provider_settings(
+        self, env: dict[str, str], settings: ProviderSettings
+    ) -> dict[str, str]:
+        """Add the provider definition when its protocol matches the selected endpoint."""
+        env = super().apply_provider_settings(env, settings)
+        base_url = settings.base_url or settings.default_url
+        model = settings.model or settings.default_model
+        if not settings.key or not base_url or not model:
+            return env
+
+        kind = settings.provider_kind
+        if kind and settings.provider_kind_url in (None, base_url):
+            env["ANTHROPIC_MODEL"] = _inject_opencode_provider(env, settings, base_url, kind, model)
+        else:
+            logger.debug(
+                "opencode provider %s: no probed provider_kind, skipping "
+                "OPENCODE_CONFIG_CONTENT injection (run test-key to probe)",
+                model,
+            )
+        return env
+
+    def _select_model(self, model: str, env: dict[str, str], host_env: dict[str, str]) -> str:
+        """Use the injected route for an unqualified model."""
+        if "/" not in model:
+            model = env.get("ANTHROPIC_MODEL") or model
+        return super()._select_model(model, env, host_env)
+
+
 class OpenCodeDriver(CLIDriverBase):
     """Runs the opencode agent via the `opencode run` CLI (subprocess)."""
+
+    provider_env_builder = _OpenCodeProviderEnvBuilder()
 
     def __init__(
         self,
@@ -280,11 +352,8 @@ class OpenCodeDriver(CLIDriverBase):
             )
             return False
 
-    def _query_events(self, prompt: str, opts: QueryOptions) -> AsyncIterator[Event]:
-        """返回 opencode run 查询事件流。"""
-        return self._query_event_stream(prompt, opts)
-
-    async def _query_event_stream(self, prompt: str, opts: QueryOptions) -> AsyncIterator[Event]:
+    @override
+    async def _query_events(self, prompt: str, opts: QueryOptions) -> AsyncIterator[Event]:
         """执行一次 opencode run 查询（行解析与 hook 派发见模块级函数）。"""
         from workflow_controller.session.events import Event, EventType
 
@@ -337,6 +406,9 @@ class OpenCodeDriver(CLIDriverBase):
         # 探测是同步 subprocess（首查最长 15s）：经 to_thread 免吊事件循环，
         # 命中缓存后这里只是一次线程跳的零头
         run_flags = await asyncio.to_thread(_detect_run_flags, self._opencode_bin)
+        if restricted_agent and not run_flags:
+            # 探测失败的空集不得常驻缓存：受限调用会据此 fail-closed，下次须重新探测
+            _detect_run_flags.cache_clear()
         args = _build_args(
             bin_path=self._opencode_bin,
             prompt=prompt,
@@ -426,7 +498,7 @@ class OpenCodeDriver(CLIDriverBase):
         hooks: DriverHooks | None,
     ) -> AsyncIterator[Event]:
         """流式消费 opencode stdout、发收尾事件并清理 poller / 进程 / gate。"""
-        from workflow_controller.session.events import Event, EventType
+        from workflow_controller.session.events import EventType
 
         session_id = run.session_id
         iteration = run.iteration
@@ -434,6 +506,8 @@ class OpenCodeDriver(CLIDriverBase):
         # proc.wait 与 ITERATION_END 之后——stdout 关闭到进程退出之间的
         # 尾窗内 subagent 进度事件仍需上报。
         pollers: list[asyncio.Task[None]] = []
+        saw_step_finish = False
+        saw_error = False
         try:
             if proc.stdin is None:
                 raise RuntimeError("opencode 子进程 stdin 未创建")
@@ -442,18 +516,13 @@ class OpenCodeDriver(CLIDriverBase):
             proc.stdin.close()
             self._stderr_task = asyncio.ensure_future(_drain_stderr(proc))
             async for event in self._stream_line_events(proc, run, hooks, pollers):
+                saw_step_finish = saw_step_finish or event.event_type == EventType.STEP_FINISH
+                saw_error = saw_error or event.event_type == EventType.ERROR
                 yield event
-            try:
-                await asyncio.wait_for(proc.wait(), timeout=5.0)
-            except TimeoutError:
-                kill_proc_group(proc)
-                await proc.wait()
-            yield Event.create(
-                session_id=session_id,
-                iteration=iteration,
-                event_type=EventType.ITERATION_END,
-                data={"reason": "proc_exit"},
-            )
+            async for event in self._exit_events(
+                proc, run, saw_step_finish=saw_step_finish, saw_error=saw_error
+            ):
+                yield event
         except asyncio.CancelledError:
             kill_proc_group(proc)
             raise
@@ -476,6 +545,39 @@ class OpenCodeDriver(CLIDriverBase):
                 with contextlib.suppress(BaseException):
                     await poller
             await self._teardown_run(proc, run)
+
+    async def _exit_events(
+        self,
+        proc: asyncio.subprocess.Process,
+        run: _PreparedRun,
+        *,
+        saw_step_finish: bool,
+        saw_error: bool,
+    ) -> AsyncIterator[Event]:
+        """进程退出收尾：等待退出、非零退出补错误事件（用户停止除外）、发 ITERATION_END。"""
+        from workflow_controller.session.events import Event, EventType
+
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=5.0)
+        except TimeoutError:
+            kill_proc_group(proc)
+            await proc.wait()
+        # 与 codex_cli 约定一致：崩溃/非零退出不得伪装成正常结束（用户停止除外）
+        crashed = bool(proc.returncode) and not saw_step_finish and not saw_error
+        if crashed and not self._stop_event.is_set():
+            logger.error("opencode exited with code %s session=%s", proc.returncode, run.session_id)
+            yield Event.create(
+                session_id=run.session_id,
+                iteration=run.iteration,
+                event_type=EventType.ERROR,
+                data={"error": f"opencode exited with code {proc.returncode}"},
+            )
+        yield Event.create(
+            session_id=run.session_id,
+            iteration=run.iteration,
+            event_type=EventType.ITERATION_END,
+            data={"reason": "proc_exit"},
+        )
 
     async def _stream_line_events(
         self,
@@ -700,7 +802,16 @@ def _build_args(
     # opencode has no --permission-mode; headless runs must auto-approve.
     # v2 用 --auto（保留显式 deny）；v1 沿用全跳过旗标
     if permission_mode in ("", "bypassPermissions"):
-        args.append("--auto" if "--auto" in run_flags else "--dangerously-skip-permissions")
+        if "--auto" in run_flags:
+            args.append("--auto")
+        elif restricted:
+            # 受限 agent 的显式 deny 只在 --auto 下有强制力：探测失败宁可不起子进程（fail-closed）
+            raise RuntimeError(
+                "opencode run 旗标探测失败：受限 agent 需要 --auto 保留显式 deny，"
+                "拒绝回落到 --dangerously-skip-permissions"
+            )
+        else:
+            args.append("--dangerously-skip-permissions")
     # 工作目录经子进程 cwd 传入（opencode 按 cwd 做项目发现）。不能用
     # `--dir` 旗标：opencode v2 的 run 子命令已移除该旗标，传入直接报
     # "Unrecognized flag" 拒绝执行。

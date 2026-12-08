@@ -50,9 +50,7 @@ BASELINE: set[tuple[str, str]] = {
     ("core/orchestrator.py", "_reconcile_interval"),
     ("plugins/file_provenance/plugin.py", "_ctx"),
     ("plugins/agent_traceback/plugin.py", "_ctx"),
-    ("plugins/breather/context.py", "_auth_rotator"),
     ("driver/claude_sdk.py", "_process"),
-    ("web/console.py", "_mark_routes_changed"),
     ("api/session_api.py", "_error"),
     ("api/session_api.py", "_orch"),
 }
@@ -61,7 +59,7 @@ BASELINE: set[tuple[str, str]] = {
 def _scan_roots() -> list[tuple[Path, str]]:
     """(扫描根, 基线键前缀)：内核与 hookserver 无前缀，插件包带 plugins/ 前缀。
 
-    hookserver 缺席的布局（导出子集不含该包）跳过对应扫描根。
+    导出子集不含 hookserver 时跳过对应扫描根。
     """
     roots = [(kernel_package_root(), "")]
     hookserver_root = hookserver_package_root()
@@ -75,7 +73,7 @@ def _scan_roots() -> list[tuple[Path, str]]:
 
 
 def _baseline_file_present(relative_key: str) -> bool:
-    """基线条目的源文件在本布局是否存在（缺席源的条目免检）。"""
+    """基线条目的源文件是否在仓内（导出子集缺该文件时条目免检）。"""
     for root, prefix in _scan_roots():
         if prefix and relative_key.startswith(prefix):
             if (root / relative_key[len(prefix) :]).is_file():

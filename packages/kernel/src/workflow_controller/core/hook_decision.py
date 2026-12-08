@@ -40,6 +40,7 @@ from workflow_controller.core._stop_prompts import (
     _STOP_JUDGE_PROMPT,
     _WAIT_AND_RETRY_SECTION,
 )
+from workflow_controller.plugin.stages import artifacts_display
 
 if TYPE_CHECKING:
     from workflow_controller.core.question_payload import AskQuestion
@@ -61,6 +62,7 @@ class HookDecision:
     action: HookAction
     feedback: str = ""  # block reason text; empty when action is let_exit or wait_and_retry
     rationale: str = ""
+    truncated: bool = False  # reviewer 输出被 max_tokens 截断（结构化标记，非文本反推）
 
 
 # Prompt templates. {task_goal_block} renders to "" or "\n## 会话任务目标\n...\n".
@@ -222,17 +224,18 @@ def render_stage_review_prompt(
     """Render the per-stage review prompt (judges ONE stage, not the whole task).
 
     ``stage`` / ``next_stage`` are stage dicts from the project's ``stages:``
-    (name/artifact/description). ``artifact_facts`` is the caller-supplied disk
-    truth for the stage's declared artifact (see ``build_stage_artifact_facts``)。
-    Pure / filesystem-free for easy unit-testing.
+    (name/artifacts/description); artifact slots follow the plural
+    ``artifacts`` contract via ``artifacts_display``. ``artifact_facts`` is the
+    caller-supplied disk truth for the stage's declared artifacts (see
+    ``build_stage_artifact_facts``). Pure / filesystem-free for easy unit-testing.
     """
     return _STAGE_REVIEW_PROMPT.format(
         context=context,
         stage_name=stage.get("name", "?"),
-        stage_artifact=stage.get("artifact", "?"),
+        stage_artifact=artifacts_display(stage),
         stage_description=stage.get("description", "") or "(未声明)",
         next_name=next_stage.get("name", "?"),
-        next_artifact=next_stage.get("artifact", "?"),
+        next_artifact=artifacts_display(next_stage),
         sandbox_root=sandbox_root,
         artifact_facts=artifact_facts,
     )

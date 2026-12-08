@@ -141,7 +141,7 @@ staged_pipeline/
 └── plugin.py       # StagedPipelinePlugin：一道门(on_iteration_boundary)，stages 从 session 读
 ```
 
-阶段约定的求值函数（artifact 规范化/展示、门禁求值、阶段派生 + 跳步检测）住 SDK 中立模块 `packages/kernel/src/workflow_controller/plugin/stages.py`——stages 是项目 `opsbot.yaml` 约定、非插件私有，orchestrator 的边界 review 文案、reviewer 的产物真值表、进度 API 与本 plugin 同源求值（核心与插件 import SDK 均合法）。求值函数全是纯函数（无副作用、易单测），`plugin.py` 只做编排（何时 block/defer + 纪律 prompt 注入）——匹配 breather 的分层风格。
+阶段约定的求值函数（artifact 规范化/展示、门禁求值、阶段派生 + 跳步检测）住 SDK 中立模块 `packages/kernel/src/workflow_controller/plugin/stages.py`——stages 是项目 `opsbot.yaml` 约定、非插件私有，orchestrator 的边界 review 文案、per-stage reviewer 提示词里的 stage / next 产物槽（同样经 `artifacts_display` 按复数 `artifacts` 接口求值，不读单数 `artifact`）、reviewer 的产物真值表、进度 API 与本 plugin 同源求值（核心与插件 import SDK 均合法）。求值函数全是纯函数（无副作用、易单测），`plugin.py` 只做编排（何时 block/defer + 纪律 prompt 注入）——匹配 breather 的分层风格。
 
 ### 4.1 门禁三模式（config 数据驱动）
 

@@ -78,11 +78,12 @@ Options:
                             (default: ~/.config/workflow-controller/)
   -p, --port INTEGER        Hook server port (default: 18765)
   --headless                (default) JSON lines to stdout (CI/scripts)
+  --provider-index INTEGER  Explicit Worker provider index
   --no-reviewer             Disable reviewer
   --help                    Show this message and exit.
 ```
 
-> `workflow-controller run` 默认即 headless（所有输出为 JSON lines）；交互式 UI 请用 `workflow-controller web`（需另装控制台发行包，内核-only 安装时该子命令给出可诊断错误）。
+> `workflow-controller run` 默认即 headless（所有输出为 JSON lines）；交互式 UI 请用 `workflow-controller web`（需另装控制台发行包，内核-only 安装时该子命令给出可诊断错误）；只需要 HTTP 接口时用内核自带的 `workflow-controller serve`（见下文「HTTP API 模式」）。
 
 ## 认证配置
 
@@ -99,6 +100,47 @@ Options:
 | `ANTHROPIC_BASE_URL` | 第三方端点（GLM: `https://open.bigmodel.cn/api/anthropic`） |
 | `ANTHROPIC_AUTH_TOKEN` | Bearer token（GLM 鉴权走它，非 `x-api-key`） |
 | `ANTHROPIC_MODEL` | 模型名（如 `glm-5.2`） |
+
+### Codex CLI 使用 ChatGPT 订阅
+
+订阅 Worker 默认复用启动 Workflow Controller 的系统用户在 `~/.codex` 中的 Codex CLI 登录。若服务启动环境设置了 `CODEX_HOME`，新会话和供应商探测使用该目录。可以用同一用户和同一环境检查或建立登录。
+
+```bash
+codex login status
+codex login  # 仅在尚未以 ChatGPT 登录时执行
+```
+
+无浏览器的主机可使用 `codex login --device-auth`。目录内的用户配置、登录凭证和会话转录由 Codex CLI 管理。恢复已有会话继续使用其记录的目录。若要让新会话也使用旧版独立登录目录，启动服务时将 `CODEX_HOME` 设为 `<服务配置目录>/codex-subscription`。
+
+把以下条目添加到 `settings.conf` 已有的 `api_keys` 列表，每个服务配置目录限一个订阅条目。将示例模型换成订阅可用的模型 ID。订阅条目只填写类型、运行时、模型和可选的显示名。
+
+```yaml
+api_keys:
+  - type: chatgpt_subscription
+    runtime: codex_cli
+    model: gpt-5.3-codex
+    custom_name: Codex 订阅
+```
+
+启动带同一 `--settings-dir` 的 HTTP 服务后，可以先验证候选配置，再从状态响应找到该 provider 的 `index`。候选验证会执行一次只读推理。
+
+```bash
+curl -s -X POST http://127.0.0.1:18600/api/v1/auth/test-key \
+  -H 'Content-Type: application/json' \
+  -d '{"type":"chatgpt_subscription","runtime":"codex_cli","model":"gpt-5.3-codex"}'
+curl -s http://127.0.0.1:18600/api/v1/auth/status
+```
+
+使用 Headless CLI 时，在应用配置中设置 `runtime: codex_cli`，并通过 `--provider-index` 选择对应条目。下面的命令适用于订阅条目位于列表首位的单 Worker 任务。
+
+```bash
+workflow-controller run --config workflow-controller.yaml --settings-dir "$settings_dir" \
+  --provider-index 0 --no-reviewer
+```
+
+通过 HTTP 新建会话时，显式传入 `runtime: codex_cli` 和订阅条目的 `provider_index`。订阅 Worker 直接调用 Codex CLI，`cli_wrapper` 留空。需要评审时请单独绑定 API provider。
+
+Codex Worker 启动或恢复时会在实际使用的配置目录内检查项目信任与受管 hooks，并补齐允许首次授予的权限。每轮执行前只读复查。显式禁用或移除已确认的授权后，会话将报错。若要恢复执行，可用同一个 `CODEX_HOME` 打开项目中的 Codex CLI，重新确认项目信任和 `/hooks` 中的授权。CLI 须支持 app-server 的 `hooks/list` 和配置接口。 [Driver 执行准备与查询生命周期](docs/specs/driver-execution-lifecycle.md) · [Codex hooks 文档](https://learn.chatgpt.com/docs/hooks)
 
 ## 适用于 CI/CD
 
@@ -139,9 +181,35 @@ workflow-controller run \
 | `interrupted` | 用户 Ctrl+C |
 | `done` | 全部完成 |
 
+## HTTP API 模式：`workflow-controller serve`
+
+需要常驻 HTTP 接口而不需要 Web UI 时，用内核自带的 `serve`：仅安装内核包即可用，不启动 Vite 与 Insight。
+
+```bash
+# 默认 127.0.0.1:18600；hook server 端口默认 18765
+workflow-controller serve
+
+# 指定端口、设置目录与日志级别
+workflow-controller serve --port 18700 --hook-port 18775 \
+  --settings-dir ~/.config/workflow-controller --log-level DEBUG
+```
+
+启动后 `GET /api/v1/health` 返回 200，`/docs` 为 Swagger，`/api/v1` 提供与 Web 控制台相同的内核面端点（清单见 [docs/api-contract.md](docs/api-contract.md)）：
+
+```bash
+curl -s http://127.0.0.1:18600/api/v1/health
+curl -s -X POST http://127.0.0.1:18600/api/v1/runs \
+  -H 'Content-Type: application/json' \
+  -d '{"format": "fake@1", "program_path": "/abs/path/fake-program.yaml", "work_dir": "/abs/path/work"}'
+```
+
+- 配置读启动目录的 `workflow-controller-config.yaml`，与 `web` 子命令同一份。
+- 默认只绑定回环地址且没有鉴权；绑定到其他地址之前先加访问控制。
+- hook server 端口被占用时以退出码 3 退出，并在标准错误报告监听地址与系统错误。
+
 ## 注意事项
 
 - **headless 模式下 reviewer 自动设为 `auto`**：reviewer 自动执行，不需要手动交互
-- **`workflow-controller run` 始终为 headless**：所有输出为 JSON lines；交互式 UI 请用 `workflow-controller web`（需另装控制台发行包）
+- **`workflow-controller run` 始终为 headless**：所有输出为 JSON lines；交互式 UI 请用 `workflow-controller web`（需另装控制台发行包），只要 HTTP 接口用 `workflow-controller serve`
 - **日志文件**：仍写入项目 `.workflow-controller/` 目录下的日志文件
 - **auth_state.json**：自动创建和维护，记录 provider 轮转状态

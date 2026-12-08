@@ -426,6 +426,32 @@ def test_codex_source_missing_rollout_rejected(tmp_path: Path) -> None:
         )
 
 
+def test_codex_roster_uses_recorded_subscription_home(tmp_path: Path) -> None:
+    """Subscription export finds the rollout after restoring the roster."""
+    home = tmp_path / "codex-subscription"
+    rollout = home / "sessions" / "rollout-thread-1.jsonl"
+    rollout.parent.mkdir(parents=True)
+    rollout.write_text(
+        json.dumps({"type": "session_meta", "payload": {"id": "thread-1"}}),
+        encoding="utf-8",
+    )
+    row = {
+        "native_session_id": "thread-1",
+        "config_json": json.dumps(
+            {
+                "runtime": "codex_cli",
+                "cwd": str(tmp_path / "workspace"),
+                "codex_subscription_home": str(home),
+            }
+        ),
+    }
+
+    source = resolve_roster_source(row)
+
+    assert source is not None
+    assert source.path == rollout
+
+
 def test_codex_source_skips_rollout_removed_before_stat(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -505,6 +531,28 @@ def test_claude_session_id_rejects_glob_metacharacters(tmp_path: Path, monkeypat
     assert resolve_claude_session_path("onl*", "/work") is None
     assert resolve_claude_session_path("onl[y]", "/work") is None
     assert resolve_transcript_source("onl*", runtime="claude_cli", cwd="/work") is None
+
+
+def test_cpx_capture_uses_session_home_for_tilde(tmp_path: Path, monkeypatch) -> None:
+    """CANNBOT_PROXY_DIR 的 ~ 按会话有效 HOME 展开，而非服务进程 HOME。"""
+    monkeypatch.setenv("HOME", str(tmp_path / "process-home"))
+    session_home = tmp_path / "session-home"
+    capture = session_home / "proxy" / "cpx-ses_c.jsonl"
+    capture.parent.mkdir(parents=True)
+    capture.write_text("{}\n", encoding="utf-8")
+    decoy = tmp_path / "process-home" / "proxy" / "cpx-ses_c.jsonl"
+    decoy.parent.mkdir(parents=True)
+    decoy.write_text("{}\n", encoding="utf-8")
+
+    source = resolve_transcript_source(
+        "ses_c",
+        runtime="codex_cli",
+        cwd=str(tmp_path / "work"),
+        env={"CANNBOT_PROXY_DIR": "~/proxy", "HOME": str(session_home)},
+        cli_wrapper="cpx",
+    )
+
+    assert source is not None and source.path == capture
 
 
 def test_claude_roster_uses_session_environment(tmp_path: Path, monkeypatch) -> None:

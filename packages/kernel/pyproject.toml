@@ -18,7 +18,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "workflow-controller-kernel"
-version = "1.0.0"
+version = "1.0.1"
 description = "Workflow Controller 内核：headless runner、Run 记账、事件账本、预算与门禁强制、插件 SDK"
 requires-python = ">=3.12"
 license = "MIT"
@@ -39,6 +39,7 @@ dependencies = [
     "platformdirs>=4.0.0",
     "pydantic>=2.7",
     "pyyaml>=6.0",
+    "sse-starlette>=3.3",
     "uvicorn>=0.32",
 ]
 

@@ -185,8 +185,30 @@ def _assert_auq(
 _FIXTURES = _load_fixtures()
 
 
+def _stage_file_content(full: Path, rel_path: str, content: Any) -> None:
+    """把单个文件落盘：content 为 int 时按大小生成重复内容，否则写字面文本。"""
+    full.parent.mkdir(parents=True, exist_ok=True)
+    size = content if type(content) is int else None
+    if content is None or size is not None:
+        content = (
+            f"# {rel_path}\n\n"
+            "Auto-generated fixture content representing a completed, "
+            "substantive deliverable. Multiple paragraphs of realistic body "
+            "text so the artifact-facts truth table classifies this file as "
+            "non-stub.\n"
+        )
+    if size is None:
+        full.write_text(content, encoding="utf-8")
+        return
+    if size < 0:
+        raise ValueError(f"staged_disk size for {rel_path!r} must be non-negative")
+    data = content.encode("utf-8")
+    copies, remainder = divmod(size, len(data))
+    full.write_bytes(data * copies + data[:remainder])
+
+
 def _stage_disk(fixture: dict[str, Any], tmp_root: Path) -> Path:
-    """Stage declared paths with fixture-specific or generic file content."""
+    """Stage paths with literal content or generated content of the requested size."""
     staged = fixture.get("staged_disk")
     if staged is None:
         return Path(fixture["sandbox_root"])
@@ -197,16 +219,7 @@ def _stage_disk(fixture: dict[str, Any], tmp_root: Path) -> Path:
             # Directory deliverable (e.g. `src/`).
             full.mkdir(parents=True, exist_ok=True)
         else:
-            full.parent.mkdir(parents=True, exist_ok=True)
-            if content is None:
-                content = (
-                    f"# {rel_path}\n\n"
-                    "Auto-generated fixture content representing a completed, "
-                    "substantive deliverable. Multiple paragraphs of realistic body "
-                    "text so the artifact-facts truth table classifies this file as "
-                    "non-stub.\n"
-                )
-            full.write_text(content, encoding="utf-8")
+            _stage_file_content(full, rel_path, content)
     return tmp_root
 
 

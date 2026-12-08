@@ -124,3 +124,14 @@ def test_opencode_driver_accepts_reviewer_and_breather_kwargs():
         fork_session=True,
     )
     assert isinstance(d, OpenCodeDriver)
+
+
+def test_provider_probe_ignored_for_other_runtimes():
+    """其他 runtime 无信任预写语义，for_provider_probe 被忽略、不报错。"""
+    for runtime, driver_cls in [
+        ("claude_sdk", ClaudeSDKDriver),
+        ("opencode", OpenCodeDriver),
+        ("codex_cli", CodexCLIDriver),
+    ]:
+        d = factory.create_driver(runtime, for_provider_probe=True)
+        assert isinstance(d, driver_cls)

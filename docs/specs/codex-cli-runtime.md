@@ -29,7 +29,7 @@ created: 2026-10-09
 
 约束：
 
-- 遵循既有 Driver 协议与 Event 模型；Codex 专用凭证、config 与内部调用参数留在 Codex Driver / 调用侧，不扩展通用 runtime adapter 协议。
+- 沿用既有 Driver 生命周期与 Event 模型。查询接口使用可选的类型化 provider 绑定，凭证与 Codex 子进程配置由 Driver 和调用侧管理。
 - 通用 Driver 协议不感知 runtime 专属控制面；B/D 以「数据 + 回调」注入，C 由 Codex runtime 在 query 内组装。
 - 复用已有 `resolve_runtime()`、HookServer、opencode gate、auth rotator，不重复实现。
 - 范围不含 graph / breather / traceback 等上层插件。
@@ -39,7 +39,7 @@ created: 2026-10-09
 
 - `codex exec --json` 的 stdout JSONL 是稳定、可逐行解析的协议。
 - Codex 无 HTTP hook / in-process DriverHooks，因此 Stop / Subagent 走 command hook 回流机制，Ask 等价物走 MCP gate。
-- 有可用的 Codex/OpenAI 兼容 provider；Codex worker 与 Claude / opencode 一样必须绑定 provider，不回退本机登录态。
+- 有可用的 Codex/OpenAI 兼容 provider；Codex worker 必须显式绑定 provider，订阅登录态只用于显式选择的订阅条目。
 - 当前 Session 层假设同一 Workflow Controller session 任意时刻最多只有一个 active query；重叠 query 是既有 Session/driver/manual answer 管理问题，不属于本设计修复范围。调用方必须串行同一 session 的 query；不同 session 之间可以并发。
 - D 与 Insight 导入依赖 `<workspace>/.codex/sessions/...` rollout 文件存在且 schema 稳定；schema 变化时 D fail-open，Insight 导入返回可诊断错误。
 - 目标 Codex 版本在 `codex exec` 无人值守下会执行 `workflow_controller_ask` 的 per-tool `approval_mode="approve"`，且 streamable HTTP MCP 连接与 `workflow_controller_ask` 长阻塞调用不被客户端超时自动取消；接入真实环境前需验证/固定版本，并规避 openai/codex#29857 的自动取消行为。
@@ -97,10 +97,13 @@ A Codex worker runtime
 - 进程管理：`setsid` 建进程组，`stop()/kill()` 用 `killpg(SIGKILL)`，`weakref.finalize` 兜底；未收到 `turn.completed` 且 `returncode != 0` 时仅在流内无 `ERROR` 时补一条兜底 `ERROR`，失败路径末尾仍发 `ITERATION_END`。
 - stderr 语义：stdout JSONL 仍是唯一 Codex 协议事件来源；stderr 只作诊断 / 状态流，不按物理流推断 query 终态。`cpx` 的状态日志用 `console.error()` 输出（Node.js 中写 stderr 的常规做法，不是错误），Codex 也可能输出 `Reading additional input from stdin...` 与 multiline 诊断 continuation。driver 只把明确的错误标记行记为日志 `ERROR`：行首或空白后的 `ERROR` 后接空白/冒号/等号、行首或单个前缀词后的 `Error:` / `error:`、行首或空白后的 `[ERROR]`、`level=ERROR`。hook trust、`Reading additional input...`、`[cpx-cli]` 状态行和未分类普通行降为 `DEBUG`；本分类不使用 `INFO` / `WARNING`。兜底 `ERROR` 的 stderr 尾部采用「错误行优先 + 普通行限量」两段保留，避免长段正常输出淹没早期真实错误。完整消息形态、日志级别与 tail 映射见 [CLI stderr 观测语义统一设计](./cli-stderr-observability.md)。
 - 子进程工作目录与 `--cd` 一致：`CodexCLIDriver.query()` spawn 时传 `cwd=opts.cwd`，与 claude_cli / opencode 相同；Codex CLI 同时经 argv `--cd <cwd>` 声明工作区。CLI 自身或 hook/子工具依赖进程 cwd 时不得落到 daemon cwd。
+- `codex exec` 的提示词完整放在 argv 中。进程启动后关闭 stdin，避免 Codex 等待额外输入。app-server 使用自己的 stdin 通道。
 
 ### 运行时装配
 
-- Codex provider 查询由 `CodexCLIDriver.query()` 根据通用 provider env 和 `cwd` 完成专用投影：只过滤通用 provider 协议相关的 Anthropic / opencode 凭证；并在注入前清除宿主机 `OPENAI_API_KEY` 与 `WORKFLOW_CONTROLLER_CODEX_*` 凭证残留，仅注入本次 provider 的 `WORKFLOW_CONTROLLER_CODEX_API_KEY`。`CODEX_HOME` 指向 `<workspace>/.codex`；driver 只确保该目录存在，不创建或改写 `config.toml`，已有配置只作为共享基础配置读取。
+以下网关与 catalog 规则适用于 `api_key` provider。订阅 provider 的差异见下一节。
+
+- Codex provider 查询由 `CodexCLIDriver.query()` 根据通用 provider env 和 `cwd` 完成专用投影：只过滤通用 provider 协议相关的 Anthropic / opencode 凭证；并在注入前清除宿主机 `OPENAI_API_KEY` 与 `WORKFLOW_CONTROLLER_CODEX_*` 凭证残留，仅注入本次 provider 的 `WORKFLOW_CONTROLLER_CODEX_API_KEY`。`CODEX_HOME` 指向 `<workspace>/.codex`；driver 只确保该目录存在，不创建或改写 `config.toml`，已有配置只作为共享基础配置读取。该约束的对象是 driver：真实 codex 二进制在非交互且沙箱可写（`workspace-write` / `danger-full-access`）时，会自行向 `config.toml` 末尾追加当前目录的 `[projects."<cwd>"] trust_level = "trusted"`（会话默认 `bypassPermissions` 即属此列）。相应验收只要求原有内容逐字节保留，且追加部分仅含这类项目信任条目。
 - Codex provider 必须显式配置非空 `base_url`；AuthRotator 的 Codex 分支不把全局 `settings.conf default_url` 或宿主 env 中的 `ANTHROPIC_BASE_URL` 提升为 provider URL。缺失或空白 `base_url` 时，`CodexCLIDriver.query()` 在 spawn 前以 rejected_params fail-closed，不回退 Codex 内置 OpenAI provider。显式 `base_url` 经每次 invocation 的 `-c/--config` 覆盖 `model_provider` 与 `model_providers.workflow_controller.*`，并通过其 `env_key` 指定的进程 env 传递密钥；这些覆盖只作用于当前 Codex 子进程，不落盘，也不影响同工作区其他会话或 provider 探测。
 - Codex Worker 要求 base_url 提供 OpenAI Responses 协议。若服务端按 Anthropic/Chat 协议校验请求并返回 `body.messages` / `tool_choice` 类字段错误，或明确报告缺少 `messages` 参数，driver 将错误归一为 `response is not OpenAI Responses format`，与 Reviewer 的 Anthropic Messages 协议不匹配提示保持一致。
 - Responses 网关若明确返回模型转换未实现（如 `convert_request_failed`，或错误正文精确为 `not implemented`），Codex Worker 错误归一为 `gateway does not support this model with OpenAI Responses format`，提示问题在该网关的 OpenAI Responses 模型转换能力而非本地 catalog；Reviewer 仍独立探测。泛化的流断开错误不据此归类。
@@ -123,6 +126,30 @@ A Codex worker runtime
 - Web 设置的「模型供应商 → 添加新供应商 → Worker 运行时」下拉提供 `Codex CLI`，已配置供应商列表使用同一显示名。Codex provider 同时支持 Worker 与 Reviewer：Worker 探测使用 Codex CLI 对应的 OpenAI Responses base URL，并沿用内置 metadata 或 catalog 的默认 reasoning 配置；Reviewer 探测与调度使用 Anthropic Messages base URL，不把 OpenAI Responses base URL 改写成 Anthropic 协议复用。Worker 与 Reviewer 是独立能力，任一通过即可保存 provider；Codex catalog preflight 失败只判定 Worker 失败，Reviewer 仍独立探测。
 - 新建会话的「代理框架」下拉提供 `Codex CLI`；选择后 Worker 模型列表只显示 runtime 匹配且 Worker 检测通过的 provider，Reviewer 模型列表只显示 Reviewer 检测通过的 provider；Worker 与 Reviewer 可绑定不同 provider entry。
 
+### 本地 ChatGPT 订阅
+
+- 保留 `codex_cli` 和显式 provider index。现有 `settings.conf` 的 `api_keys` 列表及 HTTP 管理接口兼容新增 `type: chatgpt_subscription`，省略类型仍是 `api_key`。首版每个服务配置目录只有一个订阅条目，要求 `runtime: codex_cli` 和非空 `model`，拒绝 API key、网关地址与自定义 catalog。Reviewer 候选与能力探测只使用 API 类型。
+- 设置入口沿用 API provider 的字段规整规则，并额外保留订阅类型、允许订阅条目省略 `key`。订阅约束由 provider 解析器校验。
+- 新订阅会话和供应商探测使用 daemon 启动环境中的 `CODEX_HOME`，默认使用 daemon 系统用户的 `~/.codex`。相对路径按 daemon 启动目录解析。Codex CLI 管理该目录的登录凭证、用户配置和会话数据。以同一用户、同一目录登录过即可复用。需要继续用旧的独立订阅目录创建会话时，将 `CODEX_HOME` 指向服务配置目录下的 `codex-subscription`。更换同一个目录中的账号后应创建新会话。全局设置接口在写入前校验 provider 条目的类型及唯一性。
+- 调用方通过 `AuthRotator.resolve_provider_binding()` 获取类型化的 `SubscriptionBinding`，查询通过可选关键字参数 `provider_binding` 显式传入，普通 API 查询省略该参数。认证类型由绑定类型表示，绑定携带绝对目录。Driver 清理继承的认证覆盖变量，只在启动 Codex 子进程时将目录投影为 `CODEX_HOME`。订阅直接运行内置 OpenAI provider，复用现有 JSONL 和每轮 Ask gate，禁用命令包装器。
+- 模型和 provider 环境由 Driver 构建。AuthRotator 将模型、环境和可选的 `SubscriptionBinding` 交给 `query_for_worker_probe()`，并根据返回的事件记录 Worker 能力。API key 条目继续按主干的凭据指纹匹配，订阅条目按类型匹配。
+- `SubscriptionBinding` 是 `Driver` 的可选能力。通用评估方法把绑定转发给查询，`CLIDriverBase` 在公共查询入口执行能力检查。当前由 `CodexCLIDriver` 声明支持，并实现订阅认证和项目 hook 信任检查。
+- Provider 测试用订阅认证路径执行只读推理，探测结果的指纹包含登录目录。`Orchestrator` 启动会话时通过 `AuthRotator.resolve_provider_binding()` 选择目录，用同一绑定验证 Worker 能力与项目 hook 信任，通过后持久化到 `SessionConfig.codex_subscription_home`。恢复时沿用已记录的目录（含旧版独立目录），如与 daemon 默认目录不同则在原目录验证 Worker 能力。验证失败或取消时不提交新目录，重试沿用已记录的目录。FRESH 重新按 daemon 默认目录选择绑定，成功后清除旧原生会话。未记录订阅目录的 API 会话继续按工作区 `.codex` 定位。
+- `Session.resolve_query_binding()` 按已记录目录为轮次和 Breather 上下文探测提供绑定，转录查询使用同一记录定位原生会话。启动、恢复、查询和限流处理仍校验订阅类型，自动轮换不得跨 API 与订阅类型。认证与推理错误由实际 `codex exec` 返回。默认目录的限额标记订阅 provider 条目，其他目录的限额和认证失败只终止对应会话。
+- 首版交付内核 Headless 与 HTTP。`workflow-controller run --provider-index <index>` 和 HTTP 会话启动的 `provider_index` 提供显式绑定。上线验收使用目标 Codex CLI 实测登录、额度、重启续跑、双模式并行、Stop、Ask、子代理进度与 hook 信任；控制台随后使用相同 HTTP 合约。
+- 订阅 Worker 推理失败时保留 Codex 错误和 failed 终态，Headless 收到终态后退出。续跑保留原目录归属，FRESH 重启先验证新绑定，成功后清除旧原生会话并按新绑定记录归属。
+- 全局设置写入和删除 provider 前，拒绝改变或移位正在启动、运行或暂停的 Worker 与 Reviewer 所引用的槽位。异步探测只将结果写回仍匹配原身份和配置的条目，避免旧 catalog 写入订阅条目。
+- Breather 回退探测订阅会话上下文时，将当前模型、工作目录、环境和订阅绑定传给 Driver 的 `query_for_worker_probe()`，用返回的用量事件计算上下文占用，沿用原有超时和进程清理。
+
+### 执行准备与信任校验
+
+Codex Driver 遵循[统一的执行准备与查询生命周期](driver-execution-lifecycle.md)。订阅与 API Key 模式均要求项目信任和三个必需受管 hooks 的当前授权。订阅模式使用绑定的 `CODEX_HOME`，API Key 模式使用工作区的 `.codex`。准备、复查与执行使用同一项目目录和有效的 Codex 环境。
+
+- `prepare_execution()` 在受管 hooks 就绪后，通过 Codex app-server 准备并确认授权。仅当工作区的 `.codex/hooks.json` 与 axcor 生成的内容完全一致，才允许按 Codex 返回的 key 和定义哈希补齐首次授权。配置通过 Codex 的版本化接口合并写入，保留其他项目和 hook 条目，写入后重新确认实际授权。
+- `query()` 每轮通过 `hooks/list` 只读复查。任何必需 hook 缺失、禁用或授权失效时，返回查询错误并阻止 Ask gate 和 `codex exec` 启动。已经确认过的必需授权缺失时，`prepare_execution()` 也报错，包括服务重启后再次恢复。
+- `prepare_and_query()` 允许直接调用者首次完成上述准备，再进入同一查询路径。评估、供应商探测和 Breather 上下文探测沿用各自的查询入口。仅在执行依赖受管 hooks 时检查其授权。
+- 专项验收覆盖两种认证模式的首次准备、启动后禁用或删除 `Stop` 授权后的查询失败、服务重启后恢复失败，以及两种模式的实际调用均要求 Codex 执行 hook 信任检查。
+
 ## 6. 控制面（B / C / D）
 
 ### 模块 B：控制面 command hooks
@@ -137,16 +164,10 @@ A Codex worker runtime
   query/session 相关信息只通过
   hook payload 或 invocation env 传递；`codex_cli.query()` 只接收注入的
   hooks 配置，A 不 import B。
-  跨重启或升级导致解释器路径变化时，旧 hooks 会按未知配置拒绝；确认工作区
-  无需保留后删除 `.codex/hooks.json` 并重启 Workflow Controller 重建。
-- B 的 hook 信任策略：Workflow Controller 发起的 Codex CLI invocation 必须显式传入
-  `--dangerously-bypass-hook-trust`。Codex 对非 managed hooks 按当前定义
-  hash 做持久信任，B 启用时生成的 relay hook 不能依赖用户交互执行 `/hooks`
-  完成信任。该 flag 只允许作用于本次 Workflow Controller 受控 invocation，不得写入用户
-  alias、全局配置或影响用户手工运行的 Codex；同时需在日志中标记 hook trust
-  bypass，Codex 自身的重复提示降级为 debug。该 flag 会放行本次所有 active
-  的 non-managed hooks，因此 B 的启用
-  检查必须拒绝未知 hooks。
+  启动命令切换 Python 别名时，若两个别名位于同一目录并指向同一文件，
+  复用原 hooks 命令和定义哈希。别名在不同目录或指向不同文件时，按未知配置拒绝；
+  确认无需保留原定义后可删除 `.codex/hooks.json`，由 Workflow Controller 重建。
+- B 的受管 hooks 按上文的执行准备接口登记授权，由 Codex 依据当前定义哈希实施信任检查。
 
 #### Stop 协议映射
 

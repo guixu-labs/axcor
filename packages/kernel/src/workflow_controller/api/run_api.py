@@ -367,6 +367,152 @@ class RunAPI:
         except RunNotFoundError as e:
             raise RunApiNotFoundError(e.args[0] if e.args else run_id) from e
 
+    # ── 回滚查询与异步请求面 ────────────────────────────────────
+
+    async def list_run_scopes(self, run_id: str) -> list[dict[str, Any]]:
+        """run 的作用域查询（树不在内存时按盘上配置重建；未开启隔离或 run 已无运行时为空列表）。"""
+        try:
+            return await self._coord.list_run_scopes(run_id)
+        except RunNotFoundError as e:
+            raise RunApiNotFoundError(e.args[0] if e.args else run_id) from e
+
+    async def list_run_checkpoints(
+        self, run_id: str, *, scope_id: str | None = None
+    ) -> list[dict[str, Any]]:
+        """run 的检查点查询（scope_checkpoints 行；可按作用域过滤）。"""
+        try:
+            return await self._coord.list_run_checkpoints(run_id, scope_id=scope_id)
+        except RunNotFoundError as e:
+            raise RunApiNotFoundError(e.args[0] if e.args else run_id) from e
+
+    async def get_run_operation(self, run_id: str, operation_id: str) -> dict[str, Any]:
+        """异步操作状态查询（经驱动 get_operation op；run 无运行时为状态错误）。"""
+        try:
+            return await self._coord.request_driver_op(
+                run_id, "get_operation", {"operation_id": operation_id}
+            )
+        except RunNotFoundError as e:
+            raise RunApiNotFoundError(e.args[0] if e.args else run_id) from e
+        except LookupError as e:
+            raise RunApiNotFoundError(str(e)) from e
+        except RuntimeError as e:
+            raise RunApiInvalidStateError(str(e)) from e
+
+    async def request_run_rollback(
+        self,
+        run_id: str,
+        *,
+        node_id: str,
+        client_op_id: str,
+        expected_epoch: int,
+        scope_id: str | None = None,
+        checkpoint_id: str | None = None,
+        expected_root_epoch: int | None = None,
+        reason: str = "",
+    ) -> dict[str, Any]:
+        """节点回滚请求（异步）：转发驱动 rollback_node op，返回 operation_id。
+
+        显式给出的 checkpoint_id 先对 run 的检查点记录核验存在（无有效
+        检查点明确拒绝）；目标已集成（passed）时为已合并回滚，须另携带
+        旧根代次 expected_root_epoch（取 run 作用域查询的根行值）；其余
+        前置（traceback 开关、代次）由驱动在受理时校验。
+        """
+        if checkpoint_id:
+            rows = await self.list_run_checkpoints(run_id)
+            if not any(row["checkpoint_id"] == checkpoint_id for row in rows):
+                raise ValueError(f"检查点不存在于该 run：{checkpoint_id}")
+        args: dict[str, Any] = {
+            "node_id": node_id,
+            "client_op_id": client_op_id,
+            "expected_epoch": expected_epoch,
+        }
+        if scope_id is not None:
+            args["scope_id"] = scope_id
+        if checkpoint_id is not None:
+            args["checkpoint_id"] = checkpoint_id
+        if expected_root_epoch is not None:
+            args["expected_root_epoch"] = expected_root_epoch
+        if reason:
+            args["reason"] = reason
+        try:
+            return await self._coord.request_driver_op(run_id, "rollback_node", args)
+        except RunNotFoundError as e:
+            raise RunApiNotFoundError(e.args[0] if e.args else run_id) from e
+        except RuntimeError as e:
+            raise RunApiInvalidStateError(str(e)) from e
+
+    async def request_run_rollback_nodes(
+        self,
+        run_id: str,
+        *,
+        targets: list[dict[str, Any]],
+        client_op_id: str,
+        expected_root_epoch: int | None = None,
+        reason: str = "",
+    ) -> dict[str, Any]:
+        """批量节点回滚请求（异步）：转发驱动 rollback_nodes op，返回 operation_id。
+
+        targets 每项携带 node_id 与 expected_epoch（可选 scope_id 与
+        checkpoint_id）；每个显式给出的 checkpoint_id 先对 run 的检查点
+        记录核验存在（无有效检查点明确拒绝）；其余前置（traceback 开关、
+        映射/代次、目标归并）由驱动在受理时校验。含已合并目标时须另携
+        带旧根代次 expected_root_epoch。
+        """
+        if not isinstance(targets, list) or not targets:
+            raise ValueError("targets 须为非空列表")
+        explicit_checkpoints: list[str] = []
+        for entry in targets:
+            if not isinstance(entry, dict) or not entry.get("node_id"):
+                raise ValueError("targets 每项须为携带 node_id 的对象")
+            if entry.get("checkpoint_id"):
+                explicit_checkpoints.append(str(entry["checkpoint_id"]))
+        if explicit_checkpoints:
+            rows = await self.list_run_checkpoints(run_id)
+            known = {row["checkpoint_id"] for row in rows}
+            missing = [cp for cp in explicit_checkpoints if cp not in known]
+            if missing:
+                raise ValueError(f"检查点不存在于该 run：{', '.join(missing)}")
+        args: dict[str, Any] = {
+            "targets": [
+                {
+                    "node_id": entry["node_id"],
+                    "expected_epoch": entry.get("expected_epoch"),
+                    **(
+                        {"scope_id": entry["scope_id"]} if entry.get("scope_id") is not None else {}
+                    ),
+                    **(
+                        {"checkpoint_id": entry["checkpoint_id"]}
+                        if entry.get("checkpoint_id") is not None
+                        else {}
+                    ),
+                }
+                for entry in targets
+            ],
+            "client_op_id": client_op_id,
+        }
+        if expected_root_epoch is not None:
+            args["expected_root_epoch"] = expected_root_epoch
+        if reason:
+            args["reason"] = reason
+        try:
+            return await self._coord.request_driver_op(run_id, "rollback_nodes", args)
+        except RunNotFoundError as e:
+            raise RunApiNotFoundError(e.args[0] if e.args else run_id) from e
+
+    async def reload_run_definition(
+        self, run_id: str, program_path: str | Path | None = None
+    ) -> dict[str, Any]:
+        """重读当前工作流定义并换装到现有 run（保留节点状态与产物，仅暂停态受理）。
+
+        program_path 缺省重读 run 的原始程序位置，显式新路径按新位置重读。
+        """
+        try:
+            return await self._coord.reload_run_definition(run_id, program_path)
+        except RunNotFoundError as e:
+            raise RunApiNotFoundError(e.args[0] if e.args else run_id) from e
+        except RuntimeError as e:
+            raise RunApiInvalidStateError(str(e)) from e
+
     # ── 驱动通道与事件 ──────────────────────────────────────────
 
     async def fetch_events(

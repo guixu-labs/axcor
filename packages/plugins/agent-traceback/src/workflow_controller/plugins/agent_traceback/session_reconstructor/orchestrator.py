@@ -39,7 +39,7 @@ import os
 import time
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, NamedTuple, TextIO
+from typing import TYPE_CHECKING, Any, NamedTuple
 from uuid import uuid4
 
 from workflow_controller.config.settings import SessionConfig
@@ -234,7 +234,6 @@ class ReconstructOrchestrator:
             if not log.finalized:
                 with contextlib.suppress(Exception):
                     log.write("phase=failed error=unexpected exception")
-            log.close()
 
     async def _run_transcribe(
         self,
@@ -632,30 +631,35 @@ class _ReconstructSource(NamedTuple):
 
 
 class _ImportLogger:
-    """导入日志文件写入器：行缓冲覆盖写，行首带时间戳；log_path 为空时不写。"""
+    """导入日志文件写入器：初始化覆盖建文件、逐行追加写，行首带时间戳；log_path 为空时不写。"""
 
     def __init__(self, log_path: Path | None) -> None:
-        # 句柄跨整个导入生命周期、由 close() 统一关闭，无法收窄为 with 块
-        self._fp: TextIO | None = None
+        # 句柄不跨导入生命周期持有：init 截断建文件，write 逐行打开追加
+        self._log_path = log_path
         if log_path is not None:
             log_path.parent.mkdir(parents=True, exist_ok=True)
-            self._fp = open(log_path, "w", encoding="utf-8", buffering=1)  # noqa: SIM115
+            # 日志含重放命令摘要，只对本机用户可读：创建即 0600，不留默认 umask 的可读窗口
+            fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                with contextlib.suppress(OSError):
+                    os.fchmod(fd, 0o600)
+            finally:
+                os.close(fd)
         # 终态 phase 是否已写出（成功 phase=complete 或显式失败 phase=failed）
         self.finalized = False
 
     def write(self, line: str) -> None:
-        if self._fp is not None:
-            self._fp.write(f"{_now()} {line}\n")
+        if self._log_path is not None:
+            # 重放中的 rm -rf 可能连日志目录一起删掉：重建时同样创建即 0600，不落回 umask
+            self._log_path.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(self._log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            with os.fdopen(fd, "a", encoding="utf-8") as fp:
+                fp.write(f"{_now()} {line}\n")
 
     def finish(self, line: str) -> None:
         """写出终态 phase 行；finally 据此判断是否需补写意外失败行。"""
         self.write(line)
         self.finalized = True
-
-    def close(self) -> None:
-        if self._fp is not None:
-            with contextlib.suppress(OSError):
-                self._fp.close()
 
 
 def _capture_dir_flags(target_cwd: Path) -> tuple[bool, bool]:

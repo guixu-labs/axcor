@@ -18,9 +18,11 @@ from __future__ import annotations
 
 import io
 import os
+import shutil
 import subprocess
 import tarfile
 from typing import TYPE_CHECKING
+from urllib.parse import unquote
 
 import pytest
 
@@ -38,11 +40,16 @@ if TYPE_CHECKING:
 
 WRITER_LOCAL_PATHSPECS = ("op/build", "*.log")
 
+# git 一律走绝对路径（CodeCheck G.EDV.05）；测试环境缺 git 直接失败
+_GIT = shutil.which("git")
+if _GIT is None:
+    raise RuntimeError("测试需要 git 可执行文件")
+
 
 def _run_git(args: Sequence[str], cwd: Path) -> str:
     """测试侧 git 调用：失败即断言。"""
     proc = subprocess.run(
-        ["git", *args],
+        [_GIT, *args],
         cwd=cwd,
         capture_output=True,
         text=True,
@@ -52,9 +59,11 @@ def _run_git(args: Sequence[str], cwd: Path) -> str:
     return proc.stdout
 
 
-def _run_git_bytes(args: Sequence[str], cwd: Path, *, input: bytes | None = None) -> bytes:
+def _run_git_bytes(args: Sequence[str], cwd: Path, *, stdin_data: bytes | None = None) -> bytes:
     """测试侧 git 调用（字节输出，路径不转码）：失败即断言。"""
-    proc = subprocess.run(["git", *args], cwd=cwd, capture_output=True, check=False, input=input)
+    proc = subprocess.run(
+        [_GIT, *args], cwd=cwd, capture_output=True, check=False, input=stdin_data
+    )
     assert proc.returncode == 0, proc.stderr
     return proc.stdout
 
@@ -89,7 +98,7 @@ def _collect_files(root: Path, skip_top: set[str] = frozenset()) -> dict[str, by
 def _extract_commit_tree(repo_dir: Path, commit: str, dest: Path) -> None:
     """把私有仓某提交的树解包到 dest。"""
     archive = subprocess.run(
-        ["git", "--git-dir", str(repo_dir), "archive", commit],
+        [_GIT, "--git-dir", str(repo_dir), "archive", commit],
         capture_output=True,
         check=True,
     ).stdout
@@ -119,8 +128,9 @@ async def test_import_baseline_captures_full_root_state(tmp_path: Path) -> None:
     _extract_commit_tree(repository.repo_dir, refs.seed_checkpoint, extracted)
     extracted_files = _collect_files(extracted)
     mirror_prefix = f"{INNER_GIT_RESERVED_PATH}/"
+    prefix_len = len(mirror_prefix)
     mirror_files = {
-        path[len(mirror_prefix) :]: content
+        path[prefix_len:]: content
         for path, content in extracted_files.items()
         if path.startswith(mirror_prefix)
     }
@@ -201,6 +211,53 @@ async def test_first_layer_scope_materializes_writer_local_from_seed(
     assert parent == refs.integration_head
 
 
+async def test_scope_key_with_colon_maps_to_valid_branch(tmp_path: Path) -> None:
+    """子图节点式作用域键（含冒号）：分支名与目录名按转义键映射，作用域键不变。"""
+    root = tmp_path / "root"
+    root.mkdir()
+    _make_user_workspace(root)
+    repository, refs = await _imported_repository(root)
+
+    workspace = await repository.create_scope_workspace(
+        "gen:child-w1", base_commit=refs.integration_head
+    )
+
+    assert workspace.scope_key == "gen:child-w1"
+    assert workspace.branch == "scope/gen%3Achild-w1"
+    assert workspace.path == repository.workspaces_dir / "gen~3Achild-w1"
+    # 记录故障模式：OpenCode 等 CLI 按 URL 解码目录名时，~XX 不被改写、仍命中真实目录
+    assert (repository.workspaces_dir / unquote(workspace.path.name)).is_dir()
+    _run_git(["check-ref-format", "--branch", workspace.branch], repository.repo_dir)
+    assert await repository.resolve_ref(f"refs/heads/{workspace.branch}") == workspace.base_commit
+
+
+async def test_scope_key_with_escape_sequence_stays_distinct(tmp_path: Path) -> None:
+    """键自带 %XX 字样不与含冒号键的转义结果冲突。"""
+    root = tmp_path / "root"
+    root.mkdir()
+    _make_user_workspace(root)
+    repository, refs = await _imported_repository(root)
+
+    colon = await repository.create_scope_workspace("a:b-w1", base_commit=refs.integration_head)
+    literal = await repository.create_scope_workspace("a%3Ab-w1", base_commit=refs.integration_head)
+
+    assert colon.branch == "scope/a%3Ab-w1"
+    assert literal.branch == "scope/a%253Ab-w1"
+    assert colon.path != literal.path
+    assert await repository.resolve_ref(
+        f"refs/heads/{colon.branch}"
+    ) != await repository.resolve_ref(f"refs/heads/{literal.branch}")
+
+
+def test_reuse_existing_percent_encoded_scope_directory(tmp_path: Path) -> None:
+    """沿用路径编码切换前以 %XX 创建的旧目录名。"""
+    repository = WorkspaceRepository(tmp_path, "run-id")
+    workspace = repository.workspaces_dir / "gen%3Achild-w1"
+    workspace.mkdir(parents=True)
+
+    assert repository.workspace_dir_for("gen:child-w1") == workspace
+
+
 async def test_import_baseline_without_strippable_paths_keeps_line_at_seed(
     tmp_path: Path,
 ) -> None:
@@ -251,11 +308,11 @@ async def test_git_output_round_trips_non_utf8_paths(tmp_path: Path) -> None:
     # macOS 文件系统拒绝非法 UTF-8 文件名，经 cacheinfo 以字节 argv 注入索引
     raw_path = b"caf\xe9.bin"
     blob_sha = _run_git_bytes(
-        ["hash-object", "-w", "--stdin"], repository.repo_dir, input=b"payload"
+        ["hash-object", "-w", "--stdin"], repository.repo_dir, stdin_data=b"payload"
     ).strip()
     subprocess.run(
         [
-            b"git",
+            os.fsencode(_GIT),
             b"update-index",
             b"--add",
             b"--cacheinfo",
@@ -266,21 +323,21 @@ async def test_git_output_round_trips_non_utf8_paths(tmp_path: Path) -> None:
         check=True,
     )
 
-    paths = await repository._list_index_paths(("*",))
+    paths = await getattr(repository, "_list_index_paths")(("*",))
     assert b"caf\xe9.bin" in {os.fsencode(path) for path in paths}
     decoded_path = next(path for path in paths if os.fsencode(path) == raw_path)
 
     # argv 回灌（checkout 物化同源）：按解码后的路径匹配须命中
-    listed = await repository._run_repo_git(
+    listed = await getattr(repository, "_run_repo_git")(
         ["ls-files", "-z", "--", decoded_path], work_tree=root, cwd=root
     )
     assert listed.strip("\0") == decoded_path
 
     # stdin 回灌（剥除路径同源）：force-remove 须按原始字节命中
-    await repository._run_repo_git(
+    await getattr(repository, "_run_repo_git")(
         ["update-index", "-z", "--force-remove", "--stdin"],
         work_tree=root,
         cwd=root,
-        input="\0".join(paths) + "\0",
+        stdin_text="\0".join(paths) + "\0",
     )
     assert b"caf\xe9.bin" not in _run_git_bytes(["ls-files", "-z"], repository.repo_dir)

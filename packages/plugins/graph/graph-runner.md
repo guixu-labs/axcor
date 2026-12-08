@@ -144,7 +144,7 @@ flowchart TD
 
 ```yaml
 workflow: my-workflow       # graph_id 后缀
-max_parallel: 2              # asyncio.Semaphore 限流（仅 bash 节点）
+max_parallel: 2              # 并发准入上限（run 平面），翻译期转 int 且须 >= 1
 variables: { OP: '{{argv.OP}}' }
 nodes:
   - id: setup
@@ -166,6 +166,10 @@ nodes:
 
 > agent 节点单轮执行（LoopConfig max_iterations=1, evaluator=always_complete），
 > 通过/失败由验收脚本判定；失败后可从 Graph 页续跑重试，不在 session 内多轮自纠错。
+
+> `max_parallel` 与 `rollback_budget` 在翻译期统一转 int 并校验：`max_parallel >= 1`、`rollback_budget >= 0`（显式 `0` 表示禁用回滚；缺省 `2`）。字符串数字（如 `"2"`）被接受，其他非整数或越界值在翻译期报错，不进入调度。
+
+> 验收输出三级判定：一级取最后一个非空行按**词边界**匹配 verdict 关键词（`password` 不命中 `pass`、`failures` 与 `failed` 同为负面）；负面词命中但整行属于「`0 failed` / `failures: 0` / `0 fails` / `no failures`」这类零失败表述（复数与冒号/等号变体同认）时不判定，放行到二级整行 verdict，仍无结论再交三级后备 agent。
 
 ## 架构
 

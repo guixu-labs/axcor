@@ -1,0 +1,4 @@
+{
+  "directory_env": "CANNBOT_PROXY_DIR",
+  "home_directories": [".context-insight/proxy", ".cannbot-insight/proxy"]
+}

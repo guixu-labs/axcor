@@ -32,6 +32,7 @@ from workflow_controller.api.run_api import RunAPI
 from workflow_controller.api.session_api import SessionAPI
 from workflow_controller.api.usage_api import UsageAPI
 from workflow_controller.api.watchdog_api import WatchdogAPI
+from workflow_controller.core.orchestrator import InstanceAlreadyRunningError
 from workflow_controller.core.run_coordinator import RunCoordinator
 from workflow_controller.hooks.server import HookServerStartupError
 from workflow_controller.store.run_events_cursor import RunEventsCursor
@@ -120,6 +121,12 @@ async def boot(
 
     set_config_runtime(config.runtime)
 
+    cfg_dir = settings_dir or default_config_dir()
+    auth_rotator = AuthRotator(
+        state_path=cfg_dir / "auth_state.json",
+        env_path=cfg_dir / ".env",
+        runtime=config.runtime,
+    )
     # 存储目录解耦：sessions.json / 默认 events.db 绑定到启动期 cwd，不再随
     # 可变的 config.project_dir 漂移。切项目后 yaml 指针变了，但运行期存储位置
     # 不动，重启也从同一固定位置加载，根治「重启后 session 闪现/丢失」。
@@ -128,21 +135,18 @@ async def boot(
         config,
         default_project_dir=Path.cwd(),
         hook_server_port_override=hook_port,
+        auth_rotator=auth_rotator,
     )
     orch.config_path = config_path  # type: ignore[attr-defined]
-    cfg_dir = settings_dir or default_config_dir()
     orch.cfg_dir = cfg_dir  # type: ignore[attr-defined]  # recent_dirs.json 等主机本地状态存此（与 auth_state.json 同目录）
     # 插件用户覆盖配置与主机本地状态同根；kernel 侧 registry 不 import core，
     # 由组合根在此重定向（settings-dir 覆盖随之生效）
     orch.plugin_registry.user_config_dir = cfg_dir / "plugins"
-    orch.auth_rotator = AuthRotator(
-        state_path=cfg_dir / "auth_state.json",
-        env_path=cfg_dir / ".env",
-        runtime=config.runtime,
-    )
     try:
         await orch.start()
     except HookServerStartupError as exc:
+        raise BootError(str(exc)) from exc
+    except InstanceAlreadyRunningError as exc:
         raise BootError(str(exc)) from exc
     # boot 恢复序（组合根单处排序）：归属恢复（缓存重建+补铸，须先于一切
     # session 活动；名册空不触账面）→ run 平面装配 → run 恢复

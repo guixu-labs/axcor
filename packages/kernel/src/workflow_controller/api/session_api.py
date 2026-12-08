@@ -35,7 +35,11 @@ from workflow_controller.core.runs import RunKind, RunNotFoundError
 from workflow_controller.driver.anthropic_http import AnthropicHttpClient
 from workflow_controller.driver.opencode import _resolve_opencode_db_path
 from workflow_controller.session.events import Event, EventType, outcome_kind_for_reason
-from workflow_controller.transcript.sources import claude_config_dirs, resolve_claude_session_path
+from workflow_controller.transcript.sources import (
+    claude_config_dirs,
+    resolve_claude_session_path,
+    resolve_transcript_source,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -60,6 +64,7 @@ class ReviewerStartOverrides:
     enabled: bool | None = None
     thinking_mode: str | None = None
     thinking_budget_tokens: int | None = None
+    max_tokens: int | None = None
 
 
 if TYPE_CHECKING:
@@ -166,6 +171,8 @@ def _remove_artifact(base: Path, artifact: str) -> str | None:
     try:
         target = (base / artifact.rstrip("/")).resolve()
         target.relative_to(base)  # ValueError → 逃出 cwd，跳过
+        if target == base:
+            raise ValueError  # `.` / `docs/..` 解析回 cwd 本身，不得整删
     except (OSError, ValueError):
         logger.warning("delete: skip out-of-cwd or invalid artifact %r", artifact)
         return None
@@ -301,7 +308,7 @@ class SessionInfo:
     # 会话自身 reviewer 开关（None=未配置，回落全局 config.reviewer.enabled）。
     # 前端输入门控/回复模式按钮据此按会话区分，而非一律套全局配置。
     reviewer_enabled: bool | None = None
-    # 会话启动时冻结的 reviewer 任务目标；None=旧快照缺字段。
+    # 会话当前生效的 reviewer 任务目标（启动时取自项目配置，会话内可更新）；None=旧快照缺字段。
     reviewer_task_goal: str | None = None
     provider_index: int | None = None
     reviewer_provider_index: int | None = None
@@ -627,20 +634,79 @@ class SessionAPI:
         return resolve_runtime(session_runtime or self._orch.config.runtime)
 
     def transcript_context(self, session_id: str) -> dict[str, Any] | None:
-        """轻量取转录定位字段（native_session_id/name/cwd）；session 不在池内返回 None。
-
-        无 get_session 的名称同步与链填充副作用，供转录源定位消费。
-        """
+        """读取内存或持久会话的转录定位字段，不恢复池驻留。"""
         session = self._orch.pool.get(session_id)
         if session is None:
-            return None
-        config = getattr(session, "config", None)
+            row = self._orch.event_router.get_session_sync(session_id)
+            if row is None:
+                return None
+            native_session_id = row["native_session_id"]
+            config = json.loads(row["config_json"] or "{}")
+            if not isinstance(config, dict):
+                raise ValueError("Invalid stored Axcor session configuration")
+            name = config.get("name") or row["name"]
+        else:
+            native_session_id = session.native_session_id
+            cfg = session.config
+            config = {
+                "runtime": cfg.runtime,
+                "cwd": cfg.cwd,
+                "env_overrides": cfg.env_overrides,
+                "cli_wrapper": cfg.cli_wrapper,
+                "codex_subscription_home": cfg.codex_subscription_home,
+            }
+            name = cfg.name
         return {
-            "native_session_id": getattr(session, "native_session_id", None),
-            "name": getattr(config, "name", "") or session_id,
-            "cwd": getattr(config, "cwd", "") or "",
-            "env_overrides": getattr(config, "env_overrides", None),
-            "cli_wrapper": getattr(config, "cli_wrapper", "") or "",
+            "native_session_id": native_session_id,
+            "name": name or session_id,
+            "runtime": config.get("runtime") or "",
+            "cwd": config.get("cwd") or "",
+            "env_overrides": config.get("env_overrides"),
+            "cli_wrapper": config.get("cli_wrapper") or "",
+            "codex_subscription_home": config.get("codex_subscription_home"),
+        }
+
+    def locate_transcript_source(self, session_id: str) -> dict[str, Any]:
+        """按 Axcor 会话 ID 返回已有转录文件的定位结果。
+
+        业务失败（会话不存在、原生 ID 未登记、存储配置损坏、文件缺失）返回 ok:false。
+        SQLite 锁忙等基础设施故障由 HTTP 层返回 500。
+        """
+        try:
+            context = self.transcript_context(session_id)
+            if context is None:
+                return {"ok": False, "error": "Axcor session not found"}
+            native_id = context["native_session_id"]
+            if not native_id:
+                return {"ok": False, "error": "Axcor session has no native session ID"}
+            runtime = context["runtime"] or self.effective_runtime(session_id)
+            cwd = context["cwd"]
+            env_overrides = context["env_overrides"]
+            if env_overrides is not None and not isinstance(env_overrides, dict):
+                raise TypeError("Invalid stored env_overrides")
+            env = dict(env_overrides or {})
+            if cwd:
+                env.setdefault("PWD", cwd)
+            source = resolve_transcript_source(
+                native_id,
+                runtime=runtime,
+                cwd=cwd,
+                env=env,
+                scan_user_homes=self.claude_scan_user_homes(),
+                codex_subscription_home=context["codex_subscription_home"],
+                cli_wrapper=context["cli_wrapper"],
+            )
+            if source is None:
+                return {"ok": False, "error": f"No transcript source for runtime {runtime}"}
+            if not source.path.is_file():
+                return {"ok": False, "error": f"Transcript file not found for session {native_id}"}
+        except (TypeError, ValueError, OSError) as exc:
+            return {"ok": False, "error": str(exc)}
+        return {
+            "ok": True,
+            "source": source.kind,
+            "sessionId": native_id,
+            "filePath": str(source.path.absolute()),
         }
 
     def providers_snapshot(self) -> dict[str, Any]:
@@ -777,6 +843,10 @@ class SessionAPI:
 
     async def set_session_reviewer_mode(self, session_id: str, mode: str) -> None:
         await self._orch.set_session_reviewer_mode(session_id, mode)
+
+    async def set_session_reviewer_task_goal(self, session_id: str, task_goal: str) -> str:
+        """更新会话当前生效的 reviewer 任务目标，返回保存后的值。"""
+        return await self._orch.set_session_reviewer_task_goal(session_id, task_goal)
 
     async def restart(self, session_id: str) -> None:
         await self._assert_session_writable(session_id)
@@ -1205,6 +1275,7 @@ class SessionAPI:
             provider_index=reviewer_provider_index,
             timeout_seconds=reviewer_config.timeout_seconds,
             thinking_budget_tokens=reviewer_config.thinking_budget_tokens,
+            max_tokens=reviewer_config.max_tokens,
             thinking_mode=reviewer_config.thinking_mode,
             task_goal=reviewer_config.task_goal,
         )
@@ -1233,6 +1304,7 @@ class SessionAPI:
             project_dir,
             self._orch.config.reviewer,
             budget_override=reviewer.thinking_budget_tokens,
+            max_tokens_override=reviewer.max_tokens,
             mode_override=reviewer.thinking_mode,
         )
         reviewer_mode = getattr(self._orch, "reviewer_mode", "auto")
@@ -1250,6 +1322,7 @@ class SessionAPI:
             timeout_seconds=src.reviewer.timeout_seconds,
             thinking_mode=thinking.mode,
             thinking_budget_tokens=thinking.budget_tokens,
+            max_tokens=thinking.max_tokens,
             task_goal=task_goal,
         )
 

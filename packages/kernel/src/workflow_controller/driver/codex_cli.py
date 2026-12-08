@@ -22,10 +22,12 @@ import json
 import logging
 import os
 import re
+import sqlite3
 from collections import deque
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
+from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple, override
 from urllib.parse import urlsplit, urlunsplit
 
 from workflow_controller.driver.cli_base import (
@@ -42,14 +44,23 @@ from workflow_controller.driver.codex_catalog import (
     INVALID_MODEL_CATALOG_ERROR,
     validate_provider_catalog,
 )
+from workflow_controller.driver.codex_hook_trust import (
+    CodexHookResponseIncompleteError,
+    CodexHookResponseTooLargeError,
+    CodexHookVersionConflictError,
+    check_codex_hook_trust,
+)
 from workflow_controller.driver.codex_store import SubagentProgressMonitor
 from workflow_controller.driver.hooks import CodexHookConfigWriter
+from workflow_controller.driver.provider_env_builder import ProviderEnvBuilder
 from workflow_controller.hooks.server import HookServerStartupError
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Iterator
 
     from workflow_controller.driver.hooks import DriverHooks
+    from workflow_controller.driver.protocol import SubscriptionBinding
+    from workflow_controller.driver.provider_env_builder import ProviderSettings
     from workflow_controller.driver.runtime_gate import PerQueryGate
     from workflow_controller.session.events import Event
 
@@ -59,11 +70,6 @@ _KNOWN_SANDBOX_MODES = {"read-only", "workspace-write", "danger-full-access"}
 _STDERR_LINE_LOG_CHARS = 300
 _STDERR_TAIL_LINES = 20
 _STDERR_ERROR_TAIL_LINES = 20
-_STDERR_STATUS_PREFIXES = (
-    "Reading additional input from stdin...",
-    "[cpx-cli]",
-)
-
 _CODEX_SECRET_PREFIXES = (
     "ANTHROPIC_",
     "OPENCODE_",
@@ -71,15 +77,13 @@ _CODEX_SECRET_PREFIXES = (
 )
 _CODEX_PROVIDER_SECRET_PREFIXES = ("WORKFLOW_CONTROLLER_CODEX_",)
 _CODEX_PROVIDER_SECRET_KEYS = {"OPENAI_API_KEY"}
+_HOOK_TRUST_TIMEOUT = 5.0
+_HOOK_TRUST_DRAIN_TIMEOUT = 1.0
 _CODEX_INTERNAL_PROVIDER_FIELDS = {"model_catalog_path"}
 _CODEX_HOOK_ENV_KEYS = {
     "WORKFLOW_CONTROLLER_HOOK_SERVER_URL",
 }
-_HOOK_TRUST_WARNING_MARKERS = (
-    "--dangerously-bypass-hook-trust",
-    "Enabled hooks may run without review for this invocation.",
-)
-_RATE_LIMIT_ERROR_MARKERS = ("rate limit", "too many requests")
+_RATE_LIMIT_ERROR_MARKERS = ("rate limit", "too many requests", "hit your usage limit")
 _OPENAI_RESPONSES_PROTOCOL_MARKERS = (
     "body.messages: field required",
     "body.tool_choice: input should be a valid dict",
@@ -91,7 +95,9 @@ _GATEWAY_RESPONSES_MODEL_UNSUPPORTED_ERROR = (
 _AUTH_STATUS_RE = re.compile(r"\b(?:401|403)\b")
 _RATE_LIMIT_STATUS_RE = re.compile(r"\b429\b")
 _RATE_LIMIT_RESET_RE = re.compile(
-    r"\b(?:resets?|try again)\s+at\s+(\d{1,2}:\d{2})\b",
+    r"\b(?:resets?|try again)\s+at\s+"
+    r"(?:(?P<month_day>[a-z]{3} \d{1,2})(?:st|nd|rd|th)?, (?P<year>\d{4}) )?"
+    r"(?P<time>\d{1,2}:\d{2})(?P<period> [ap]m)?\b",
     re.IGNORECASE,
 )
 _RATE_LIMIT_FALLBACK = timedelta(hours=5)
@@ -110,22 +116,35 @@ def _codex_config_overrides(
     base_url: str,
     model_catalog: Path | None = None,
     gate_url: str | None = None,
+    *,
+    subscription: bool = False,
 ) -> list[str]:
-    if not base_url:
+    """Build invocation-local provider and gate overrides."""
+    if not base_url and not subscription:
         raise ValueError("codex_cli requires an explicit provider base_url")
 
-    overrides = [
-        "-c",
-        'model_provider="workflow_controller"',
-        "-c",
-        f"model_providers.workflow_controller.name={json.dumps('Workflow Controller provider')}",
-        "-c",
-        f"model_providers.workflow_controller.base_url={json.dumps(_responses_base_url(base_url))}",
-        "-c",
-        'model_providers.workflow_controller.env_key="WORKFLOW_CONTROLLER_CODEX_API_KEY"',
-        "-c",
-        'model_providers.workflow_controller.wire_api="responses"',
-    ]
+    if subscription:
+        overrides = [
+            "-c",
+            'model_provider="openai"',
+            "-c",
+            'forced_login_method="chatgpt"',
+            "-c",
+            'chatgpt_base_url="https://chatgpt.com/backend-api"',
+        ]
+    else:
+        overrides = [
+            "-c",
+            'model_provider="workflow_controller"',
+            "-c",
+            f"model_providers.workflow_controller.name={json.dumps('Workflow Controller provider')}",
+            "-c",
+            f"model_providers.workflow_controller.base_url={json.dumps(_responses_base_url(base_url))}",
+            "-c",
+            'model_providers.workflow_controller.env_key="WORKFLOW_CONTROLLER_CODEX_API_KEY"',
+            "-c",
+            'model_providers.workflow_controller.wire_api="responses"',
+        ]
     if model_catalog is not None:
         overrides.extend(
             [
@@ -176,16 +195,25 @@ def _resolve_model_catalog(
 def _codex_proc_env(
     env: dict[str, str] | None,
     cwd: str | None = None,
+    *,
+    provider_binding: SubscriptionBinding | None = None,
 ) -> dict[str, str]:
     """Build a process-private Codex environment over a shared config home."""
     provider_env = env or {}
-    api_key = str(provider_env.get("ANTHROPIC_API_KEY", "")).strip()
-    if not api_key:
-        raise ValueError("codex_cli requires a provider API key")
+    if provider_binding is None:
+        api_key = str(provider_env.get("ANTHROPIC_API_KEY", "")).strip()
+        if not api_key:
+            raise ValueError("codex_cli requires a provider API key")
 
-    merged = {**os.environ, **(env or {})}
+    merged = {**os.environ, **provider_env}
     projected = {}
     for key, value in merged.items():
+        if (
+            provider_binding is not None
+            and key.startswith(("CODEX_", "OPENAI_"))
+            and key != "CODEX_CA_CERTIFICATE"
+        ):
+            continue
         is_secret_key = key.startswith(_CODEX_SECRET_PREFIXES) or key.startswith(
             _CODEX_PROVIDER_SECRET_PREFIXES
         )
@@ -197,14 +225,26 @@ def _codex_proc_env(
         if not is_secret_key and not is_internal_key:
             projected[key] = value
 
-    base_url = str(provider_env.get("ANTHROPIC_BASE_URL", "")).strip()
-    if not base_url:
-        raise ValueError("codex_cli requires an explicit provider base_url")
+    if provider_binding is not None:
+        for key in ("ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "model_catalog_path"):
+            if provider_env.get(key, "").strip():
+                raise ValueError("Codex ChatGPT subscription does not accept API gateway settings")
+        codex_home = provider_binding.home
+        if not codex_home.is_absolute():
+            raise ValueError("Codex ChatGPT subscription requires an absolute CODEX_HOME")
+        try:
+            codex_home.mkdir(mode=0o700, parents=True, exist_ok=True)
+        except OSError as exc:
+            raise ValueError("Codex ChatGPT subscription CODEX_HOME is unavailable") from exc
+    else:
+        base_url = str(provider_env.get("ANTHROPIC_BASE_URL", "")).strip()
+        if not base_url:
+            raise ValueError("codex_cli requires an explicit provider base_url")
+        codex_home = (Path(cwd) if cwd else Path.cwd()).expanduser().resolve() / ".codex"
+        codex_home.mkdir(parents=True, exist_ok=True)
+        projected["WORKFLOW_CONTROLLER_CODEX_API_KEY"] = api_key
 
-    codex_home = (Path(cwd) if cwd else Path.cwd()).expanduser().resolve() / ".codex"
-    codex_home.mkdir(parents=True, exist_ok=True)
     projected["CODEX_HOME"] = str(codex_home)
-    projected["WORKFLOW_CONTROLLER_CODEX_API_KEY"] = api_key
     return projected
 
 
@@ -235,9 +275,29 @@ def _validate_hook_server_url(
         raise ValueError("codex_cli hook URL must be an HTTP URL with host and port")
 
 
-def _validate_codex_run(
-    opts: QueryOptions,
-) -> tuple[str, Path | None, dict[str, str], dict[str, str]]:
+class _CodexRun(NamedTuple):
+    """Validated values used to start Codex execution."""
+
+    base_url: str
+    model_catalog: Path | None
+    proc_env: dict[str, str]
+    managed_hooks: bool
+    subscription: bool
+
+
+class _HookTrustFailure(Enum):
+    """Why the subscription hook-trust probe could not confirm the project hooks."""
+
+    CLI_UNAVAILABLE = "cli_unavailable"
+    TIMED_OUT = "timed_out"
+    UNSUPPORTED = "unsupported"
+    RESPONSE_TOO_LARGE = "response_too_large"
+    VERSION_CONFLICT = "version_conflict"
+    UNTRUSTED = "untrusted"
+    PREPARATION_FAILED = "preparation_failed"
+
+
+def _validate_codex_run(opts: QueryOptions) -> _CodexRun:
     """校验调用参数并返回 provider 与子进程环境。"""
     # 当前稳定版 Codex 无 --system-prompt，暂显式拒绝非空 system_prompt；
     # 待官方提供该 flag 或验证 instructions 注入语义后再支持转发（届时再进入 _build_args）。
@@ -254,19 +314,26 @@ def _validate_codex_run(
     if not opts.model:
         raise ValueError("codex_cli requires an explicit model")
     provider_env = opts.env or {}
+    subscription = opts.provider_binding is not None
     base_url = str(provider_env.get("ANTHROPIC_BASE_URL", "")).strip()
-    model_catalog = _resolve_model_catalog(provider_env, opts.model)
-    proc_env = _codex_proc_env(provider_env, opts.cwd)
+    model_catalog = _resolve_model_catalog(provider_env, opts.model) if not subscription else None
+    proc_env = _codex_proc_env(provider_env, opts.cwd, provider_binding=opts.provider_binding)
     hook_env = _codex_hook_invocation(opts.hooks)
     proc_env.update(hook_env)
-    return base_url, model_catalog, proc_env, hook_env
+    return _CodexRun(
+        base_url,
+        model_catalog,
+        proc_env,
+        bool(hook_env),
+        subscription,
+    )
 
 
 def _validated_codex_run(
     opts: QueryOptions,
     session_id: str,
     iteration: int,
-) -> tuple[str, Path | None, dict[str, str], dict[str, str]] | list[Event]:
+) -> _CodexRun | list[Event]:
     try:
         return _validate_codex_run(opts)
     except ValueError as e:
@@ -316,13 +383,14 @@ def _prepare_codex_run(
     prompt: str,
     opts: QueryOptions,
     driver: CodexCLIDriver,
-    prepared: tuple[str, Path | None, dict[str, str], dict[str, str]],
+    prepared: _CodexRun,
     gate_url: str | None = None,
-) -> tuple[list[str], dict[str, str], dict[str, str]]:
-    """装配 argv 与子进程环境。"""
-    base_url, model_catalog, proc_env, hook_env = prepared
-    config_overrides = _codex_config_overrides(base_url, model_catalog, gate_url)
-    args = _build_args(
+) -> list[str]:
+    """装配 Codex CLI argv。"""
+    config_overrides = _codex_config_overrides(
+        prepared.base_url, prepared.model_catalog, gate_url, subscription=prepared.subscription
+    )
+    return _build_args(
         bin_path=driver.codex_bin,
         prompt=prompt,
         model=opts.model,
@@ -332,14 +400,55 @@ def _prepare_codex_run(
         resume=driver.resume_ref,
         fork_session=driver.fork_session,
         config_overrides=config_overrides,
-        bypass_hook_trust=bool(hook_env),
         command_prefix=driver.command_prefix,
     )
-    return args, proc_env, hook_env
+
+
+class _CodexProviderEnvBuilder(ProviderEnvBuilder):
+    """Build Codex provider settings from the explicit entry."""
+
+    def apply_provider_settings(
+        self, env: dict[str, str], settings: ProviderSettings
+    ) -> dict[str, str]:
+        """Replace inherited URL, credentials and model with explicit values."""
+        if settings.is_subscription:
+            for name in (
+                "ANTHROPIC_API_KEY",
+                "ANTHROPIC_AUTH_TOKEN",
+                "ANTHROPIC_BASE_URL",
+                "model_catalog_path",
+            ):
+                env.pop(name, None)
+            env["ANTHROPIC_MODEL"] = settings.model or ""
+            return env
+        if not settings.key:
+            return env
+
+        env["ANTHROPIC_API_KEY"] = settings.key
+        if settings.base_url:
+            env["ANTHROPIC_BASE_URL"] = settings.base_url
+            env["ANTHROPIC_AUTH_TOKEN"] = settings.key
+        else:
+            env.pop("ANTHROPIC_BASE_URL", None)
+            env.pop("ANTHROPIC_AUTH_TOKEN", None)
+        if settings.model:
+            env["ANTHROPIC_MODEL"] = settings.model
+        else:
+            env.pop("ANTHROPIC_MODEL", None)
+        if settings.model_catalog_path:
+            env["model_catalog_path"] = settings.model_catalog_path
+        return env
+
+    def _select_model(self, model: str, env: dict[str, str], host_env: dict[str, str]) -> str:
+        """Use the bound provider model when no query model is specified."""
+        return model or env.get("ANTHROPIC_MODEL", "")
 
 
 class CodexCLIDriver(CLIDriverBase):
     """Runs Codex via the `codex exec` CLI (subprocess)."""
+
+    provider_env_builder = _CodexProviderEnvBuilder()
+    _supports_subscription_binding = True
 
     def __init__(
         self,
@@ -358,18 +467,64 @@ class CodexCLIDriver(CLIDriverBase):
         self._codex_bin: str = codex_bin
         self._command_prefix: list[str] = command_prefix or []
 
-    def refresh_hooks(
+    async def prepare_execution(
         self,
-        project_dir: Path,
+        project_dir: Path | None,
         *,
-        hook_server_active: bool,
-        hook_server_host: str,
-        hook_server_port: int,
+        provider_binding: SubscriptionBinding | None,
+        env: dict[str, str],
+        hooks: DriverHooks | None,
     ) -> None:
-        """Refresh managed hooks and require a live Hook Server."""
-        if not hook_server_active:
-            raise HookServerStartupError("Codex CLI session requires an active Hook Server")
-        CodexHookConfigWriter().prepare(project_dir)
+        """Prepare managed Codex hooks in the effective environment."""
+        hook_env = _codex_hook_invocation(hooks)
+        if not hook_env:
+            return
+        if project_dir is None:
+            raise ValueError("Codex managed hooks require an explicit project directory")
+        project = project_dir.resolve()
+        proc_env = _codex_proc_env(env, str(project), provider_binding=provider_binding)
+        proc_env.update(hook_env)
+        await self._ensure_hook_trust(proc_env, project, prepare=True)
+
+    async def _ensure_hook_trust(
+        self, env: dict[str, str], project: Path, *, prepare: bool
+    ) -> None:
+        """Report actionable permission or app-server failures to the caller."""
+        failure = await self._check_hook_trust(env, project, prepare=prepare)
+        if failure is _HookTrustFailure.CLI_UNAVAILABLE:
+            raise ValueError(
+                f"Could not run the Codex CLI ({self.codex_bin}) to verify project hook trust. "
+                "Install the Codex CLI or check the configured binary path."
+            )
+        if failure is _HookTrustFailure.UNSUPPORTED:
+            raise ValueError(
+                "The Codex CLI does not support the experimental hooks/list API "
+                "or its required configuration interface. Upgrade the Codex CLI."
+            )
+        if failure is _HookTrustFailure.RESPONSE_TOO_LARGE:
+            raise ValueError(
+                "Codex app-server returned a response larger than 8 MiB while verifying project hook trust."
+            )
+        if failure is _HookTrustFailure.VERSION_CONFLICT:
+            raise ValueError(
+                "Codex rejected the versioned trust write because another activation "
+                "updated the same configuration. Retry activation."
+            )
+        if failure is _HookTrustFailure.TIMED_OUT:
+            raise ValueError(
+                f"The Codex CLI did not respond within {_HOOK_TRUST_TIMEOUT:g} seconds "
+                "while verifying project hook trust. Retry when Codex is responsive."
+            )
+        if failure is _HookTrustFailure.PREPARATION_FAILED:
+            raise ValueError(
+                "Could not prepare Codex project hook trust. Check the effective Codex "
+                "configuration and authorization history, then retry."
+            )
+        if failure is _HookTrustFailure.UNTRUSTED:
+            raise ValueError(
+                "Could not verify Codex project hook trust. Check for project distrust, "
+                "disabled hooks, or expired or removed authorization."
+            )
 
     @property
     def codex_bin(self) -> str:
@@ -401,17 +556,6 @@ class CodexCLIDriver(CLIDriverBase):
         """构造时给定的默认权限模式（沙箱模式）。"""
         return self._permission_mode
 
-    def query_for_evaluation(
-        self, prompt: str, *, model: str | None, env: dict[str, str]
-    ) -> AsyncIterator[Event]:
-        """Run a feedback evaluation in the read-only sandbox."""
-        return self.query(
-            prompt,
-            model=model or env.get("ANTHROPIC_MODEL", ""),
-            permission_mode="read-only",
-            env=env,
-        )
-
     @staticmethod
     async def _notify_subagent_starts(
         data: dict[str, Any] | None,
@@ -425,11 +569,59 @@ class CodexCLIDriver(CLIDriverBase):
         for start in _codex_subagent_starts(data, agent_by_thread):
             await hooks.on_subagent_start(session_id, start)
 
-    def _query_events(self, prompt: str, opts: QueryOptions) -> AsyncIterator[Event]:
-        """返回 codex exec 查询事件流。"""
-        return self._query_event_stream(prompt, opts)
+    def query_for_evaluation(
+        self,
+        prompt: str,
+        *,
+        model: str | None,
+        env: dict[str, str],
+        provider_binding: SubscriptionBinding | None = None,
+    ) -> AsyncIterator[Event]:
+        """Run a feedback evaluation in the read-only sandbox."""
+        return self.query(
+            prompt,
+            model=model or env.get("ANTHROPIC_MODEL", ""),
+            permission_mode="read-only",
+            env=env,
+            **({"provider_binding": provider_binding} if provider_binding is not None else {}),
+        )
 
-    async def _query_event_stream(self, prompt: str, opts: QueryOptions) -> AsyncIterator[Event]:
+    def query_for_worker_probe(
+        self,
+        prompt: str,
+        *,
+        model: str,
+        cwd: str,
+        env: dict[str, str],
+        provider_binding: SubscriptionBinding | None = None,
+    ) -> AsyncIterator[Event]:
+        """Probe in a read-only sandbox and let Codex finish writing its session."""
+        return self.query(
+            prompt,
+            model=model,
+            cwd=cwd,
+            allowed_tools=[],
+            disallowed_tools=[],
+            permission_mode="read-only",
+            env=env,
+            **({"provider_binding": provider_binding} if provider_binding is not None else {}),
+        )
+
+    def refresh_hooks(
+        self,
+        project_dir: Path,
+        *,
+        hook_server_active: bool,
+        hook_server_host: str,
+        hook_server_port: int,
+    ) -> None:
+        """Refresh managed hooks and require a live Hook Server."""
+        if not hook_server_active:
+            raise HookServerStartupError("Codex CLI session requires an active Hook Server")
+        CodexHookConfigWriter().prepare(project_dir)
+
+    @override
+    async def _query_events(self, prompt: str, opts: QueryOptions) -> AsyncIterator[Event]:
         """执行一次 codex exec 查询（JSONL 行解析见模块级函数）。"""
         from workflow_controller.session.events import Event, EventType
 
@@ -445,11 +637,47 @@ class CodexCLIDriver(CLIDriverBase):
 
         gate = None
         try:
+            if opts.provider_binding is not None and self.command_prefix:
+                for event in error_end_events(
+                    "Codex ChatGPT subscription does not support CLI wrappers",
+                    session_id=session_id,
+                    iteration=iteration,
+                    end_reason="rejected_params",
+                ):
+                    yield event
+                return
             prepared = _validated_codex_run(opts, session_id, iteration)
             if isinstance(prepared, list):
                 for event in prepared:
                     yield event
                 return
+
+            if prepared.managed_hooks:
+                trust_error = None
+                try:
+                    if not opts.cwd:
+                        raise ValueError(
+                            "Codex managed hooks require an explicit project directory"
+                        )
+                    await self._ensure_hook_trust(
+                        prepared.proc_env, Path(opts.cwd).resolve(), prepare=False
+                    )
+                except ValueError as exc:
+                    trust_error = str(exc)
+                if self._stop_event.is_set():
+                    yield Event.create(
+                        session_id=session_id,
+                        iteration=iteration,
+                        event_type=EventType.ITERATION_END,
+                        data={"reason": "proc_exit"},
+                    )
+                    return
+                if trust_error is not None:
+                    for event in error_end_events(
+                        trust_error, session_id=session_id, iteration=iteration, end_reason="error"
+                    ):
+                        yield event
+                    return
 
             gate = _create_codex_gate(opts, session_id)
             gate_events = await _start_codex_gate(gate, session_id, iteration)
@@ -458,17 +686,15 @@ class CodexCLIDriver(CLIDriverBase):
             if gate_events:
                 return
 
-            args, proc_env, hook_env = _prepare_codex_run(
+            args = _prepare_codex_run(
                 prompt, opts, self, prepared, gate.url if gate is not None else None
             )
-            proc, spawn_events = await self._spawn_codex_proc(args, proc_env, opts)
+            proc, spawn_events = await self._spawn_codex_proc(args, prepared.proc_env, opts)
             for event in spawn_events:
                 yield event
             if proc is None:
                 return
 
-            if hook_env:
-                logger.warning("codex hook trust bypass enabled session=%s", session_id)
             self._proc = proc
             self._arm_cleanup(proc)
 
@@ -477,12 +703,61 @@ class CodexCLIDriver(CLIDriverBase):
                 session_id,
                 iteration,
                 opts.hooks,
-                proc_env,
+                prepared.proc_env,
             ):
                 yield event
         finally:
             if gate is not None:
                 await gate.stop()
+
+    async def _check_hook_trust(
+        self, env: dict[str, str], project: Path, *, prepare: bool
+    ) -> _HookTrustFailure | None:
+        """Ask Codex to verify the project's hook trust; None = trusted."""
+        try:
+            proc = await self._spawn_proc(
+                [self.codex_bin, "app-server", "--listen", "stdio://"],
+                env=env,
+                cwd=str(project),
+            )
+        except OSError:
+            return _HookTrustFailure.CLI_UNAVAILABLE
+        self._proc = proc
+        assert proc.stderr is not None
+        drain = asyncio.create_task(proc.stderr.read())
+        try:
+            async with asyncio.timeout(_HOOK_TRUST_TIMEOUT):
+                trusted = await check_codex_hook_trust(
+                    proc, project, prepare_in=Path(env["CODEX_HOME"]) if prepare else None
+                )
+                return None if trusted else _HookTrustFailure.UNTRUSTED
+        except TimeoutError:
+            return _HookTrustFailure.TIMED_OUT
+        except (OSError, sqlite3.Error):
+            return _HookTrustFailure.PREPARATION_FAILED
+        except CodexHookResponseIncompleteError:
+            return _HookTrustFailure.PREPARATION_FAILED
+        except CodexHookResponseTooLargeError:
+            return _HookTrustFailure.RESPONSE_TOO_LARGE
+        except CodexHookVersionConflictError:
+            return _HookTrustFailure.VERSION_CONFLICT
+        except (ValueError, TypeError, KeyError):
+            return _HookTrustFailure.UNSUPPORTED
+        finally:
+            kill_proc_group(proc)
+            try:
+                async with asyncio.timeout(_HOOK_TRUST_DRAIN_TIMEOUT):
+                    await drain
+            except TimeoutError:
+                logger.warning(
+                    "codex hook-trust probe stderr did not drain within %ss; abandoning",
+                    _HOOK_TRUST_DRAIN_TIMEOUT,
+                )
+                drain.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await drain
+            await proc.wait()
+            self._proc = None
 
     async def _spawn_codex_proc(
         self,
@@ -491,7 +766,7 @@ class CodexCLIDriver(CLIDriverBase):
         opts: QueryOptions,
     ) -> tuple[asyncio.subprocess.Process | None, list[Event]]:
         try:
-            return await self._spawn_proc(args, env=proc_env, cwd=opts.cwd), []
+            proc = await self._spawn_proc(args, env=proc_env, cwd=opts.cwd)
         except OSError as e:
             return None, spawn_failure_events(
                 e,
@@ -503,6 +778,10 @@ class CodexCLIDriver(CLIDriverBase):
                 iteration=opts.iteration,
                 end_reason="spawn_failed",
             )
+        # Codex reads piped stdin for additional input even with a prompt in argv.
+        if proc.stdin is not None:
+            proc.stdin.close()
+        return proc, []
 
     async def _run_proc(
         self,
@@ -523,27 +802,8 @@ class CodexCLIDriver(CLIDriverBase):
                 subagent_bridge = hooks.subagent_progress_bridge
                 if subagent_bridge is not None:
                     subagent_bridge.register(subagent_monitor)
-            if proc.stdin is None:
-                raise RuntimeError("codex 子进程 stdin 未创建")
-            proc.stdin.close()
-            stderr_tail: deque[str] = deque(maxlen=_STDERR_TAIL_LINES)
-            stderr_error_tail: deque[str] = deque(maxlen=_STDERR_ERROR_TAIL_LINES)
-            self._stderr_task = asyncio.ensure_future(
-                _drain_stderr(proc, stderr_tail, stderr_error_tail)
-            )
-
-            flags: dict[str, bool] = {"saw_error": False, "turn_completed": False}
-            async for event in self._stream_line_events(
-                proc,
-                session_id,
-                iteration,
-                flags,
-                hooks,
-                subagent_monitor,
-            ):
-                yield event
-            async for event in self._proc_exit_events(
-                proc, stderr_tail, stderr_error_tail, flags, session_id, iteration
+            async for event in self._stream_proc_events(
+                proc, session_id, iteration, hooks, subagent_monitor
             ):
                 yield event
         except asyncio.CancelledError:
@@ -570,6 +830,39 @@ class CodexCLIDriver(CLIDriverBase):
             if subagent_bridge is not None:
                 subagent_bridge.unregister(subagent_monitor)
             await self._teardown_proc(proc)
+
+    async def _stream_proc_events(
+        self,
+        proc: asyncio.subprocess.Process,
+        session_id: str,
+        iteration: int,
+        hooks: DriverHooks | None,
+        subagent_monitor: Any | None,
+    ) -> AsyncIterator[Event]:
+        """关闭 stdin、起 stderr 抽取任务，驱动 stdout 事件流至进程退出收尾。"""
+        if proc.stdin is None:
+            raise RuntimeError("codex 子进程 stdin 未创建")
+        proc.stdin.close()
+        stderr_tail: deque[str] = deque(maxlen=_STDERR_TAIL_LINES)
+        stderr_error_tail: deque[str] = deque(maxlen=_STDERR_ERROR_TAIL_LINES)
+        self._stderr_task = asyncio.ensure_future(
+            _drain_stderr(proc, stderr_tail, stderr_error_tail)
+        )
+
+        flags: dict[str, bool] = {"saw_error": False, "turn_completed": False}
+        async for event in self._stream_line_events(
+            proc,
+            session_id,
+            iteration,
+            flags,
+            hooks,
+            subagent_monitor,
+        ):
+            yield event
+        async for event in self._proc_exit_events(
+            proc, stderr_tail, stderr_error_tail, flags, session_id, iteration
+        ):
+            yield event
 
     async def _stream_line_events(
         self,
@@ -679,12 +972,9 @@ def _build_args(
     resume: str | None,
     fork_session: bool = False,
     config_overrides: list[str] | None = None,
-    bypass_hook_trust: bool = False,
     command_prefix: list[str] | None = None,
 ) -> list[str]:
     args = [*(command_prefix or []), bin_path, "exec", "--json", "--skip-git-repo-check"]
-    if bypass_hook_trust:
-        args.append("--dangerously-bypass-hook-trust")
     if cwd:
         args.extend(["--cd", cwd])
     args.extend(config_overrides or [])
@@ -740,11 +1030,6 @@ async def _drain_stderr(
         if is_stderr_error_line(line):
             error_tail.append(bounded_line)
             logger.error("codex stderr: %s", bounded_line)
-        elif all(marker in line for marker in _HOOK_TRUST_WARNING_MARKERS) or line.startswith(
-            _STDERR_STATUS_PREFIXES
-        ):
-            tail.append(bounded_line)
-            logger.debug("codex stderr: %s", bounded_line)
         else:
             tail.append(bounded_line)
             logger.debug("codex stderr: %s", bounded_line)
@@ -955,10 +1240,6 @@ def _error_events(error: str, session_id: str, iteration: int) -> list[Event]:
     from workflow_controller.core.auth_rotator.signal import LimitSignal
     from workflow_controller.session.events import Event, EventType
 
-    if all(marker in error for marker in _HOOK_TRUST_WARNING_MARKERS):
-        logger.debug("codex hook trust warning: %s", error[:300])
-        return []
-
     lower_error = error.lower()
     if "convert_request_failed" in lower_error or lower_error.strip() == "not implemented":
         error = _GATEWAY_RESPONSES_MODEL_UNSUPPORTED_ERROR
@@ -1007,12 +1288,21 @@ def _error_events(error: str, session_id: str, iteration: int) -> list[Event]:
 
 def _resolve_codex_reset_at(error: str, *, now: datetime | None = None) -> datetime:
     """Resolve a Codex rate-limit reset time, using a conservative fallback."""
-    current = now or datetime.now().astimezone()
+    current = now or datetime.now(UTC).astimezone()
     match = _RATE_LIMIT_RESET_RE.search(error)
     if match is None:
         return current + _RATE_LIMIT_FALLBACK
     try:
-        parsed = datetime.strptime(match.group(1), "%H:%M")
+        clock = match["time"] + (match["period"] or "")
+        clock_format = "%I:%M %p" if match["period"] else "%H:%M"
+        if match["month_day"]:
+            parsed = datetime.strptime(
+                f"{match['month_day']}, {match['year']} {clock}",
+                f"%b %d, %Y {clock_format}",
+            )
+            reset_at = parsed.astimezone() if now is None else parsed.replace(tzinfo=current.tzinfo)
+            return reset_at if reset_at > current else current + _RATE_LIMIT_FALLBACK
+        parsed = datetime.strptime(clock, clock_format)
         reset_at = current.replace(
             hour=parsed.hour,
             minute=parsed.minute,

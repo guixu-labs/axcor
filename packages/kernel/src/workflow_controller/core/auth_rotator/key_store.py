@@ -15,7 +15,8 @@
 """MultiKeyStore — parses key entries from settings.conf.
 
 Each entry is a dict with:
-  - key: str (required)
+  - type: str (optional, defaults to api_key)
+  - key: str (required for api_key)
   - model: str (required)
   - base_url: str (required)
   - runtime: str (optional, e.g. "opencode" — prefix-stripping rule for probes)
@@ -29,24 +30,32 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from workflow_controller.core.auth_rotator.persistence import AuthProviderType
+
 
 @dataclass
 class ParsedKey:
-    """A single parsed API key entry."""
+    """A single parsed provider entry."""
 
-    key: str
+    key: str | None
     model: str | None = None
     base_url: str | None = None
     runtime: str | None = None
     custom_name: str | None = None
     model_catalog_path: str | None = None
     provider_kind: str | None = None
+    provider_type: AuthProviderType = AuthProviderType.API_KEY
 
 
 def parse_key_entry(entry: dict[str, str]) -> ParsedKey | None:
-    """Parse a dict entry into a ParsedKey. Returns None if key is missing."""
-    key = entry.get("key", "").strip()
-    if not key:
+    """Parse a provider entry, ignoring empty legacy key rows."""
+    raw_type = entry.get("type", "").strip() or AuthProviderType.API_KEY.value
+    try:
+        provider_type = AuthProviderType(raw_type)
+    except ValueError as exc:
+        raise ValueError(f"unknown provider type {raw_type!r} in entry {entry!r}") from exc
+    key = entry.get("key", "").strip() or None
+    if provider_type == AuthProviderType.API_KEY and not key:
         return None
     model = entry.get("model", "").strip() or None
     base_url = entry.get("base_url", "").strip() or None
@@ -54,6 +63,13 @@ def parse_key_entry(entry: dict[str, str]) -> ParsedKey | None:
     custom_name = entry.get("custom_name", "").strip() or None
     model_catalog_path = entry.get("model_catalog_path", "").strip() or None
     provider_kind = entry.get("provider_kind", "").strip() or None
+    if provider_type == AuthProviderType.CHATGPT_SUBSCRIPTION:
+        if runtime != "codex_cli" or not model:
+            raise ValueError("chatgpt_subscription requires runtime codex_cli and a model")
+        if key or base_url or model_catalog_path or provider_kind:
+            raise ValueError(
+                "chatgpt_subscription cannot use key, base_url, model_catalog_path or provider_kind"
+            )
     return ParsedKey(
         key=key,
         model=model,
@@ -62,14 +78,20 @@ def parse_key_entry(entry: dict[str, str]) -> ParsedKey | None:
         custom_name=custom_name,
         model_catalog_path=model_catalog_path,
         provider_kind=provider_kind,
+        provider_type=provider_type,
     )
 
 
 def parse_keys(raw_entries: list[dict[str, str]]) -> list[ParsedKey]:
     """Parse a list of dict entries into ParsedKey entries."""
     result: list[ParsedKey] = []
+    has_subscription = False
     for entry in raw_entries:
         parsed = parse_key_entry(entry)
         if parsed:
+            if parsed.provider_type == AuthProviderType.CHATGPT_SUBSCRIPTION:
+                if has_subscription:
+                    raise ValueError("only one chatgpt_subscription provider is supported")
+                has_subscription = True
             result.append(parsed)
     return result

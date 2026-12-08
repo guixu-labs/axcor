@@ -154,6 +154,23 @@ async def _await_node_running(
         await asyncio.sleep(0.02)
 
 
+async def _await_durable_node_session(env: SwitchEnv, run_id: str, node_id: str) -> str:
+    """轮询等待最新驱动快照里的节点带成员 session 进入 running，返回该 session id。
+
+    节点状态先改内存、轮末才落盘；崩溃模拟须以落盘的快照为准。
+    """
+    deadline = time.monotonic() + 5.0
+    while True:
+        blob = await env.coord.load_driver_snapshot(run_id)
+        info = ((blob or {}).get("state") or {}).get("nodes", {}).get(node_id) or {}
+        sid = info.get("workflow_controller_session_id")
+        if info.get("status") == "running" and sid:
+            return sid
+        if time.monotonic() > deadline:
+            pytest.fail("崩溃前节点运行态未落盘")
+        await asyncio.sleep(0.02)
+
+
 # 投影协议 v2 冻结的顶层字段集与节点字段集（test_projection_shape_frozen 用）
 _PROJECTION_TOP_KEYS = frozenset(
     {
@@ -664,9 +681,7 @@ class TestRunPlaneSwitch:
             [{"id": "only", "task_type": "agent", "task_description": "干活"}]
         )
         run = await _direct_start_run(env, yaml_path)
-        runner = env.driver_of(run.run_id)
-        await _await_node_running(env, run.run_id, "only", fail_msg="崩溃前节点未进入 running")
-        crashed_sid = runner.state.snapshot()["nodes"]["only"]["workflow_controller_session_id"]
+        crashed_sid = await _await_durable_node_session(env, run.run_id, "only")
 
         # 模拟 kill -9：直接弃置环境（无 stop 收尾），同库重装配为新进程
         rebooted = SwitchEnv(tmp_path)
