@@ -1,0 +1,83 @@
+name: merge-queue-report
+
+on:
+  workflow_run:
+    workflows: [ci, live-llm]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  report:
+    if: >-
+      github.event.workflow_run.event == 'merge_group' &&
+      (github.event.workflow_run.conclusion == 'failure' ||
+       github.event.workflow_run.conclusion == 'timed_out')
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      pull-requests: write
+    concurrency:
+      group: merge-queue-report-${{ github.event.workflow_run.id }}-${{ github.event.workflow_run.run_attempt }}
+    steps:
+      - name: 在 PR 中报告合并队列失败
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
+        with:
+          script: |
+            const run = context.payload.workflow_run;
+            const queueBranch = /^gh-readonly-queue\/(.+)\/pr-([1-9]\d*)-[a-f0-9]{40}$/;
+            const match = queueBranch.exec(run.head_branch);
+            if (!match) {
+              core.warning(`无法从运行 ${run.id} 的队列分支识别 PR`);
+              return;
+            }
+
+            const [, baseBranch, prNumber] = match;
+            const issue = { ...context.repo, issue_number: Number(prNumber) };
+            const { data: pull } = await github.rest.pulls.get({
+              ...context.repo,
+              pull_number: issue.issue_number,
+            });
+            if (pull.base.ref !== baseBranch) {
+              core.warning(`PR #${prNumber} 的目标分支与队列分支不符`);
+              return;
+            }
+
+            const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRunAttempt, {
+              ...context.repo,
+              run_id: run.id,
+              attempt_number: run.run_attempt,
+              per_page: 100,
+            });
+            const failed = new Set(['failure', 'timed_out']);
+            // 将 API 返回的名称作为单行文本显示，防止改变评论格式或触发提及。
+            const label = (value) => value.replace(/\s+/g, ' ').replace(/[\\`*_{}\[\]()#+\-.!|<>~@:&]/g, '\\$&');
+            const details = jobs.filter((job) => failed.has(job.conclusion)).flatMap((job) => {
+              const status = job.conclusion === 'timed_out' ? '超时' : '失败';
+              const steps = (job.steps ?? []).filter((step) => failed.has(step.conclusion));
+              return [
+                `- **${label(job.name)}**（${status}）· [日志](${job.html_url})`,
+                ...steps.map((step) => `  - ${label(step.name)}`),
+              ];
+            });
+
+            const marker = `<!-- merge-queue-report:${run.id}:${run.run_attempt} -->`;
+            const status = run.conclusion === 'timed_out' ? '超时' : '失败';
+            const body = [
+              marker,
+              `包含此 PR 的合并组检查${status}。`,
+              '',
+              `Workflow **${label(run.name)}** · [第 ${run.run_attempt} 次运行](${run.html_url}) · 合并组提交 \`${run.head_sha.slice(0, 12)}\``,
+              '',
+              ...(details.length ? details : ['GitHub 未返回失败或超时的 job，请查看 workflow 运行详情。']),
+            ].join('\n');
+
+            const comments = await github.paginate(github.rest.issues.listComments, { ...issue, per_page: 100 });
+            const existing = comments.find((comment) =>
+              comment.user?.login === 'github-actions[bot]' && comment.body?.startsWith(`${marker}\n`)
+            );
+            if (!existing) {
+              await github.rest.issues.createComment({ ...issue, body });
+            } else if (existing.body !== body) {
+              await github.rest.issues.updateComment({ ...context.repo, comment_id: existing.id, body });
+            }
