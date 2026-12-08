@@ -659,15 +659,7 @@ class AuthRotator:
         provider_type: str,
     ) -> dict[str, Any]:
         """Run a fresh candidate check and issue an opaque token for successful results."""
-        from workflow_controller.driver.factory import resolve_runtime
-
         defaults = self._load_global_settings()
-        effective_runtime = resolve_runtime(runtime, default=self._runtime)
-        initial_catalog_digest = (
-            _provider_catalog_digest(model_catalog_path)
-            if effective_runtime == "codex_cli"
-            else None
-        )
         result = await self.validate_candidate(
             key,
             model,
@@ -676,7 +668,9 @@ class AuthRotator:
             model_catalog_path=model_catalog_path,
             provider_type=provider_type,
             force=True,
+            snapshot_catalog=True,
         )
+        catalog_digest = result.pop("_catalog_digest", None)
         if not result.get("success"):
             return result
 
@@ -686,11 +680,11 @@ class AuthRotator:
         ):
             raise ValueError("供应商的生效配置已变更，请重新测试")
 
-        catalog_path = result.get("model_catalog_path") or ""
-        catalog_digest = _provider_catalog_digest(catalog_path)
+        catalog_path = (
+            (result.get("model_catalog_path") or "") if result.get("runtime") == "codex_cli" else ""
+        )
         if catalog_path and (
-            catalog_digest is None
-            or (model_catalog_path and catalog_digest != initial_catalog_digest)
+            catalog_digest is None or catalog_digest != _provider_catalog_digest(catalog_path)
         ):
             raise ValueError("供应商的模型目录已变更，请重新测试")
         provider = _candidate_provider(
@@ -782,6 +776,7 @@ class AuthRotator:
         runtime: str | None,
         *,
         force: bool = False,
+        snapshot_catalog: bool = False,
         cwd: str | None = None,
         provider_kind: str | None = None,
         model_catalog_path: str | None = None,
@@ -859,7 +854,12 @@ class AuthRotator:
             await self._maybe_probe_kind(
                 provider, key=key, model=model, base_url=effective_base_url
             )
-        return await self._probe_validations(
+        catalog_digest = (
+            _provider_catalog_digest(provider.model_catalog_path)
+            if snapshot_catalog and effective_runtime == "codex_cli"
+            else None
+        )
+        result = await self._probe_validations(
             provider,
             runtime=effective_runtime,
             catalog_status=catalog_status,
@@ -867,6 +867,9 @@ class AuthRotator:
             force=force,
             cwd=cwd,
         )
+        if catalog_digest is not None:
+            result["_catalog_digest"] = catalog_digest
+        return result
 
     async def validate_provider(
         self,

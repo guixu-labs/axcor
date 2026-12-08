@@ -863,7 +863,7 @@ AuthRotator
 单条新增走 `POST /auth/test-key` → `POST /auth/save-provider`。测试由
 `AuthAPI.validate_candidate` 交给 `AuthRotator.test_candidate_for_save` 实测 Worker/Reviewer，签发随机的一次性
 `save_token`。凭证在同一服务进程内有效 60 秒，绑定服务端保存的规范化配置与探测结果。
-Codex 使用本地 catalog 时，保存前还核对文件内容摘要。
+Codex 使用本地 catalog 时，探测前记录文件内容摘要，签发凭证和保存时分别核对。
 保存接收 `save_token` 和可选的显示名 `custom_name`。`AuthAPI.save_provider` 调用
 `AuthRotator.save_provider` 检查凭证、有效配置与重复项，再原子写入 `settings.conf`，
 最后追加内存条目、更新 `auth_state.json` 并消费凭证。状态快照写入失败时由配置文件保证
