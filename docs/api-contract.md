@@ -56,7 +56,7 @@
 | GET | `/api/v1/auth/status` | 503 |
 | GET | `/api/v1/auth/keys` | 503 |
 | POST | `/api/v1/auth/keys` | 400, 409, 503 |
-| DELETE | `/api/v1/auth/keys/{provider_index}` | 503 |
+| DELETE | `/api/v1/auth/keys/{provider_index}` | 404, 409, 503 |
 | POST | `/api/v1/auth/activate` | 503 |
 | POST | `/api/v1/auth/test` | 503 |
 | POST | `/api/v1/auth/keys/{provider_index}/test` | 503 |

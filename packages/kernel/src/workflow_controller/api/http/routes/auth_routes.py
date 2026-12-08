@@ -92,8 +92,6 @@ async def auth_delete_key(provider_index: int, request: Request) -> dict[str, An
         deleted = await get_core_api(request).auth.delete_provider(provider_index)
     except ProviderInUseError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    except RuntimeError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
     if not deleted:
         raise HTTPException(status_code=404, detail="provider not found or configuration changed")
     return {"ok": True}
@@ -263,8 +261,6 @@ async def auth_save_provider(body: AuthSaveProviderRequest, request: Request) ->
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except RuntimeError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
 @router.get("/auth/settings")

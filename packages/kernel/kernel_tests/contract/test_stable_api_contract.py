@@ -130,6 +130,7 @@ def _fake_core_api() -> SimpleNamespace:
         set_keys_validated=AsyncMock(return_value={}),
         validate_candidate=AsyncMock(return_value={}),
         save_provider=MagicMock(return_value={}),
+        delete_provider=AsyncMock(return_value=True),
         set_global_settings=MagicMock(return_value={}),
     )
     return SimpleNamespace(run=run, session=session, config=config, auth=auth)
@@ -331,6 +332,16 @@ _STATUS_CASES: dict[
         "/api/v1/auth/keys",
         {},
         _reject("auth", "set_keys_validated", ProviderInUseError("provider in use")),
+    ),
+    ("DELETE", "/api/v1/auth/keys/{provider_index}", 404): (
+        "/api/v1/auth/keys/0",
+        None,
+        lambda api: setattr(api.auth, "delete_provider", AsyncMock(return_value=False)),
+    ),
+    ("DELETE", "/api/v1/auth/keys/{provider_index}", 409): (
+        "/api/v1/auth/keys/0",
+        None,
+        _reject("auth", "delete_provider", ProviderInUseError("provider in use")),
     ),
     ("POST", "/api/v1/auth/test-key", 400): (
         "/api/v1/auth/test-key",
