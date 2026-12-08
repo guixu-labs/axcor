@@ -108,3 +108,7 @@ Hook Server 端口不再属于 YAML 配置。`workflow-controller-config.yaml` �
 10. Codex CLI 子进程的 `WORKFLOW_CONTROLLER_HOOK_SERVER_URL` 来自
     `DriverHooks.hook_server_base_url`；测试断言该 URL 与 Hook Server 实际监听端口一致。
 11. 相关单元测试与集成测试全部通过。
+
+## 启动失败后的重试
+
+Hook Server 绑定端口或刷新 hooks 失败时，编排器回滚已启动的资源并释放实例锁。排除故障后，同一进程可以用原配置重试。内核 HTTP 应用在启用路由装配前进入关停保护，装配失败或收到取消时等待内核清理。

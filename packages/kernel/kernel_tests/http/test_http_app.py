@@ -17,15 +17,18 @@
 from __future__ import annotations
 
 import asyncio
+import socket
 import time
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
+import anyio
 import pytest
 from fastapi.testclient import TestClient
 
 import workflow_controller.api.http.app as http_app
-from workflow_controller.api.core_api import CoreAPI
+from workflow_controller.api.core_api import BootError, CoreAPI
 from workflow_controller.api.http.app import (
     ORCHESTRATOR_SHUTDOWN_TIMEOUT_S,
     hook_port_from_environment,
@@ -139,8 +142,50 @@ def test_orchestrator_shutdown_timeout_covers_run_plane_worst() -> None:
     assert single_run_worst < ORCHESTRATOR_SHUTDOWN_TIMEOUT_S
 
 
+@pytest.mark.parametrize("interruption", ["error", "anyio", "asyncio"])
+async def test_kernel_app_shuts_down_if_startup_is_interrupted(
+    tmp_path, monkeypatch, interruption: str
+) -> None:
+    """内核启动后，装配异常与取消均必须执行异步关停。"""
+    monkeypatch.chdir(tmp_path)
+    shutdown = AsyncMock()
+
+    async def finish_shutdown() -> None:
+        """经过取消检查点后记录关停。"""
+        await anyio.lowlevel.checkpoint()
+        await shutdown()
+
+    orchestrator = SimpleNamespace(shutdown=finish_shutdown)
+    monkeypatch.setattr(
+        "workflow_controller.api.core_api.boot",
+        AsyncMock(return_value=(orchestrator, object())),
+    )
+
+    app = http_app.create_app()
+    with anyio.CancelScope() as startup_scope:
+
+        def fail_mount(*_args: object) -> None:
+            """在内核启动后中断路由装配。"""
+            if interruption == "anyio":
+                startup_scope.cancel()
+                raise asyncio.CancelledError
+            if interruption == "asyncio":
+                task = asyncio.current_task()
+                assert task is not None
+                task.cancel()
+            raise RuntimeError("plugin route registration failed")
+
+        monkeypatch.setattr(http_app, "register_plugin_routers", fail_mount)
+        error = RuntimeError if interruption == "error" else asyncio.CancelledError
+        with pytest.raises(error):
+            async with app.router.lifespan_context(app):
+                pytest.fail("interrupted startup must not serve requests")
+
+    shutdown.assert_awaited_once()
+
+
 def test_kernel_app_boots_and_completes_fake_run(tmp_path, monkeypatch) -> None:
-    """lifespan 真实 boot：health 可用，经 POST /api/v1/runs 创建并跑完一个 fake run，退出关停。"""
+    """路由装配失败后可用同一配置重启，并经 HTTP 跑完 fake run。"""
     from workflow_controller.plugins.fake_driver.plugin import FAKE_FORMAT, FAKE_PROGRESS_EVENT
 
     (tmp_path / "workflow-controller-config.yaml").write_text(
@@ -149,8 +194,26 @@ def test_kernel_app_boots_and_completes_fake_run(tmp_path, monkeypatch) -> None:
         encoding="utf-8",
     )
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("WORKFLOW_CONTROLLER_HOOK_PORT", "0")
     monkeypatch.setenv("WORKFLOW_CONTROLLER_SETTINGS_DIR", str(tmp_path / "settings"))
+
+    with socket.socket() as occupied:
+        occupied.bind(("127.0.0.1", 0))
+        occupied.listen()
+        monkeypatch.setenv("WORKFLOW_CONTROLLER_HOOK_PORT", str(occupied.getsockname()[1]))
+        with pytest.raises(BootError, match="Hook Server"), TestClient(http_app.create_app()):
+            pytest.fail("occupied Hook Server port must prevent startup")
+
+    def fail_mount(*_args: object) -> None:
+        """在真实内核启动后模拟插件路由装配失败。"""
+        raise RuntimeError("plugin route registration failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(http_app, "register_plugin_routers", fail_mount)
+        with (
+            pytest.raises(RuntimeError, match="plugin route registration failed"),
+            TestClient(http_app.create_app()),
+        ):
+            pytest.fail("failed startup must not serve requests")
 
     app = http_app.create_app()
     with TestClient(app) as client:

@@ -178,6 +178,7 @@ class Orchestrator:
     _loop_tasks: dict[str, asyncio.Task[None]]
     _restarting_sessions: set[str]
     _single_loop: SingleLoopEngine | None
+    _instance_lock_fd: int | None
     _hook_server: HookServer | None
     _reviewer: ReviewerService | None
     _session_reviewers: dict[str, ReviewerService]
@@ -389,20 +390,27 @@ class Orchestrator:
             try:
                 await self._hook_server.start()
                 self._refresh_runtime_hooks(self.config.runtime, Path(self.config.project_dir))
-            except Exception as exc:
+            except (Exception, asyncio.CancelledError) as exc:
                 hook_server = self._hook_server
                 host = hook_server.host
                 port = self.effective_hook_server_port
                 self._hook_server = None
                 try:
-                    await hook_server.stop_server()
-                except Exception as cleanup_exc:
-                    logger.warning(
-                        "Hook Server cleanup failed during startup rollback: %s",
-                        cleanup_exc,
-                    )
-                self._plugin_registry.unload_all()
-                await self.bus.stop()
+                    try:
+                        await hook_server.stop_server()
+                    except Exception as cleanup_exc:
+                        logger.warning(
+                            "Hook Server cleanup failed during startup rollback: %s",
+                            cleanup_exc,
+                        )
+                    self._plugin_registry.unload_all()
+                    await self.bus.stop()
+                finally:
+                    instance_lock_fd = self._instance_lock_fd
+                    self._instance_lock_fd = None
+                    _release_instance_lock(instance_lock_fd)
+                if isinstance(exc, asyncio.CancelledError):
+                    raise
                 message = (
                     f"Hook Server 启动或 Claude hooks 刷新失败（{host}:{port}），"
                     f"Workflow Controller 启动失败。{exc}"
@@ -2493,7 +2501,7 @@ class Orchestrator:
         self._runtime_lock = asyncio.Lock()
         self._single_loop = None
         # 同目录单实例文件锁 fd（start 时获取，进程生命周期内持有）
-        self._instance_lock_fd: int | None = None
+        self._instance_lock_fd = None
         self._hook_server = None
         self._reviewer = None
         self._session_reviewers = {}
