@@ -16,9 +16,9 @@ jobs:
       (github.event_name == 'merge_group' && github.event.merge_group.base_ref == 'refs/heads/main') ||
       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
-    # 5 个 fixture 各 repeat: 5，单模型 25 次调用，最坏约 125min（见 BASELINE.md「CI 并行配置」）。
-    # traceback 真实模型冒烟 3 例，每例 run 等待上界 900s，最坏约 45min。
-    # 两类合计最坏约 170min。
+    # 4 个 fixture 各 repeat: 5，单模型 20 次调用，最坏约 100min（见 BASELINE.md「CI 并行配置」）。
+    # traceback 真实模型冒烟 1 例，run 等待上界 900s，最坏约 15min。
+    # 两类合计最坏约 115min。
     # 多模型并行共用限流预算，保留 240min。
     timeout-minutes: 240
     # Configure required reviewers before adding the model token to this environment.
@@ -70,7 +70,7 @@ jobs:
           trap 'dump_partial_logs; exit 143' TERM
           trap 'rm -rf -- "$logs_dir"' EXIT
           pids=()
-          # 只跑固定的测试节点（reviewer fixture 与 traceback 真实模型冒烟 3 例，
+          # 只跑固定的测试节点（reviewer fixture 与 traceback 真实模型冒烟 1 例，
           # 显式列死）：合并队列执行 base+PR 合并代码并携带实模 token，不能按
           # marker 或目录选择测试，否则 fork PR 新增打标/入目录的测试文件即可
           # 在带凭证任务里执行任意代码；新增用例须经评审修改此清单。

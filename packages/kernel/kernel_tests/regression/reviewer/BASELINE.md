@@ -88,22 +88,22 @@ reviewer 走 `AnthropicHttpDriver`（裸 HTTP 单次调用、temp=0、无 agent 
 4. 跑 `.venv/bin/pytest tests/regression/reviewer/test_reviewer_replay.py -q`（非实时，
    只验 fixture 结构 + 驱动逻辑）；改了 prompt 则加 `--live` 跑真实 LLM。
 
-> `.github/workflows/live-llm.yml` 按 pytest 节点 ID 选择 fixture 04 / 05 / 10 / 11 / 13。若对其中任一 fixture 重命名或重新编号，须同步更新工作流里的节点 ID。
+> `.github/workflows/live-llm.yml` 按 pytest 节点 ID 选择 fixture 04 / 05 / 11 / 13。若对其中任一 fixture 重命名或重新编号，须同步更新工作流里的节点 ID。
 
 ## CI 并行配置
 
 在 GitHub 的 `live-llm` Environment 中设置必填变量 `LIVE_LLM_ANTHROPIC_MODELS`。
 可填写一个模型 ID，或用逗号或换行分隔多个模型 ID（兼容 CRLF，回车符会被剥离）。
-CI 对每个配置的模型运行 fixture 04 / 05 / 10 / 11 / 13。全部含 repeat: 5（各回放 5 次逐次断言），每次均须满足断言。
+CI 对每个配置的模型运行 fixture 04 / 05 / 11 / 13。全部含 repeat: 5（各回放 5 次逐次断言），每次均须满足断言。
 fixture 14 在 glm-5.2 与 deepseek-v4-pro 上均稳定通过（PR #114 连跑验证），但 CI 调用成本高（repeat: 5），暂不纳入；fixture 15 仅在 glm-5.2 上验证通过，未在 deepseek-v4-pro 上回放，暂不纳入 CI。两者均通过手动回放验证。
 
-新增 04 / 05 / 10 / 11 均为明确的回归测试——previous_output 记录了历史上 reviewer 的错误决策（错误放行 / 选错选项 / feedback 内容违规），expected 定义了修正后的正确行为，通过标准清晰，因此加入 CI 门禁。
+04 / 05 / 11 均为明确的回归测试——previous_output 记录了历史上 reviewer 的错误决策（错误放行 / 选错选项 / feedback 内容违规），expected 定义了修正后的正确行为，通过标准清晰，因此加入 CI 门禁；fixture 10 不在 CI 清单内，由手动执行的实模全量回放覆盖。
 实模全量回放需手动执行 `uv run pytest --live packages/kernel/kernel_tests/regression/reviewer/`。
 日志按模型展示，所有模型均通过时 `live-llm` 检查才通过。
 
 并行运行时所有模型共用同一端点、凭证和速率限制。回放测试用 `DriverReviewerRunner()` 构造，
-429 或超时直接抛错（无 rotator、无退避重试）。单模型共 25 次调用（5 个 fixture 各 5 次），
-按单次超时 300s 估算约 125min。调用量从 5 涨到 25 后，单次瞬时 429 即可导致整条 merge queue 门禁挂掉；
+429 或超时直接抛错（无 rotator、无退避重试）。单模型共 20 次调用（4 个 fixture 各 5 次），
+按单次超时 300s 估算约 100min。调用量从 5 涨到 20 后，单次瞬时 429 即可导致整条 merge queue 门禁挂掉；
 当前接受偶发 429 需手动重跑的代价，不为回放测试加退避重试（避免 merge queue 门禁静默吞限流）。
 作业保留 240min 的超时预算。
 作业超时或被取消时，步骤会先打印各模型已产生的部分日志再清理临时文件，避免长作业中断后无线索。
