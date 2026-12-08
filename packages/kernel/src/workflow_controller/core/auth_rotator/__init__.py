@@ -671,7 +671,9 @@ class AuthRotator:
             snapshot_catalog=True,
         )
         catalog_digest = result.pop("_catalog_digest", None)
-        if not result.get("success"):
+        if not result.get("success") or result.get("catalog_status") == "custom_invalid":
+            # 目录校验失败的候选不发凭证：重建 provider 无法还原无效 catalog
+            # 路径，保存时指纹必不相等，签发只会让调用方陷入重新测试死循环。
             return result
 
         current_settings = self._load_global_settings()

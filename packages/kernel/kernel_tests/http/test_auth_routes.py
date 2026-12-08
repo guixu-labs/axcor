@@ -400,6 +400,34 @@ def test_save_provider_appends_tested_provider_without_probing(
     assert reloaded.get_provider(1).reviewer_validation.status.value == "valid"
 
 
+def test_save_provider_does_not_issue_token_for_invalid_catalog(tmp_path, monkeypatch) -> None:
+    """An invalid custom catalog must not mint an unredeemable save token."""
+
+    async def successful_reviewer(*args, **kwargs):
+        """Let testing succeed through the Reviewer path."""
+        return HttpResult(text="OK", is_error=False, error="")
+
+    monkeypatch.setattr(AnthropicHttpClient, "request", successful_reviewer)
+    monkeypatch.setattr(
+        "workflow_controller.driver.factory.create_driver", Mock(side_effect=FileNotFoundError)
+    )
+    rotator = AuthRotator(state_path=tmp_path / "auth_state.json", env_path=tmp_path / ".env")
+    client = TestClient(_auth_app(rotator))
+    draft = {
+        "key": "new",
+        "model": "m",
+        "runtime": "codex_cli",
+        "model_catalog_path": str(tmp_path / "missing-catalog.json"),
+    }
+    tested = client.post("/api/v1/auth/test-key", json=draft)
+    assert tested.status_code == 200
+    payload = tested.json()
+    assert payload["success"] is True
+    assert payload["catalog_status"] == "custom_invalid"
+    assert "save_token" not in payload
+    assert rotator.get_provider_count() == 0
+
+
 def test_save_provider_rejects_duplicate_after_opencode_protocol_changes(tmp_path, monkeypatch):
     """Protocol detection results cannot make identical submitted configurations distinct."""
     kinds = iter([None, "@ai-sdk/openai-compatible"])
