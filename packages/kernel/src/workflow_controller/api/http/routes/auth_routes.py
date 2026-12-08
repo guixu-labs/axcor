@@ -214,7 +214,7 @@ class AuthSaveProviderRequest(BaseModel):
     """Carry the opaque test token and an optional provider display name."""
 
     model_config = ConfigDict(extra="forbid")
-    save_token: str = Field(min_length=1, max_length=128)
+    save_token: str = Field("", max_length=128)
     custom_name: str = ""
 
 
