@@ -40,6 +40,7 @@ related_adrs:
 - 未开启 traceback 或无有效检查点时明确拒绝文件回滚。
 - 无法建立安全隔离时显式失败（fail-fast），不自动降级。
 - git 子进程只出现在 `core/workspace/repository.py` 与 `core/workspace/integration.py`，由 `tests/architecture/` 的门禁强制；核心不 import 具体插件，插件经 SDK 端口使用核心能力。
+- 工作区核心（`core/workspace/`）与检查点记录（`core/checkpoints.py`）只由 RunCoordinator 使用，内核其余模块不得 import；由 `tests/architecture/` 的门禁强制。
 - 不用 `getattr` 等字符串形态访问受保护成员。
 
 ## 2. 模型：写者作用域树
@@ -715,7 +716,7 @@ graph 驱动与内核之间经 SDK（`plugin/workspace.py`）的动作与通知�
 | 单元 | 作用域记录、闸门、两档冲突判定（strict 全事件对、git_merge 可合并性）、按路径集成树、四组合路径策略、claims、两层 epoch 幂等、操作日志崩溃恢复、集成线回退、树运行时 | `packages/kernel/kernel_tests/workspace/`、`packages/kernel/kernel_tests/checkpoints/` |
 | 执行桥 | 真实 git 的建区 / 终态 / 集成 / 废弃 / 回退、检查点落账、树不在内存时重建、故障事件 | `packages/kernel/kernel_tests/unit/run_plane/test_workspace_bridge.py` |
 | 引擎与 run 平面 | 未合并 / 已合并 / 批量回滚链、暂停期推进、换序重放冲突、定义重载、崩溃恢复、修复闭环协议端到端 | `packages/plugins/graph/tests/`（`driver/`、`test_rollback_run_plane.py`、`test_batch_rollback_run_plane.py`、`test_reload_run_plane.py`、`test_rsi_repair_loop_e2e.py`） |
-| 架构门禁 | 受保护成员访问、git 子进程出口、core 不 import 插件 | `tests/architecture/` |
+| 架构门禁 | 受保护成员访问、git 子进程出口、core 不 import 插件、工作区与检查点核心只经 RunCoordinator | `tests/architecture/` |
 | 冒烟 | claude_sdk 节点级冒烟（真实模型 3 例 + 离线 3 例） | `packages/kernel/kernel_tests/regression/traceback_live/` |
 
 ## 17. 验收要点
