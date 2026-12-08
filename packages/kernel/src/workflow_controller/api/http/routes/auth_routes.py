@@ -215,7 +215,7 @@ class AuthSaveProviderRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
     save_token: str = Field("", max_length=128)
-    custom_name: str = ""
+    custom_name: str = Field("", max_length=128)
 
 
 @router.post(
@@ -223,6 +223,7 @@ class AuthSaveProviderRequest(BaseModel):
     responses={
         400: {"description": "Invalid test token or provider entry"},
         409: {"description": "Provider list changed"},
+        503: {"description": "Auth rotator not available"},
     },
 )
 async def auth_save_provider(body: AuthSaveProviderRequest, request: Request) -> dict[str, Any]:
@@ -233,6 +234,8 @@ async def auth_save_provider(body: AuthSaveProviderRequest, request: Request) ->
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
 @router.get("/auth/settings")

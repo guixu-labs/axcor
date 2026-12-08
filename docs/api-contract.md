@@ -61,7 +61,7 @@
 | POST | `/api/v1/auth/test` | — |
 | POST | `/api/v1/auth/keys/{provider_index}/test` | — |
 | POST | `/api/v1/auth/test-key` | 400 |
-| POST | `/api/v1/auth/save-provider` | 400, 409 |
+| POST | `/api/v1/auth/save-provider` | 400, 409, 503 |
 | GET | `/api/v1/auth/settings` | — |
 | PUT | `/api/v1/auth/settings` | 400, 409 |
 | GET | `/api/v1/health` | — |

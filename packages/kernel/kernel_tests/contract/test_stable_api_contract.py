@@ -347,6 +347,11 @@ _STATUS_CASES: dict[
         {"save_token": "valid"},
         _reject("auth", "save_provider", ProviderListChangedError("provider list changed")),
     ),
+    ("POST", "/api/v1/auth/save-provider", 503): (
+        "/api/v1/auth/save-provider",
+        {"save_token": "valid"},
+        _reject("auth", "save_provider", RuntimeError("auth rotator not available")),
+    ),
     ("PUT", "/api/v1/auth/settings", 400): (
         "/api/v1/auth/settings",
         {"api_keys": []},

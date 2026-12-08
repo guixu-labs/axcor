@@ -766,6 +766,12 @@ class AuthRotator:
         settings.save(self._config_dir / "settings.conf")
         provider.custom_name = entry["custom_name"]
         self._providers.append(provider)
+        if provider.worker_validation.status != ValidationStatus.VALID:
+            logger.warning(
+                "provider %s worker validation failed (saved reviewer-only): %s",
+                tested.entry.get("model") or "provider",
+                provider.worker_validation.error or "unknown error",
+            )
         self._reconcile_after_sync()
         del self._tested_providers[save_token]
         return index

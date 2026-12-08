@@ -180,7 +180,7 @@ class AuthAPI:
         """Append the provider associated with a successful test token."""
         rotator = self._rotator()
         if rotator is None:
-            raise ValueError("auth rotator not available")
+            raise RuntimeError("auth rotator not available")
         return {"ok": True, "provider_index": rotator.save_provider(save_token, custom_name)}
 
     async def delete_provider(self, provider_index: int) -> bool:
