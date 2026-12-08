@@ -860,19 +860,7 @@ AuthRotator
                  · settings.conf 读写（settings.py）· 序列化（persistence.py）
 ```
 
-单条新增走 `POST /auth/test-key` → `POST /auth/save-provider`。测试由
-`AuthAPI.validate_candidate` 交给 `AuthRotator.test_candidate_for_save` 实测 Worker/Reviewer，签发随机的一次性
-`save_token`。凭证在同一服务进程内有效 60 秒，绑定服务端保存的规范化配置与探测结果。
-Codex 使用本地 catalog 时，探测前记录文件内容摘要，签发凭证和保存时分别核对。
-保存接收 `save_token` 和可选的显示名 `custom_name`。`AuthAPI.save_provider` 调用
-`AuthRotator.save_provider` 检查凭证、有效配置与重复项，再原子写入 `settings.conf`，
-最后追加内存条目、更新 `auth_state.json` 并消费凭证。状态快照写入失败时由配置文件保证
-条目可恢复，能力结果按原有规则在后续使用时重新校验。
-缺失、过期、已使用或配置失效的凭证需要重新测试。保存路径只读写本地状态。
-进程重启后凭证失效，已保存条目按原有启动、恢复和运行时校验规则加载。批量保存、
-全局设置和删除仍各走原有入口。批量保存探测期间如果列表发生变化，提交返回冲突，
-调用方应刷新列表后重试。测试取消时不签发凭证。保存写入阶段无异步等待，配置写入失败时
-保留未消费且未过期的凭证供重试。
+单条新增走 `POST /auth/test-key` → `POST /auth/save-provider`。测试由 `AuthAPI.validate_candidate` 交给 `AuthRotator.test_candidate_for_save` 实测 Worker/Reviewer，签发随机的一次性 `save_token`。凭证在同一服务进程内有效 60 秒，绑定服务端保存的规范化配置与探测结果。Codex 使用本地 catalog 时，探测前记录文件内容摘要，签发凭证和保存时分别核对。保存接收 `save_token` 和可选的显示名 `custom_name`。`AuthAPI.save_provider` 调用 `AuthRotator.save_provider` 检查凭证、有效配置与重复项，再原子写入 `settings.conf`，最后追加内存条目、更新 `auth_state.json` 并消费凭证。状态快照写入失败时由配置文件保证条目可恢复，能力结果按原有规则在后续使用时重新校验。缺失、过期、已使用或配置失效的凭证需要重新测试。保存路径只读写本地状态。进程重启后凭证失效，已保存条目按原有启动、恢复和运行时校验规则加载。批量保存、全局设置和删除仍各走原有入口。批量保存探测期间如果列表发生变化，提交返回冲突，调用方应刷新列表后重试。测试取消时不签发凭证。保存写入阶段无异步等待，配置写入失败时保留未消费且未过期的凭证供重试。
 
 Provider 的全局 `status` 只表达配额可用性；限流轮换与 per-provider reset task
 都会持久化 `reset_at`，到期或行内重测成功即恢复该 provider。driver 的 401/403、路由错误、缺少
