@@ -242,7 +242,7 @@ Stop 链路固定为：
 2. 实现 `codex_store.py` 纯读层：rollout 精确查找、首行 meta 校验、字节 offset tail、完整 JSONL 行解析、`ordinal/call_id` 去重与进度块归一；不写、不删除、不移动 Codex 文件。
 3. 扩展 A 的数据回调：父 stdout parser 识别 `thread.started` 与 `collab_tool_call`，把 parent id 和 spawn/wait/close 事实交给注入的 observer；observer 缺失时行为保持现状，主事件翻译不回归。
 4. 实现 monitor 编排：按 spawn child id 启动文件查找与 tail task，维护 `discovered/active/completed` 状态、B start 对账缓冲、stop 对账和 query 结束清理；progress 只调用 `DriverHooks.on_subagent_progress`。
-5. 补齐并发与生命周期测试：两个 Codex session 共享 `CODEX_HOME` 时进度不串线；rollout 延迟创建、start 晚于进度、stop 晚于 `task_complete`、resume 历史文件、大输出截断、query cancel 均有断言。
+5. 补齐并发与生命周期测试：两个 Codex session 共享 `CODEX_HOME` 时，在时限内等待两个会话各自收到进度，再关停监视器并核对事件归属。rollout 延迟创建、start 晚于进度、stop 晚于 `task_complete`、resume 历史文件、大输出截断、query cancel 均有断言。
 6. 端到端验收：一次父会话派发两个只读子 agent，Dashboard 能实时看到两个 agent 的 thinking、tool use、tool result 与最终汇总；B start/stop 各只出现一次，D 不重复发生命周期事件。
 
 ### Insight 导入

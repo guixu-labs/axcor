@@ -569,9 +569,11 @@ async def test_shared_codex_home_does_not_cross_sessions(tmp_path):
             }
         )
         await monitor.notify_subagent_started(child_id)
-    await asyncio.sleep(0.1)
-    for monitor in monitors.values():
-        await monitor.finish()
+    try:
+        await wait_until(lambda: all(received.values()), timeout=5.0)
+    finally:
+        for monitor in monitors.values():
+            await monitor.finish()
     assert received == {"sid-a": ["child-a"], "sid-b": ["child-b"]}
 
 
