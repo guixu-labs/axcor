@@ -25,6 +25,7 @@ from fastapi.testclient import TestClient
 from workflow_controller.api.auth_api import AuthAPI
 from workflow_controller.api.http.routes import auth_routes
 from workflow_controller.core.auth_rotator import AuthRotator
+from workflow_controller.driver.anthropic_http import AnthropicHttpClient, HttpResult
 from workflow_controller.session.session import SessionState
 
 
@@ -81,6 +82,10 @@ class _RotatorStub:
 
     async def validate_provider(self, index, force):
         return {"success": True, "validated": [index], "force": force}
+
+    async def test_candidate_for_save(self, *args, **kwargs):
+        """Delegate to the probe stub used by the route response tests."""
+        return await self.validate_candidate(*args, force=True, **kwargs)
 
     async def validate_candidate(
         self,
@@ -320,6 +325,57 @@ def test_subscription_can_be_tested_and_saved_over_http_without_a_key() -> None:
     saved = client.post("/api/v1/auth/keys", json={"keys": entries})
     assert saved.status_code == 200
     assert rotator.saved_keys == entries
+
+
+@pytest.mark.parametrize("token_state", ["valid", "expired", "settings_changed"])
+def test_save_provider_appends_tested_provider_without_probing(
+    tmp_path, monkeypatch, token_state
+) -> None:
+    """The tested configuration can be appended once without running either probe again."""
+    calls = {"worker": 0, "reviewer": 0}
+
+    def unavailable_worker(*args, **kwargs):
+        calls["worker"] += 1
+        raise FileNotFoundError("worker unavailable")
+
+    async def successful_reviewer(*args, **kwargs):
+        calls["reviewer"] += 1
+        return HttpResult(text="OK", is_error=False, error="")
+
+    monkeypatch.setattr("workflow_controller.driver.factory.create_driver", unavailable_worker)
+    monkeypatch.setattr(AnthropicHttpClient, "request", successful_reviewer)
+    if token_state == "expired":
+        monkeypatch.setattr(
+            "workflow_controller.core.auth_rotator._PROVIDER_SAVE_TOKEN_TTL_SECONDS", 0
+        )
+    rotator = AuthRotator(state_path=tmp_path / "auth_state.json", env_path=tmp_path / ".env")
+    rotator.set_keys([{"key": "original", "model": "original-model", "runtime": "claude_sdk"}])
+    client = TestClient(_auth_app(rotator))
+
+    tested = client.post(
+        "/api/v1/auth/test-key", json={"key": "new", "model": "m", "runtime": "claude_sdk"}
+    )
+    assert tested.status_code == 200
+    assert tested.json()["success"] is True
+    assert calls == {"worker": 1, "reviewer": 4}
+    assert rotator.get_provider_count() == 1
+
+    request = {"save_token": tested.json()["save_token"]}
+    if token_state == "settings_changed":
+        rotator.set_global_settings(default_url="https://other.example.test/v1")
+    saved = client.post("/api/v1/auth/save-provider", json=request)
+    if token_state != "valid":
+        assert saved.status_code == 400
+        assert rotator.get_provider_count() == 1
+        assert calls == {"worker": 1, "reviewer": 4}
+        return
+    assert saved.status_code == 200
+    assert saved.json() == {"ok": True, "provider_index": 1}
+    assert client.post("/api/v1/auth/save-provider", json=request).status_code == 400
+    assert calls == {"worker": 1, "reviewer": 4}
+    reloaded = AuthRotator(state_path=tmp_path / "auth_state.json", env_path=tmp_path / ".env")
+    assert [p.key for p in reloaded.get_providers()] == ["original", "new"]
+    assert reloaded.get_provider(1).reviewer_validation.status.value == "valid"
 
 
 def test_settings_reject_duplicate_subscription_before_saving(tmp_path) -> None:

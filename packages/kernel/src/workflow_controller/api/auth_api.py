@@ -22,6 +22,10 @@ from __future__ import annotations
 import asyncio
 from typing import TYPE_CHECKING, Any
 
+from workflow_controller.core.auth_rotator import (
+    ProviderListChangedError as ProviderListChangedError,
+)
+
 if TYPE_CHECKING:
     from workflow_controller.core.orchestrator import Orchestrator
 
@@ -172,6 +176,13 @@ class AuthAPI:
         await rotator.set_keys_validated(keys)
         return {"ok": True}
 
+    def save_provider(self, save_token: str, custom_name: str = "") -> dict[str, Any]:
+        """Append the provider associated with a successful test token."""
+        rotator = self._rotator()
+        if rotator is None:
+            raise ValueError("auth rotator not available")
+        return {"ok": True, "provider_index": rotator.save_provider(save_token, custom_name)}
+
     async def delete_provider(self, provider_index: int) -> bool:
         """删除 provider；仅活跃会话阻塞，池内非活跃会话清空绑定。
 
@@ -266,14 +277,13 @@ class AuthAPI:
             return {"success": False, "error": "Key is required"}
         if not runtime:
             raise ValueError("runtime is required")
-        return await rotator.validate_candidate(
+        return await rotator.test_candidate_for_save(
             key,
             model,
             base_url,
             runtime,
             model_catalog_path=model_catalog_path,
             provider_type=provider_type,
-            force=True,
         )
 
     def global_settings(self) -> dict[str, Any]:

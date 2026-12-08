@@ -35,8 +35,10 @@ import json
 import logging
 import os
 import re
+import secrets
 import tempfile
 import time
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -65,6 +67,8 @@ logger = logging.getLogger(__name__)
 _RESET_BUFFER_SECONDS: float = 60.0
 _INVALID_VALIDATION_RETRY_SECONDS: float = 60.0
 _PROBE_KIND_TTL_SECONDS: float = 300.0
+_PROVIDER_SAVE_TOKEN_TTL_SECONDS = 60.0
+_MAX_PROVIDER_SAVE_TOKENS = 128
 if TYPE_CHECKING:
     from collections.abc import Callable
 
@@ -72,6 +76,21 @@ if TYPE_CHECKING:
     from workflow_controller.core.auth_rotator.settings import GlobalSettings
     from workflow_controller.core.auth_rotator.signal import LimitMatch
     from workflow_controller.session.events import Event
+
+
+class ProviderListChangedError(ValueError):
+    """The provider list changed during a pending write."""
+
+
+@dataclass(frozen=True)
+class _TestedProvider:
+    """Hold the tested configuration and outcome until the save token expires."""
+
+    entry: dict[str, str] = field(repr=False)
+    provider: AuthProvider = field(repr=False)
+    fingerprint: str
+    default_model: str
+    expires_at: float
 
 
 class AuthRotator:
@@ -115,6 +134,7 @@ class AuthRotator:
         self._last_oauth_ok: bool = False
         self._last_oauth_error: str = "not checked"
         self._probe_cache: dict[str, tuple[ProviderValidation, ProviderValidation]] = {}
+        self._tested_providers: dict[str, _TestedProvider] = {}
         # probe_provider_kind 成功结果的短 TTL 缓存（key/base_url/model 绑定）
         self._probed_kinds: dict[str, tuple[str, float]] = {}
 
@@ -627,6 +647,119 @@ class AuthRotator:
         except Exception as e:
             return False, str(e), ""
 
+    async def test_candidate_for_save(
+        self,
+        key: str,
+        model: str,
+        base_url: str,
+        runtime: str,
+        *,
+        model_catalog_path: str,
+        provider_type: str,
+    ) -> dict[str, Any]:
+        """Run a fresh candidate check and issue an opaque token for successful results."""
+        defaults = self._load_global_settings()
+        result = await self.validate_candidate(
+            key,
+            model,
+            base_url,
+            runtime,
+            model_catalog_path=model_catalog_path,
+            provider_type=provider_type,
+            force=True,
+        )
+        if not result.get("success"):
+            return result
+
+        current_settings = self._load_global_settings()
+        if (not model and defaults.default_model != current_settings.default_model) or (
+            not base_url and defaults.default_url != current_settings.default_url
+        ):
+            raise ValueError("供应商的生效配置已变更，请重新测试")
+
+        catalog_path = result.get("model_catalog_path") or ""
+        provider = _candidate_provider(
+            key,
+            model,
+            base_url,
+            runtime,
+            result.get("provider_kind"),
+            catalog_path,
+            provider_type=AuthProviderType(provider_type),
+        )
+        fingerprint = result["fingerprint"]
+        provider.worker_validation = ProviderValidation.from_dict(
+            result["worker"], f"worker/{runtime}"
+        )
+        provider.reviewer_validation = ProviderValidation.from_dict(
+            result["reviewer"], "anthropic_http"
+        )
+        if provider.provider_kind:
+            provider.provider_kind_url = base_url or current_settings.default_url or None
+            provider.provider_kind_source = "probe"
+        entry = {
+            "type": provider_type,
+            "key": key,
+            "model": model,
+            "base_url": base_url,
+            "runtime": runtime,
+            "model_catalog_path": catalog_path,
+        }
+        now = time.monotonic()
+        self._tested_providers = {
+            token: tested
+            for token, tested in self._tested_providers.items()
+            if tested.expires_at > now
+        }
+        if len(self._tested_providers) >= _MAX_PROVIDER_SAVE_TOKENS:
+            del self._tested_providers[next(iter(self._tested_providers))]
+        token = secrets.token_urlsafe(32)
+        self._tested_providers[token] = _TestedProvider(
+            entry,
+            provider,
+            fingerprint,
+            defaults.default_model,
+            now + _PROVIDER_SAVE_TOKEN_TTL_SECONDS,
+        )
+        return {**result, "save_token": token}
+
+    def save_provider(self, save_token: str, custom_name: str = "") -> int:
+        """Append the tested provider and consume its token after the settings write."""
+        from workflow_controller.core.auth_rotator.key_store import parse_keys
+
+        tested = self._tested_providers.get(save_token)
+        if tested is None or tested.expires_at <= time.monotonic():
+            self._tested_providers.pop(save_token, None)
+            raise ValueError("供应商测试凭证无效或已过期，请重新测试")
+
+        settings = self._load_global_settings()
+        provider = tested.provider
+        fingerprint = self._provider_fingerprint(provider)
+        if fingerprint != tested.fingerprint or (
+            not provider.model and tested.default_model != settings.default_model
+        ):
+            del self._tested_providers[save_token]
+            raise ValueError("供应商的生效配置已变更，请重新测试")
+        if any(self._provider_fingerprint(saved) == fingerprint for saved in self._providers):
+            raise ValueError("duplicate provider configuration")
+        index = len(self._providers)
+        if len(parse_keys(settings.api_keys)) != index or self.find_changed_provider_slots(
+            settings.api_keys
+        ):
+            raise ProviderListChangedError("供应商列表已变更，请刷新后重试")
+
+        entry = {**tested.entry, "custom_name": custom_name.strip()}
+        claimed_names = {saved.custom_name for saved in self._providers if saved.custom_name}
+        entry["custom_name"] = _resolve_custom_name(None, entry, index, claimed_names)
+        settings.api_keys.append({key: value for key, value in entry.items() if value})
+        parse_keys(settings.api_keys)
+        settings.save(self._config_dir / "settings.conf")
+        provider.custom_name = entry["custom_name"]
+        self._providers.append(provider)
+        self._reconcile_after_sync()
+        del self._tested_providers[save_token]
+        return index
+
     async def validate_candidate(
         self,
         key: str,
@@ -823,6 +956,7 @@ class AuthRotator:
         from workflow_controller.core.auth_rotator.settings import normalize_keys
 
         parse_keys(normalize_keys(keys))
+        previous_settings = self._load_global_settings()
         validated: list[dict[str, Any]] = []
         normalized: list[dict[str, str]] = []
         kind_sources: list[str | None] = []
@@ -862,6 +996,8 @@ class AuthRotator:
             kind_sources.append(kind_source)
             normalized.append({k: v for k, v in entry.items() if v})
 
+        if self._load_global_settings() != previous_settings:
+            raise ProviderListChangedError("供应商设置已变更，请刷新后重试")
         self.set_keys(normalized)
         self._writeback_probed_kinds(validated, kind_sources)
         self._persist()

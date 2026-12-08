@@ -860,6 +860,16 @@ AuthRotator
                  · settings.conf 读写（settings.py）· 序列化（persistence.py）
 ```
 
+单条新增走 `POST /auth/test-key` → `POST /auth/save-provider`。测试调用
+`AuthAPI.validate_candidate`，由 `AuthRotator` 实测 Worker/Reviewer 并签发随机的一次性
+`save_token`。凭证在同一服务进程内有效 60 秒，绑定服务端保存的规范化配置与探测结果。
+保存接收 `save_token`，可同时指定显示名 `custom_name`。轮换器检查凭证、有效配置变化与
+重复项，通过后同步追加到当前 `settings.conf`，写回对应条目的能力状态并消费凭证。
+缺失、过期、已使用或配置失效的凭证需要重新测试。保存路径只读写本地状态。
+进程重启后凭证失效，已保存条目按原有启动、恢复和运行时校验规则加载。批量保存、
+全局设置和删除仍各走原有入口。批量保存探测期间如果列表发生变化，提交返回冲突，
+调用方应刷新列表后重试。追加阶段无异步等待，失败时保留未消费且未过期的凭证。
+
 Provider 的全局 `status` 只表达配额可用性；限流轮换与 per-provider reset task
 都会持久化 `reset_at`，到期或行内重测成功即恢复该 provider。driver 的 401/403、路由错误、缺少
 可执行文件或超时只使对应 `worker_validation` 失效，Reviewer 只有 HTTP 401/403
