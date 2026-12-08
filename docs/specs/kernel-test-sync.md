@@ -402,8 +402,7 @@ items:
 3. `packages/kernel/kernel_tests/contract/openapi.json`
 4. `scripts/check_kernel_test_sync.py`
 5. `packages/kernel/kernel_tests/test_debt.yaml`
-6. `tests/architecture/test_test_tree_decoupling.py` 对应的新规则
-7. `packages/kernel/kernel_tests/storage/schema.json`（仅后续可选扩展，不属于本次施工）
+6. `packages/kernel/kernel_tests/storage/schema.json`（仅后续可选扩展，不属于本次施工）
 
 修改：
 
@@ -418,6 +417,7 @@ items:
 9. `docs/ARCHITECTURE.md`
 10. `.github/workflows/ci.yml`
 11. 根 `pyproject.toml` 的 pytest marker 注册
+12. `tests/architecture/test_test_tree_decoupling.py`（追加测试文件互导规则）
 
 ## 验收标准
 
