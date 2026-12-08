@@ -32,6 +32,7 @@ from workflow_controller.plugin.run_driver import (
     RunWorld,
     StartProcess,
 )
+from workflow_controller.plugin.workspace import PrepareScopeWorkspace
 from workflow_controller.plugins.graph import translator
 
 from .test_engine import _RUN, build_driver, decide, pick
@@ -148,6 +149,50 @@ def test_reload_rejected_while_running(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="仅暂停态受理"):
         driver.handle_op("reload_definition", _payload(program))
+
+
+def test_reload_rejects_workspace_config_change_after_workspace_actions(
+    tmp_path: Path,
+) -> None:
+    """已发过工作区动作的 run：新定义改动了 manifest 即拒绝，定义与建区配置保持。"""
+    driver = build_driver(tmp_path, [_bash("a", "echo old")], traceback={"enabled": True})
+    assert pick(decide(driver), PrepareScopeWorkspace)  # 首轮发出建区：工作区树按此时配置建立
+    _pause(driver)
+    program = _translate(
+        tmp_path,
+        "wf-new.yaml",
+        [_bash("a", "echo new")],
+        traceback={"enabled": True, "workspace": {"conflict_policy": "strict"}},
+    )
+
+    with pytest.raises(ValueError, match="工作区配置"):
+        driver.handle_op("reload_definition", _payload(program))
+
+    assert driver.dag.get_node("a")["command"] == "echo old"
+    driver.on_control(ControlNotification(kind=ControlKind.RESUMED))
+    prepares = pick(decide(driver), PrepareScopeWorkspace)
+    assert prepares[0].config.conflict_policy == "git_merge"
+
+
+def test_reload_takes_workspace_config_change_before_workspace_actions(
+    tmp_path: Path,
+) -> None:
+    """尚未发过工作区动作：新定义的工作区配置随重载生效，首个建区携带新配置。"""
+    driver = build_driver(tmp_path, [_bash("a", "echo old")], traceback={"enabled": True})
+    _pause(driver)
+    program = _translate(
+        tmp_path,
+        "wf-new.yaml",
+        [_bash("a", "echo new")],
+        traceback={"enabled": True, "workspace": {"conflict_policy": "strict"}},
+    )
+
+    result = driver.handle_op("reload_definition", _payload(program))
+
+    assert result["reloaded"] is True
+    driver.on_control(ControlNotification(kind=ControlKind.RESUMED))
+    prepares = pick(decide(driver), PrepareScopeWorkspace)
+    assert prepares[0].config.conflict_policy == "strict"
 
 
 def test_reload_remerges_merged_subgraph_topology(tmp_path: Path) -> None:

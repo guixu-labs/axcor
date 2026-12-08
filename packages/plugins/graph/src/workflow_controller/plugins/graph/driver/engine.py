@@ -2398,8 +2398,9 @@ class GraphDriver:
         """换装新程序定义：只换定义侧装配，节点状态/代次/映射档案原样保留。
 
         受理面：仅暂停态（运行中换装会与进行中的执行交错出半个现场）；
-        新定义删除/改名既有主图节点时明确拒绝——既有状态无处安放，
-        不静默丢弃。payload 由插件工厂翻译（读文件在工厂侧），此处纯换装。
+        新定义删除/改名既有主图节点，或本 run 已发过工作区动作后改动了工作区
+        配置时明确拒绝——既有状态无处安放、已建的树不按新清单解释，不静默。
+        payload 由插件工厂翻译（读文件在工厂侧），此处纯换装。
         """
         if not self._group_paused:
             raise ValueError("运行中的 run 不允许重载定义（仅暂停态受理，请先暂停）")
@@ -2413,6 +2414,15 @@ class GraphDriver:
                 "新定义缺少既有节点，既有状态无法保留（删除/改名节点不支持原地重载）："
                 + "、".join(removed)
             )
+        new_workspace_config = _workspace_tree_config(program.config, self._work_dir)
+        # 建区、废弃、回退、终态提交与集成都会推进建区序号：序号已动即工作区树
+        # 按建树时的配置建立（或建树已尝试），此后配置随树固定
+        if self._workspace_seq > 0 and new_workspace_config != self._workspace_config:
+            raise ValueError(
+                "新定义改动了工作区配置，而本 run 的工作区树已按建树时的配置建立，拒绝重载"
+                "（traceback 总开关、conflict_policy、retain_after_merge、claims.enforce 与 "
+                "manifest 随 run 固定；要换配置请新建 run）"
+            )
         agents_dir_before = self._program.agents_dir
         yaml_path = args.get("yaml_path")
         if yaml_path:
@@ -2422,7 +2432,7 @@ class GraphDriver:
         self._program = program
         self._dag = program.dag
         self._main_node_ids = frozenset(new_ids)
-        self._workspace_config = _workspace_tree_config(program.config, self._work_dir)
+        self._workspace_config = new_workspace_config
         self._dag_needs_members = any(self._node_needs_member(n) for n in self._dag.nodes)
         if program.agents_dir != agents_dir_before:
             # agents 资源目录变化：软链预备作废重备（同目录时已备软链继续可用）
