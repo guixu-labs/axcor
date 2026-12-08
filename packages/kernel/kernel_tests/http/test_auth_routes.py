@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -523,7 +524,37 @@ async def test_cancelled_provider_retest_does_not_restore_previous_token(tmp_pat
     ) == {"ok": True, "provider_index": 0}
 
 
-def test_save_provider_rejects_duplicate_after_opencode_protocol_changes(tmp_path, monkeypatch):
+def test_save_provider_does_not_issue_token_for_invalid_catalog(tmp_path, monkeypatch) -> None:
+    """An invalid custom catalog must not mint an unredeemable save token."""
+
+    async def successful_reviewer(*args, **kwargs):
+        """Let testing succeed through the Reviewer path."""
+        return HttpResult(text="OK", is_error=False, error="")
+
+    monkeypatch.setattr(AnthropicHttpClient, "request", successful_reviewer)
+    monkeypatch.setattr(
+        "workflow_controller.driver.factory.create_driver", Mock(side_effect=FileNotFoundError)
+    )
+    rotator = AuthRotator(state_path=tmp_path / "auth_state.json", env_path=tmp_path / ".env")
+    client = TestClient(_auth_app(rotator))
+    draft = {
+        "key": "new",
+        "model": "m",
+        "runtime": "codex_cli",
+        "model_catalog_path": str(tmp_path / "missing-catalog.json"),
+    }
+    tested = client.post("/api/v1/auth/test-key", json=draft)
+    assert tested.status_code == 200
+    payload = tested.json()
+    assert payload["success"] is True
+    assert payload["catalog_status"] == "custom_invalid"
+    assert "save_token" not in payload
+    assert rotator.get_provider_count() == 0
+
+
+def test_save_provider_rejects_duplicate_after_opencode_protocol_changes(
+    tmp_path, monkeypatch, caplog
+):
     """Protocol detection results cannot make identical submitted configurations distinct."""
     kinds = iter([None, "@ai-sdk/openai-compatible"])
 
@@ -545,13 +576,36 @@ def test_save_provider_rejects_duplicate_after_opencode_protocol_changes(tmp_pat
     draft = {"key": "key", "model": "m", "base_url": "https://example.test", "runtime": "opencode"}
     endpoint = "/api/v1/auth/save-provider"
     first = client.post("/api/v1/auth/test-key", json=draft).json()["save_token"]
-    assert client.post(endpoint, json={"save_token": first}).status_code == 200
+    with caplog.at_level(logging.WARNING, logger="workflow_controller.core.auth_rotator"):
+        assert client.post(endpoint, json={"save_token": first}).status_code == 200
+    assert "worker validation failed (saved reviewer-only)" in caplog.text
     second = client.post("/api/v1/auth/test-key", json=draft).json()["save_token"]
     assert (
         client.post(endpoint, json={"save_token": second, "custom_name": "other"}).status_code
         == 400
     )
     assert rotator.get_provider_count() == 1
+
+
+def test_save_provider_rejects_overlong_custom_name(tmp_path, monkeypatch) -> None:
+    """The optional display name is bounded before it reaches persisted settings."""
+
+    async def reviewer_probe(*args, **kwargs):
+        """Allow testing to succeed through the Reviewer path."""
+        return HttpResult(text="OK", is_error=False, error="")
+
+    monkeypatch.setattr(AnthropicHttpClient, "request", reviewer_probe)
+    monkeypatch.setattr(
+        "workflow_controller.driver.factory.create_driver", Mock(side_effect=FileNotFoundError)
+    )
+    rotator = AuthRotator(state_path=tmp_path / "auth_state.json", env_path=tmp_path / ".env")
+    client = TestClient(_auth_app(rotator))
+    draft = {"key": "key", "model": "m", "runtime": "claude_sdk"}
+    token = client.post("/api/v1/auth/test-key", json=draft).json()["save_token"]
+    endpoint = "/api/v1/auth/save-provider"
+    overlong = client.post(endpoint, json={"save_token": token, "custom_name": "x" * 129})
+    assert overlong.status_code == 422
+    assert rotator.get_provider_count() == 0
 
 
 async def test_bulk_save_cannot_overwrite_a_provider_appended_during_probe(

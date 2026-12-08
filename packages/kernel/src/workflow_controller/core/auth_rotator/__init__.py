@@ -694,7 +694,9 @@ class AuthRotator:
         if not latest:
             raise ValueError("供应商已有更新的测试请求，请使用最新测试结果")
         catalog_digest = result.pop("_catalog_digest", None)
-        if not result.get("success"):
+        if not result.get("success") or result.get("catalog_status") == "custom_invalid":
+            # 目录校验失败的候选不发凭证：重建 provider 无法还原无效 catalog
+            # 路径，保存时指纹必不相等，签发只会让调用方陷入重新测试死循环。
             return result
 
         current_settings = self._load_global_settings()
@@ -780,6 +782,12 @@ class AuthRotator:
         settings.save(self._config_dir / "settings.conf")
         provider.custom_name = entry["custom_name"]
         self._providers.append(provider)
+        if provider.worker_validation.status != ValidationStatus.VALID:
+            logger.warning(
+                "provider %s worker validation failed (saved reviewer-only): %s",
+                tested.entry.get("model") or "provider",
+                provider.worker_validation.error or "unknown error",
+            )
         self._reconcile_after_sync()
         del self._tested_providers[save_token]
         return index
