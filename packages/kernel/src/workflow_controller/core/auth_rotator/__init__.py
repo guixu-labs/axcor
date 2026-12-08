@@ -686,16 +686,16 @@ class AuthRotator:
                 force=True,
                 snapshot_catalog=True,
             )
-            latest = self._pending_provider_tests.get(draft_fingerprint) is attempt
         finally:
-            if self._pending_provider_tests.get(draft_fingerprint) is attempt:
+            latest = self._pending_provider_tests.get(draft_fingerprint) is attempt
+            if latest:
                 del self._pending_provider_tests[draft_fingerprint]
 
+        if not latest:
+            raise ValueError("供应商已有更新的测试请求，请使用最新测试结果")
         catalog_digest = result.pop("_catalog_digest", None)
         if not result.get("success"):
             return result
-        if not latest:
-            raise ValueError("供应商已有更新的测试请求，请使用最新测试结果")
 
         current_settings = self._load_global_settings()
         if (not model and defaults.default_model != current_settings.default_model) or (

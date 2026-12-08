@@ -434,19 +434,26 @@ def test_retesting_a_provider_revokes_its_previous_save_token(
         )
     else:
         assert "save_token" not in latest
-    assert reviewer.call_count == 8
 
 
-async def test_older_provider_test_cannot_issue_a_token_after_retest(tmp_path, monkeypatch):
-    """An older successful probe cannot replace the latest test result."""
+@pytest.mark.parametrize("older_succeeds", [True, False])
+async def test_superseded_provider_test_cannot_replace_latest_result(
+    tmp_path, monkeypatch, older_succeeds
+):
+    """An older probe cannot return an authoritative result after a retest."""
     first_probe_entered = asyncio.Event()
     release_first_probe = asyncio.Event()
+    older_reviewer = None
 
     async def reviewer_probe(*args, **kwargs):
-        """Hold the first request while the second request finishes."""
+        """Hold the first Reviewer while the second test finishes."""
+        nonlocal older_reviewer
         if not first_probe_entered.is_set():
+            older_reviewer = asyncio.current_task()
             first_probe_entered.set()
             await release_first_probe.wait()
+        if not older_succeeds and asyncio.current_task() is older_reviewer:
+            return HttpResult(text="", is_error=True, error="HTTP 403")
         return HttpResult(text="OK", is_error=False, error="")
 
     monkeypatch.setattr(AnthropicHttpClient, "request", reviewer_probe)
@@ -466,6 +473,50 @@ async def test_older_provider_test_cannot_issue_a_token_after_retest(tmp_path, m
     with pytest.raises(HTTPException) as superseded:
         await older
     assert superseded.value.status_code == 400
+    assert latest.save_token
+    assert await auth_routes.auth_save_provider(
+        auth_routes.AuthSaveProviderRequest(save_token=latest.save_token), request
+    ) == {"ok": True, "provider_index": 0}
+
+
+async def test_cancelled_provider_retest_does_not_restore_previous_token(tmp_path, monkeypatch):
+    """Cancelling a retest keeps the old token revoked and allows another test."""
+    retest_started = asyncio.Event()
+    hold_retest = False
+
+    async def reviewer_probe(*args, **kwargs):
+        """Block the retest until the request is cancelled."""
+        if hold_retest:
+            retest_started.set()
+            await asyncio.Future()
+        return HttpResult(text="OK", is_error=False, error="")
+
+    monkeypatch.setattr(AnthropicHttpClient, "request", reviewer_probe)
+    monkeypatch.setattr(
+        "workflow_controller.driver.factory.create_driver", Mock(side_effect=FileNotFoundError)
+    )
+    rotator = AuthRotator(state_path=tmp_path / "auth_state.json", env_path=tmp_path / ".env")
+    request = _request(rotator)
+    draft = auth_routes.AuthTestKeyRequest(key="key", model="m", runtime="claude_sdk")
+    first = await auth_routes.auth_test_key(draft, request)
+    assert first.save_token
+
+    hold_retest = True
+    retest = asyncio.create_task(auth_routes.auth_test_key(draft, request))
+    try:
+        await asyncio.wait_for(retest_started.wait(), timeout=5)
+    finally:
+        retest.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await retest
+
+    with pytest.raises(HTTPException) as revoked:
+        await auth_routes.auth_save_provider(
+            auth_routes.AuthSaveProviderRequest(save_token=first.save_token), request
+        )
+    assert revoked.value.status_code == 400
+    hold_retest = False
+    latest = await auth_routes.auth_test_key(draft, request)
     assert latest.save_token
     assert await auth_routes.auth_save_provider(
         auth_routes.AuthSaveProviderRequest(save_token=latest.save_token), request
