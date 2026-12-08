@@ -14,7 +14,7 @@
 
 from __future__ import annotations
 
-from inspect import signature
+from inspect import isasyncgenfunction, signature
 from typing import TYPE_CHECKING
 
 import pytest
@@ -22,6 +22,7 @@ import pytest
 from workflow_controller.driver.claude_cli import ClaudeCLIDriver
 from workflow_controller.driver.claude_sdk import ClaudeSDKDriver
 from workflow_controller.driver.codex_cli import CodexCLIDriver
+from workflow_controller.driver.dsh import DshDriver
 from workflow_controller.driver.opencode import OpenCodeDriver
 
 if TYPE_CHECKING:
@@ -30,7 +31,7 @@ if TYPE_CHECKING:
 
 @pytest.mark.parametrize(
     "driver_type",
-    [ClaudeCLIDriver, ClaudeSDKDriver, CodexCLIDriver, OpenCodeDriver],
+    [ClaudeCLIDriver, ClaudeSDKDriver, CodexCLIDriver, OpenCodeDriver, DshDriver],
 )
 def test_drivers_share_permission_mode_fallback(driver_type: type[Driver]) -> None:
     assert getattr(driver_type(), "_permission_mode") == "bypassPermissions"
@@ -39,7 +40,7 @@ def test_drivers_share_permission_mode_fallback(driver_type: type[Driver]) -> No
 
 @pytest.mark.parametrize(
     "driver_type",
-    [ClaudeCLIDriver, ClaudeSDKDriver, CodexCLIDriver, OpenCodeDriver],
+    [ClaudeCLIDriver, ClaudeSDKDriver, CodexCLIDriver, OpenCodeDriver, DshDriver],
 )
 def test_driver_query_permission_mode_signature_matches_base(
     driver_type: type[Driver],
@@ -47,3 +48,12 @@ def test_driver_query_permission_mode_signature_matches_base(
     parameter = signature(driver_type.query).parameters["permission_mode"]
     assert parameter.annotation == "str"
     assert parameter.default == ""
+
+
+@pytest.mark.parametrize(
+    "driver_type",
+    [ClaudeCLIDriver, ClaudeSDKDriver, CodexCLIDriver, OpenCodeDriver, DshDriver],
+)
+def test_driver_query_events_is_async_generator(driver_type: type[Driver]) -> None:
+    """Concrete drivers implement the event stream directly as async generators."""
+    assert isasyncgenfunction(driver_type._query_events)

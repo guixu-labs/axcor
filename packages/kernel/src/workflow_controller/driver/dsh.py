@@ -25,7 +25,7 @@ import shutil
 import tempfile
 from collections import deque
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, override
 
 import yaml
 
@@ -47,6 +47,8 @@ from workflow_controller.session.events import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
+
     from workflow_controller.driver.provider_env_builder import ProviderSettings
 
 logger = logging.getLogger(__name__)
@@ -407,12 +409,9 @@ class DshDriver(CLIDriverBase):
         super().__init__(permission_mode=permission_mode)
         self._resume = resume
 
-    def _query_events(self, prompt: str, opts: QueryOptions) -> Any:
+    @override
+    async def _query_events(self, prompt: str, opts: QueryOptions) -> AsyncIterator[Event]:
         """Execute one headless run and translate its NDJSON stream."""
-        return self._query_headless(prompt, opts)
-
-    async def _query_headless(self, prompt: str, opts: QueryOptions) -> Any:
-        """Async generator implementation for one headless query."""
         rejected = self._rejected_params(opts)
         if rejected:
             for event in error_end_events(

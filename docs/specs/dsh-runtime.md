@@ -3,7 +3,7 @@ type: design
 title: "DSH Headless Runtime Driver 设计"
 status: Draft
 created: 2026-12-01
-updated: 2026-12-03
+updated: 2026-12-08
 ---
 
 # DSH Headless Runtime Driver 设计
@@ -68,6 +68,9 @@ provider probe、FeedbackEvaluator 和 graph session 都读取同一组进程环
 DSH 的 `DEEPSEEK_*` provider 环境变量由 DSH 专属 `ProviderEnvBuilder`
 过滤，不加入通用 driver env 白名单。FeedbackEvaluator 统一消费 driver
 事件流直到 `ITERATION_END`，不通过 runtime 字符串判断 DSH 的文本时序。
+所有内建 driver 的单次 query 都必须在正常结束、ERROR 收尾和 stop 收尾时发出
+`ITERATION_END`；FeedbackEvaluator 以该事件作为 query 边界，不依赖
+`STEP_FINISH` 截断文本。
 
 模型统一使用通用 `model`。provider、profile 和 approval policy 由 driver 固定，首版不开放自定义。
 
@@ -136,12 +139,14 @@ permission mode 映射：
 | `thinking` | `ASSISTANT_MESSAGE` | thinking block |
 | `tool_call` | `TOOL_USE` + `TOOL_CALL` | 保留 callId / tool / input |
 | `tool_result` | `TOOL_RESULT` | status error / result / structured error 进入现有字段 |
-| `status phase=step_end` | `STEP_FINISH` | 有 usage 时归一化到现有 usage 字段 |
+| `status phase=step_end` | `STEP_FINISH` | 有 usage 时归一化到现有 usage 字段；`inputTokens` / `outputTokens` 必填，`totalTokens` / cache usage 可选，缺失时保持缺失 |
 | `status phase=turn_end` | `ITERATION_END` | reason=error 时先发 ERROR |
 | `final` | 最终边界 | 若前面没有 turn_end，则补一次 ITERATION_END |
 | `error` | `ERROR` + `ITERATION_END` | 进程或协议级错误 |
 
 `turn_end` 与 `final` 必须去重，一轮只发一个 `ITERATION_END`。
+DSH 可能在无法完整统计时省略 `step_end.usage`；此时 WFC 仍发 `STEP_FINISH`，
+但 `usage` / `context_usage` 为空字典，下游按缺失字段兼容读取。
 
 ## 6. Pause / Resume 语义
 
@@ -166,6 +171,7 @@ permission mode 映射：
 
 - factory：`dsh` 返回 `DshDriver`，缺 DSH 可执行文件错误清晰。
 - NDJSON 映射：session、text、thinking、tool call/result、step_end、turn_end、final、error。
+- 反馈评估：`STEP_FINISH` 后继续消费到 `ITERATION_END`；DSH usage 缺失或 optional 字段缺失时不崩溃。
 - 生命周期：正常 completed、stop 无 ERROR、kill 幂等、非零退出收尾。
 - Resume：首次捕获 session id；后续 query 传 `--session-id`；同 `dsh_home`。
 - 参数：system_prompt、agent_name、未知 permission mode、cli_wrapper fail-closed；max_turns 和工具 allowlist 作为兼容提示忽略。

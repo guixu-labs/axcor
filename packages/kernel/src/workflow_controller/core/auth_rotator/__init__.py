@@ -55,7 +55,10 @@ from workflow_controller.core.auth_rotator.persistence import (
     key_fingerprint,
 )
 from workflow_controller.driver.protocol import SubscriptionBinding
-from workflow_controller.driver.provider_env_builder import ProviderSettings, filter_driver_env
+from workflow_controller.driver.provider_env_builder import (
+    ProviderSettings,
+    filter_driver_env,
+)
 
 logger = logging.getLogger(__name__)
 

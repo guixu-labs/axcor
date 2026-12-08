@@ -184,6 +184,29 @@ def test_headless_event_mapping() -> None:
     assert events[7].data["reason"] == "completed"
 
 
+def test_headless_usage_keeps_optional_fields_absent() -> None:
+    """DSH optional usage buckets remain absent instead of becoming fake zeroes."""
+    mapper = _HeadlessEventMapper(session_id="wfc-s1", iteration=1, model="deepseek-v4-flash")
+    event = mapper.map_event(
+        {
+            "type": "status",
+            "phase": "step_end",
+            "turn": 1,
+            "step": 1,
+            "usage": {"inputTokens": 3, "outputTokens": 2},
+        }
+    )[0]
+
+    assert event.data["usage"] == {"input_tokens": 3, "output_tokens": 2}
+    assert event.data["context_usage"] == event.data["usage"]
+
+    without_usage = mapper.map_event({"type": "status", "phase": "step_end", "turn": 1, "step": 2})[
+        0
+    ]
+    assert without_usage.data["usage"] == {}
+    assert without_usage.data["context_usage"] == {}
+
+
 def test_headless_error_turn_maps_to_error_and_end() -> None:
     mapper = _HeadlessEventMapper(session_id="wfc-s1", iteration=1, model="m")
     events = mapper.map_event(

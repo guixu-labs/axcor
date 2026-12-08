@@ -113,6 +113,9 @@ class Driver(ABC):
     ) -> AsyncIterator[Event]:
         """Run the agent and stream Event objects.
 
+        Each query must end with ``ITERATION_END`` on normal, error, and stop
+        paths so consumers can use it as the query boundary.
+
         ``hooks`` lets in-process runtimes (SDK/opencode) route tool-use / stop
         interception to the reviewer; the CLI runtime ignores it (it uses the
         HTTP hook server configured via .claude/settings.json).
