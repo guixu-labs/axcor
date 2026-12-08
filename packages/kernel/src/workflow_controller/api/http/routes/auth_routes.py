@@ -17,17 +17,47 @@
 from __future__ import annotations
 
 import logging
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from fastapi import APIRouter, HTTPException, Request
+from fastapi.routing import APIRoute
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from workflow_controller.api.auth_api import ProviderInUseError, ProviderListChangedError
+from workflow_controller.api.auth_api import (
+    AuthRotatorUnavailableError,
+    ProviderInUseError,
+    ProviderListChangedError,
+)
 from workflow_controller.api.http.routes.common import get_core_api
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Coroutine
+
+    from starlette.responses import Response
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter()
+
+class _AuthRoute(APIRoute):
+    """Map an unavailable rotator consistently across authentication endpoints."""
+
+    def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
+        """Wrap the FastAPI handler with the auth availability mapping."""
+        handle = super().get_route_handler()
+
+        async def handle_auth(request: Request) -> Response:
+            """Convert the CoreAPI availability error into an HTTP response."""
+            try:
+                return await handle(request)
+            except AuthRotatorUnavailableError as exc:
+                raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+        return handle_auth
+
+
+router = APIRouter(
+    route_class=_AuthRoute, responses={503: {"description": "Auth rotator unavailable"}}
+)
 
 
 @router.get("/auth/status")
@@ -223,7 +253,6 @@ class AuthSaveProviderRequest(BaseModel):
     responses={
         400: {"description": "Invalid test token or provider entry"},
         409: {"description": "Provider list changed"},
-        503: {"description": "Auth rotator not available"},
     },
 )
 async def auth_save_provider(body: AuthSaveProviderRequest, request: Request) -> dict[str, Any]:

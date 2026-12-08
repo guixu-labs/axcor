@@ -26,7 +26,7 @@ import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
-from workflow_controller.api.auth_api import AuthAPI
+from workflow_controller.api.auth_api import AuthAPI, AuthRotatorUnavailableError
 from workflow_controller.api.http.routes import auth_routes
 from workflow_controller.core.auth_rotator import AuthRotator
 from workflow_controller.core.auth_rotator.settings import GlobalSettings
@@ -148,19 +148,21 @@ async def test_status_and_keys_passthrough() -> None:
     assert await auth_routes.auth_get_keys(request) == {"keys": [{"label": "k1"}]}
 
 
-async def test_rotator_absent_returns_legacy_empty_payloads() -> None:
-    request = _request(None)
-    assert await auth_routes.auth_status(request) == {
-        "mode": "API",
-        "reset_at": None,
-        "providers": [],
-        "active_provider_index": 0,
-    }
-    assert await auth_routes.auth_get_keys(request) == {"keys": []}
-    assert await auth_routes.auth_get_settings(request) == {}
-    assert await auth_routes.auth_set_keys({"keys": []}, request) == {
-        "error": "auth rotator not available",
-    }
+def test_auth_status_distinguishes_an_unavailable_rotator_from_empty_providers(tmp_path) -> None:
+    """Unavailable auth returns 503, while a configured empty rotator returns status."""
+    api = AuthAPI(SimpleNamespace(auth_rotator=None))
+    with pytest.raises(AuthRotatorUnavailableError, match="auth rotator not available"):
+        api.key_status()
+
+    endpoint = "/api/v1/auth/status"
+    unavailable = TestClient(_auth_app(None)).get(endpoint)
+    assert unavailable.status_code == 503
+    assert unavailable.json() == {"detail": "auth rotator not available"}
+
+    rotator = AuthRotator(state_path=tmp_path / "auth_state.json", env_path=tmp_path / ".env")
+    available = TestClient(_auth_app(rotator)).get(endpoint)
+    assert available.status_code == 200
+    assert available.json()["providers"] == []
 
 
 async def test_set_keys_maps_value_error_to_400() -> None:
@@ -172,14 +174,11 @@ async def test_set_keys_maps_value_error_to_400() -> None:
     assert ei.value.detail == "invalid key entry"
 
 
-async def test_delete_key_maps_missing_and_unavailable() -> None:
+async def test_delete_key_maps_missing_provider() -> None:
     assert await auth_routes.auth_delete_key(0, _request(_RotatorStub())) == {"ok": True}
     with pytest.raises(HTTPException) as missing:
         await auth_routes.auth_delete_key(1, _request(_RotatorStub()))
     assert missing.value.status_code == 404
-    with pytest.raises(HTTPException) as unavailable:
-        await auth_routes.auth_delete_key(0, _request(None))
-    assert unavailable.value.status_code == 503
 
 
 async def test_delete_key_returns_conflict_for_running_session() -> None:

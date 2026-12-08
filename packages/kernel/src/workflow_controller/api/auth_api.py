@@ -14,7 +14,7 @@
 
 """Auth API — 认证管理面门面。
 
-所有方法返回纯数据结构；rotator 缺席时沿用各端点的空载形状。
+所有方法返回纯数据结构；缺少轮换器时统一抛出 AuthRotatorUnavailableError。
 """
 
 from __future__ import annotations
@@ -27,14 +27,12 @@ from workflow_controller.core.auth_rotator import (
 )
 
 if TYPE_CHECKING:
+    from workflow_controller.core.auth_rotator import AuthRotator
     from workflow_controller.core.orchestrator import Orchestrator
 
-_EMPTY_KEY_STATUS: dict[str, Any] = {
-    "mode": "API",
-    "reset_at": None,
-    "providers": [],
-    "active_provider_index": 0,
-}
+
+class AuthRotatorUnavailableError(Exception):
+    """The orchestrator has no authentication rotator."""
 
 
 class ProviderInUseError(ValueError):
@@ -145,17 +143,11 @@ class AuthAPI:
 
     def key_status(self) -> dict[str, Any]:
         """key 轮换状态载荷。"""
-        rotator = self._rotator()
-        if rotator is None:
-            return dict(_EMPTY_KEY_STATUS)
-        return rotator.get_key_status_dict()
+        return self._require_rotator().get_key_status_dict()
 
     def keys_for_ui(self) -> dict[str, Any]:
         """UI 展示用的 key 清单。"""
-        rotator = self._rotator()
-        if rotator is None:
-            return {"keys": []}
-        return {"keys": rotator.get_api_keys_for_ui()}
+        return {"keys": self._require_rotator().get_api_keys_for_ui()}
 
     async def set_keys_validated(self, keys: list[dict[str, str]]) -> dict[str, Any]:
         """批量写入已验证 key；非法输入抛 ValueError 由路由映射 400。
@@ -164,9 +156,7 @@ class AuthAPI:
         槽位时抛 ProviderInUseError（路由映射 409），避免首轮 query 按旧
         索引静默热绑定到同槽位的另一个 key/model。
         """
-        rotator = self._rotator()
-        if rotator is None:
-            return {"error": "auth rotator not available"}
+        rotator = self._require_rotator()
         changed = set(rotator.find_changed_provider_slots(keys))
         blocked = _find_blocking_session_ids(self._orch.pool, changed) if changed else []
         if blocked:
@@ -178,10 +168,8 @@ class AuthAPI:
 
     def save_provider(self, save_token: str, custom_name: str = "") -> dict[str, Any]:
         """Append the provider associated with a successful test token."""
-        rotator = self._rotator()
-        if rotator is None:
-            raise RuntimeError("auth rotator not available")
-        return {"ok": True, "provider_index": rotator.save_provider(save_token, custom_name)}
+        provider_index = self._require_rotator().save_provider(save_token, custom_name)
+        return {"ok": True, "provider_index": provider_index}
 
     async def delete_provider(self, provider_index: int) -> bool:
         """删除 provider；仅活跃会话阻塞，池内非活跃会话清空绑定。
@@ -195,9 +183,7 @@ class AuthAPI:
 
         运行中（含暂停，恢复瞬间会拿旧索引热查）会话仍拒绝，避免热错绑。
         """
-        rotator = self._rotator()
-        if rotator is None:
-            raise RuntimeError("auth rotator not available")
+        rotator = self._require_rotator()
         if not 0 <= provider_index < rotator.get_provider_count():
             return False
 
@@ -226,9 +212,7 @@ class AuthAPI:
 
     def activate_provider(self, index: Any) -> dict[str, Any]:
         """按序号激活 provider。"""
-        rotator = self._rotator()
-        if rotator is None:
-            return {"error": "auth rotator not available"}
+        rotator = self._require_rotator()
         if not isinstance(index, int) or index < 0:
             return {"ok": False, "error": "invalid index"}
         ok = rotator.activate_provider(index)
@@ -236,9 +220,7 @@ class AuthAPI:
 
     async def test_active(self) -> dict[str, Any]:
         """重跑当前 provider 的 worker/reviewer 校验。"""
-        rotator = self._rotator()
-        if rotator is None:
-            return {"error": "auth rotator not available"}
+        rotator = self._require_rotator()
         if rotator.get_provider_count() == 0:
             return {"success": False, "error": "No provider configured"}
         return await rotator.validate_provider(
@@ -248,9 +230,7 @@ class AuthAPI:
 
     async def test_provider(self, provider_index: int) -> dict[str, Any]:
         """强制重测指定 provider 的两种能力。"""
-        rotator = self._rotator()
-        if rotator is None:
-            return {"error": "auth rotator not available"}
+        rotator = self._require_rotator()
         if not 0 <= provider_index < rotator.get_provider_count():
             raise ValueError(f"invalid provider index: {provider_index}")
         return await rotator.validate_provider(provider_index, force=True)
@@ -270,9 +250,7 @@ class AuthAPI:
         opencode 探测不依赖 project cwd：provider 定义经 OPENCODE_CONFIG_CONTENT
         注入子进程 env，临时目录即可测；探测到的 kind 由后端存 auth_state.json。
         """
-        rotator = self._rotator()
-        if rotator is None:
-            return {"error": "auth rotator not available"}
+        rotator = self._require_rotator()
         if provider_type == "api_key" and not key:
             return {"success": False, "error": "Key is required"}
         if not runtime:
@@ -288,16 +266,11 @@ class AuthAPI:
 
     def global_settings(self) -> dict[str, Any]:
         """全局认证设置载荷。"""
-        rotator = self._rotator()
-        if rotator is None:
-            return {}
-        return rotator.get_global_settings_dict()
+        return self._require_rotator().get_global_settings_dict()
 
     def set_global_settings(self, settings: dict[str, Any]) -> dict[str, Any]:
         """更新全局认证设置。"""
-        rotator = self._rotator()
-        if rotator is None:
-            return {"error": "auth rotator not available"}
+        rotator = self._require_rotator()
         keys = settings.get("api_keys")
         if keys is not None:
             changed = set(rotator.find_changed_provider_slots(keys))
@@ -309,5 +282,9 @@ class AuthAPI:
         rotator.set_global_settings(**settings)
         return {"ok": True}
 
-    def _rotator(self) -> Any:
-        return getattr(self._orch, "auth_rotator", None)
+    def _require_rotator(self) -> AuthRotator:
+        """Return the configured rotator or raise the shared availability error."""
+        rotator = self._orch.auth_rotator
+        if rotator is None:
+            raise AuthRotatorUnavailableError("auth rotator not available")
+        return rotator

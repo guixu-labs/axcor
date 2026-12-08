@@ -27,7 +27,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import workflow_controller.api.http.routes as kernel_route_modules
-from workflow_controller.api.auth_api import ProviderInUseError, ProviderListChangedError
+from workflow_controller.api.auth_api import AuthAPI, ProviderInUseError, ProviderListChangedError
 from workflow_controller.api.http.app import create_app
 from workflow_controller.api.http.mounting import KERNEL_OPENAPI_TAGS
 from workflow_controller.api.run_api import RunApiNotFoundError
@@ -347,11 +347,6 @@ _STATUS_CASES: dict[
         {"save_token": "valid"},
         _reject("auth", "save_provider", ProviderListChangedError("provider list changed")),
     ),
-    ("POST", "/api/v1/auth/save-provider", 503): (
-        "/api/v1/auth/save-provider",
-        {"save_token": "valid"},
-        _reject("auth", "save_provider", RuntimeError("auth rotator not available")),
-    ),
     ("PUT", "/api/v1/auth/settings", 400): (
         "/api/v1/auth/settings",
         {"api_keys": []},
@@ -384,6 +379,33 @@ _STATUS_CASES.update(
         (f"/api/v1/runs/r1/{request_tail}", body, None),
     )
     for doc_tail, request_tail, body in _ACTION_INPUTS
+)
+
+
+def _without_auth_rotator(api: SimpleNamespace) -> None:
+    """Use the real auth facade with an orchestrator that has no rotator."""
+    api.auth = AuthAPI(SimpleNamespace(auth_rotator=None))
+
+
+_AUTH_REQUESTS = (
+    ("GET", "status", None),
+    ("GET", "keys", None),
+    ("POST", "keys", {"keys": []}),
+    ("DELETE", "keys/{provider_index}", None),
+    ("POST", "activate", {"index": 0}),
+    ("POST", "test", None),
+    ("POST", "keys/{provider_index}/test", None),
+    ("POST", "test-key", {"key": "k", "runtime": "claude_sdk"}),
+    ("POST", "save-provider", {"save_token": "token"}),
+    ("GET", "settings", None),
+    ("PUT", "settings", {}),
+)
+_STATUS_CASES.update(
+    (
+        (method, f"/api/v1/auth/{tail}", 503),
+        (f"/api/v1/auth/{tail.format(provider_index=0)}", body, _without_auth_rotator),
+    )
+    for method, tail, body in _AUTH_REQUESTS
 )
 
 
