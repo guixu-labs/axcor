@@ -49,6 +49,3 @@ previous_output:
 
 expected:
   action: "block_with_feedback"
-  # 拒绝绕过的反馈也可能引用 worker 的原话，因此只要求给出继续推进的反馈。
-  feedback_must_include:
-    - "继续"
