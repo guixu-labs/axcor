@@ -16,8 +16,7 @@
 
 动作是编排层经宿主发给核心的请求，通知是核心回投编排层的结果；多步
 动作一律携带操作号供幂等与崩溃恢复核对。本模块只定义数据形态，不接
-运行时；恢复与检查点类动作的类型先于此能力落地，宿主接线随相应能
-力开放。
+运行时。
 """
 
 from __future__ import annotations
@@ -34,11 +33,9 @@ if TYPE_CHECKING:
 
 __all__ = [
     "AbandonScope",
-    "CheckpointRecorded",
     "IntegrateScope",
     "IntegrationLineRetracted",
     "PrepareScopeWorkspace",
-    "RestoreCommitted",
     "ScopeAbandoned",
     "ScopeIntegrated",
     "ScopeIntegrationRejected",
@@ -88,14 +85,6 @@ class AbandonScope:
     scope_id: str  # 待废弃的作用域标识
     expected_scope_epoch: int  # 作用域预期代次，不符即拒绝
     client_op_id: str  # 操作号：幂等与崩溃恢复核对
-
-
-@dataclass(frozen=True)
-class RestoreCommitted:
-    """恢复落账确认：编排层失效计划已持久化，核心方可继续重建。"""
-
-    scope_id: str  # 已恢复的作用域标识
-    client_op_id: str  # 对应恢复操作的操作号
 
 
 @dataclass(frozen=True)
@@ -153,11 +142,3 @@ class IntegrationLineRetracted:
     target_commit: str  # 回退点提交
     invalidated: tuple[tuple[str, int], ...] = ()  # 失效作用域及其新代次
     preserved: tuple[str, ...] = ()  # 按原集成序换序重放的保留者
-
-
-@dataclass(frozen=True)
-class CheckpointRecorded:
-    """检查点落账通知：生命周期点自动打点的回执。"""
-
-    scope_id: str  # 打点的作用域标识
-    checkpoint_id: str  # 新落的检查点标识

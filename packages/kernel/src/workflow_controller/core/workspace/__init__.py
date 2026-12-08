@@ -16,11 +16,9 @@
 
 from workflow_controller.core.workspace.actions import (
     AbandonScope,
-    CheckpointRecorded,
     IntegrateScope,
     IntegrationLineRetracted,
     PrepareScopeWorkspace,
-    RestoreCommitted,
     ScopeAbandoned,
     ScopeIntegrated,
     ScopeIntegrationRejected,
@@ -111,7 +109,6 @@ __all__ = [
     "AbandonScope",
     "AbandonedScope",
     "CheckpointKind",
-    "CheckpointRecorded",
     "ClaimRejectedError",
     "ClaimsRegistry",
     "CommitFacts",
@@ -134,7 +131,6 @@ __all__ = [
     "RebuildScript",
     "RecoveryAction",
     "RecoveryDecision",
-    "RestoreCommitted",
     "RollbackPolicy",
     "RootRefs",
     "SagaOperation",
