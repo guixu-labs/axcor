@@ -16,10 +16,10 @@ worker 跑到自然 stop → reviewer decide_stop 判 `block_with_feedback`（�
 ## 运行
 
 ```
-.venv/bin/workflow-controller web
+uv run workflow-controller serve
 ```
 
-web UI Browse 选本目录（`stop-hook-iter`）→ Start Session。
+用兼容前端连接 Axcor，再通过 Browse 选本目录（`stop-hook-iter`）→ Start Session。
 
 ## 观察
 

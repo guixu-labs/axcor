@@ -329,7 +329,7 @@ async def sse_stream(request: Request) -> EventSourceResponse:
         event_stream(request, shutdown),
         # 协作式 shutdown：sse_starlette 捕获 uvicorn SIGTERM 后 set shutdown_event，
         # grace 期内生成器仍可发送（farewell 即在此窗口送达），期满才强杀。
-        # grace 必须 < cmd_web 的 timeout_graceful_shutdown（3s）。
+        # grace 必须小于 serve 的 timeout_graceful_shutdown。
         shutdown_event=shutdown,
         shutdown_grace_period=2.0,
     )

@@ -57,12 +57,15 @@ def seed_agent_defs(example_dir: Path, target: Path | None = None) -> Path:
 
 
 def mount_real_app(orchestrator: Any, config_yaml: Path) -> Any:
-    """挂载真实 REST 路由到一个 FastAPI app（不起子进程 web，httpx 直连）。"""
+    """挂载真实 REST 路由到一个 FastAPI app（httpx 直连 Axcor 路由）。"""
     from fastapi import FastAPI
 
     from workflow_controller.api.core_api import create_core_api
+    from workflow_controller.api.http.mounting import (
+        register_kernel_routes,
+        register_plugin_routers,
+    )
     from workflow_controller.core.run_coordinator import RunCoordinator
-    from workflow_controller.web.console import register_domain_routes, register_plugin_routers
 
     coordinator = RunCoordinator(
         orchestrator=orchestrator,
@@ -73,10 +76,9 @@ def mount_real_app(orchestrator: Any, config_yaml: Path) -> Any:
     )
     app = FastAPI()
     app.state.api = create_core_api(orchestrator, config_yaml, coordinator)
-    app.state.orchestrator = orchestrator
-    register_domain_routes(app)
+    register_kernel_routes(app)
     # agent_traceback 提供 /api/traceback/* 与 /api/sessions/{sid}/checkpoints/*。
-    register_plugin_routers(app, orchestrator)
+    register_plugin_routers(app, app.state.api)
     return app
 
 

@@ -1,11 +1,10 @@
 # Workflow Controller examples
 
-Workflow Controller 的每个能力点都有一个最小可跑的示例。每个示例是一个目录，含 `workflow-controller.yaml`（runtime
-+ 任务 + reviewer），web 主面板选目录 → Start 即跑。
+Workflow Controller 的每个能力点都有一个最小可跑的示例。每个示例在独立目录提供运行配置。需要界面的示例可使用兼容的前端连接 Axcor。
 
 ## 怎么跑（通用）
 
-1. `.venv/bin/workflow-controller web` 起好（端口 18600）。
+1. 启动 `uv run workflow-controller serve`（默认端口 18600），按所选前端的文档启动界面并连接后端。
 2. web 主面板选下表某个 example 目录 → **Start**。
 3. Dashboard 看实时输出 / 控制（reviewer 决策 / handoff / 状态机）。
 4. 产物落 example 目录；历史事件在 `{example}/.workflow-controller/events.db`（per-project 分库）。

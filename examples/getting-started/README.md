@@ -12,22 +12,13 @@ worker 会探索本目录下的 [`sample-project/wordstat`](sample-project)（�
 
 ### 1. 装 Workflow Controller + 依赖
 
-Web 模式需要 ASGI server（`uvicorn`/`fastapi`/`sse-starlette`），worker / reviewer 的
-`claude_sdk` 路径需要 `claude-agent-sdk`（在 `dev` extras 里）。装法三选一：
+在仓库根目录执行：
 
 ```bash
-# A) venv + 全依赖（推荐：web + claude-agent-sdk + 测试工具一次装齐）
-python3 -m venv .venv && .venv/bin/pip install -e ".[dev]"
-.venv/bin/workflow-controller web            # 以后直接用 venv 里的 workflow-controller（已含 console script）
-
-# B) 最小（只要能跑 web + worker）：基础依赖 + 手动补 claude-agent-sdk
-pip install -e . && pip install claude-agent-sdk
-
-# C) 全局装（uv）：uv build --wheel && uv tool install dist/workflow_controller-*.whl --force
+uv sync
 ```
 
-> Web 前端产物已随包（`src/workflow_controller/web/frontend/dist`）；只有改了前端才需
-> `cd src/workflow_controller/web/frontend && npx vite build` 重新构建。
+``demo.py`` 使用当前 Python 环境中的 Axcor CLI，``uv sync`` 同时安装 worker 所需的 Claude Agent SDK。
 
 ### 2. 配 API key
 
@@ -61,10 +52,10 @@ export ANTHROPIC_MODEL=glm-5.2
 
 ```bash
 cd examples/getting-started
-python demo.py                 # 默认 :18602；自定义端口 --port 9000
+uv run python demo.py                 # 默认 :18602；自定义端口 --port 9000
 ```
 
-`demo.py` 自动起 `workflow-controller web` + 跑 worker session，并在运行中演示：
+`demo.py` 自动起 `workflow-controller serve` + 跑 worker session，并在运行中演示：
 
 | 步骤 | 演示的 Workflow Controller 能力 |
 |------|------|
@@ -84,10 +75,10 @@ python demo.py                 # 默认 :18602；自定义端口 --port 9000
 
 ```bash
 cd examples/getting-started
-workflow-controller web                     # 读 workflow-controller-config.yaml，开 http://127.0.0.1:18600
+uv run workflow-controller serve            # 后端默认监听 http://127.0.0.1:18600
 ```
 
-浏览器打开后：
+另行启动支持 Axcor 接口的前端并连接此地址。以下以具有 Dashboard 的前端为例：
 
 1. **Dashboard** → Project Directory 已指向 `sample-project`（yaml 配的）
 2. 点 **Start Session** → worker 开始探索 wordstat
@@ -118,7 +109,7 @@ demo 会产生运行产物（已 gitignore）：
 - `sample-project/.workflow-controller/` — Workflow Controller 工作区（events.db / 日志）
 - `sample-project/.claude/` — Workflow Controller 写的 hook 配置（给 Claude Code 子进程用，仅 hooks 字段）
 - `sample-project/SUMMARY.md` — worker 写的总结
-- `.demo-web.log` / `.demo-sse.log` — demo 脚本日志
+- `.demo-serve.log` / `.demo-sse.log` — demo 脚本日志
 
 清掉重跑：
 
@@ -131,4 +122,4 @@ rm -rf sample-project/.workflow-controller sample-project/.claude sample-project
 ## 下一步
 
 - **换成你自己的任务**：改 `workflow-controller-config.yaml` 的 `project_dir` + `starting_prompt`
-- **算子生成场景**：装 cannbot plugin，参考仓库根 [`examples/workflow-controller.yaml`](../workflow-controller.yaml)
+- **算子生成场景**：装 cannbot plugin，参考 [`examples/workflow-controller.yaml`](../workflow-controller.yaml)

@@ -33,10 +33,10 @@ git -C sample-project status --short
 在 `examples/file-provenance` 目录自行启动 Workflow Controller：
 
 ```bash
-workflow-controller web
+uv run workflow-controller serve
 ```
 
-然后在 Web 中完成以下操作：
+单独启动兼容前端并连接 Axcor，然后完成以下操作：
 
 1. 打开 **Settings → 插件**，确认 `file_provenance` 已启用。
 2. 确认项目目录为本示例的 `sample-project`；Dashboard 会读取 [`sample-project/workflow-controller.yaml`](sample-project/workflow-controller.yaml)。

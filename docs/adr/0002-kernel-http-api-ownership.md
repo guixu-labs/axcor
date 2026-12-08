@@ -17,6 +17,8 @@ related_docs:
 
 Accepted（2026-11-28）。施工分两步：axcor 纯新增（本 ADR 所在改动），opsbot 切换为复用内核路由（独立 PR，依赖 axcor 发版）。
 
+控制台同进程部署的选择已由 [ADR-0003](0003-standalone-backend-for-custom-frontends.md) 修订。内核 HTTP 路由归属仍以本 ADR 为准。
+
 ## 背景
 
 axcor 被定位为后端，但仓内没有任何一条控制类 HTTP 路由。内核的 HTTP 监听只有接收宿主回调的 hook server（aiohttp）、驱动内部临时启动的 MCP 服务，以及只定义不挂载的插件 router SDK。今天要让 axcor 接收一次「创建 Run」的请求，只有进程内调用 `CoreAPI` 这一条路。

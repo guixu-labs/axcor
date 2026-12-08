@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Workflow Controller CLI — Headless runner、内核 HTTP API 与 Web UI。"""
+"""Workflow Controller CLI — Headless runner 与独立内核 HTTP API。"""
 
 from __future__ import annotations
 
@@ -40,7 +40,7 @@ def _load_app_config(config_path: str) -> AppConfig:
 @click.version_option(package_name="workflow-controller-kernel", prog_name="workflow-controller")
 @click.pass_context
 def cli(ctx: click.Context) -> None:
-    """Workflow Controller — headless runner + HTTP API + Web UI."""
+    """Workflow Controller — headless runner + HTTP API."""
     if ctx.invoked_subcommand is None:
         click.echo(ctx.get_help())
 
@@ -159,7 +159,7 @@ def cmd_run(
     no_reviewer: bool,
     log_level: str | None,
 ) -> None:
-    """Run a worker session headless (JSON lines to stdout). For the interactive UI use `workflow-controller web`."""
+    """Run a worker session headless (JSON lines to stdout)."""
     from workflow_controller.logging_config import configure_logging
 
     app_cfg = _load_app_config(config)
@@ -199,67 +199,6 @@ def cmd_run(
         raise click.exceptions.Exit(exc.exit_code) from None
 
 
-@cli.command("web")
-@click.option("--port", default=18600, type=int, help="Web UI port")
-@click.option("--host", default="127.0.0.1", help="Bind address")
-@click.option(
-    "--hook-port",
-    type=click.IntRange(min=1, max=65535),
-    default=None,
-    help="Hook server port (default: 18765)",
-)
-@click.option("--no-open", is_flag=True, help="Don't open browser")
-@click.option("--dev", is_flag=True, help="Dev mode: Vite HMR frontend + uvicorn reload")
-@click.option(
-    "--insight",
-    is_flag=False,
-    flag_value="default",
-    default=None,
-    help="Start Insight; optionally provide the command path",
-)
-@click.option("--insight-port", default=21025, type=int, help="Insight port (default: 21025)")
-@click.option(
-    "--settings-dir",
-    default=None,
-    help="Dir with settings.conf + auth_state.json (default: ~/.config/workflow-controller/)",
-)
-@click.option(
-    "--log-level",
-    default=None,
-    help="Log level: DEBUG, INFO, WARNING, ERROR, CRITICAL (default: INFO)",
-)
-@click.pass_context
-def cmd_web(
-    ctx: click.Context,
-    port: int,
-    host: str,
-    hook_port: int | None,
-    no_open: bool,
-    dev: bool,
-    insight: str | None,
-    insight_port: int,
-    settings_dir: str | None,
-    log_level: str | None,
-) -> None:
-    """Start Web UI — Vue 3 SPA + SSE real-time stream."""
-    if hook_port is None:
-        os.environ.pop("WORKFLOW_CONTROLLER_HOOK_PORT", None)
-    else:
-        os.environ["WORKFLOW_CONTROLLER_HOOK_PORT"] = str(hook_port)
-
-    # Web/Insight 装配住完整发行包的 web 模块，函数内懒装配保持内核导入链干净
-    try:
-        from workflow_controller.web.cli import run_web_command
-    except ImportError as exc:
-        raise click.ClickException(
-            "Web UI is not available in this kernel-only install: "
-            "workflow_controller.web is missing. Install the full workflow-controller "
-            "package, or use `workflow-controller serve` for the kernel HTTP API "
-            "or `workflow-controller run` for headless mode."
-        ) from exc
-    run_web_command(ctx, port, host, no_open, dev, insight, insight_port, settings_dir, log_level)
-
-
 @cli.command("serve")
 @click.option("--port", default=18600, type=int, help="HTTP API port")
 @click.option("--host", default="127.0.0.1", help="Bind address")
@@ -286,7 +225,7 @@ def cmd_serve(
     settings_dir: str | None,
     log_level: str | None,
 ) -> None:
-    """Serve the kernel HTTP API (/api/v1, /docs) — no Web UI."""
+    """Serve the standalone kernel HTTP API (/api/v1, /docs)."""
     if hook_port is None:
         os.environ.pop("WORKFLOW_CONTROLLER_HOOK_PORT", None)
     else:
@@ -307,7 +246,7 @@ def main() -> int:
         brand = _load_app_config("workflow-controller-config.yaml").brand_name.strip()
     except Exception:
         brand = ""
-    cli.help = f"{brand or DEFAULT_BRAND_NAME} — headless runner + HTTP API + Web UI."
+    cli.help = f"{brand or DEFAULT_BRAND_NAME} — headless runner + HTTP API."
     cli()
     return 0
 

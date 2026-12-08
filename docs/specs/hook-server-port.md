@@ -5,6 +5,8 @@
 - 设计阶段：待评审
 - 作用范围：CLI 启动、Web 与 headless 控制器
 
+本文记录最初的端口设计。依照 [ADR-0003](../adr/0003-standalone-backend-for-custom-frontends.md)，Axcor 的独立后端改用 `workflow-controller serve`。以下旧 Web CLI 与开发重载条目属于原方案。
+
 ## 背景
 
 在 `docker run --network=host` 场景下，多个 Workflow Controller 实例共享宿主机网络命名空间。固定 Hook Server 端口容易冲突，且 `workflow-controller web --port` 语义是 Web UI 端口，不是 Hook Server 端口。

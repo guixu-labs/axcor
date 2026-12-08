@@ -62,12 +62,15 @@ class HttpLayerImportBlocker(importlib.abc.MetaPathFinder):
     hook server（aiohttp）不在其列——它是数据面，headless 的插件装载依赖它。
     """
 
+    def __init__(self, *, block_kernel_http: bool = True) -> None:
+        """独立 HTTP 验收允许内核路由，只拦截控制台。"""
+        self.packages = _HTTP_ENTRY_PACKAGES if block_kernel_http else ("workflow_controller.web",)
+
     def find_spec(self, fullname: str, path: Any = None, target: Any = None) -> None:
         if any(
-            fullname == package or fullname.startswith(f"{package}.")
-            for package in _HTTP_ENTRY_PACKAGES
+            fullname == package or fullname.startswith(f"{package}.") for package in self.packages
         ):
-            raise ImportError(f"headless 验收禁止导入 {fullname}")
+            raise ImportError(f"验收禁止导入 {fullname}")
         return None
 
 

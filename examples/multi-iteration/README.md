@@ -10,8 +10,10 @@ worker 从零写一个计算器 CLI,分 4 阶段:`calc.py` → `cli.py` → `tes
 
 ```bash
 cd examples/multi-iteration
-~/workflow-controller/.venv/bin/workflow-controller web   # 浏览器 http://localhost:18600
+uv run workflow-controller serve
 ```
+
+将兼容前端连接到后端（默认 `http://127.0.0.1:18600`）。
 
 > 首次需装 Workflow Controller + 依赖(见仓库根 README)。本机 GLM env 已全局配好(SDK 透传)。
 

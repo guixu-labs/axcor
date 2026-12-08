@@ -9,13 +9,13 @@
 
 | 方法 | 路径 | 登记状态码 |
 |---|---|---|
-| POST | `/api/v1/runs` | 201 |
+| POST | `/api/v1/runs` | 201, 422 |
 | GET | `/api/v1/runs` | — |
 | GET | `/api/v1/runs/{run_id}` | 404 |
 | GET | `/api/v1/runs/{run_id}/state` | 404 |
-| POST | `/api/v1/runs/{run_id}/pause` | 202 |
-| POST | `/api/v1/runs/{run_id}/resume` | 202 |
-| POST | `/api/v1/runs/{run_id}/stop` | 202 |
+| POST | `/api/v1/runs/{run_id}/pause` | 202, 404, 409 |
+| POST | `/api/v1/runs/{run_id}/resume` | 202, 404, 409, 422 |
+| POST | `/api/v1/runs/{run_id}/stop` | 202, 404, 409 |
 | POST | `/api/v1/runs/{run_id}/restart` | 202 |
 | POST | `/api/v1/runs/{run_id}/steer` | 202 |
 | POST | `/api/v1/runs/{run_id}/driver/op` | 404, 422, 503 |

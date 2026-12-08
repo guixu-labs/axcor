@@ -6,7 +6,7 @@ Workflow Controller 是一个**领域无关的 AI Agent 调度框架**，核心�
 
 > `ops` = operations（调度执行），非 operator。框架不绑定任何领域语义阶段；领域知识靠 plugin / skill / agent / prompt 注入。算子生成是其首个应用场景，但同一个框架可驱动代码迁移、文档工程等任意长 horizon agent 任务。
 
-三种使用面 —— **Web**（FastAPI + Vue 3 SPA，住控制台发行包）、**内核 HTTP API**（`workflow-controller serve`）、**Headless**（JSON→stdout）—— 共享同一个 CoreAPI 层，后者委托给 Core orchestrator 与 Driver 层。
+Axcor 提供 **独立 HTTP 后端**（`workflow-controller serve`）与 **Headless**（JSON→stdout）。两者共享 CoreAPI，由 Core orchestrator 与 Driver 执行工作流。独立前端通过公开 HTTP/SSE 接口访问后端。
 
 ## 架构图
 
@@ -14,7 +14,7 @@ Workflow Controller 是一个**领域无关的 AI Agent 调度框架**，核心�
 
 ## 统一入口：`boot()`
 
-三种使用面都调用同一个函数启动：
+独立 HTTP 后端与 Headless 都调用同一个函数启动：
 
 ```python
 # api/core_api.py
@@ -50,15 +50,14 @@ async def boot(
     return orch, api
 ```
 
-> `settings_dir` 让 Headless 注入自定义配置目录；`set_config_runtime` 把 `workflow-controller.yaml` 的 `runtime` 字段注入 `driver/factory.py` 全局，使 web/headless 两路的所有 `create_driver(None)` 调用点（worker/reviewer/feedback/breather）都遵守 yaml 配置——否则 Headless 会卡在默认 `claude_sdk`（见 factory.py 的三级优先级：`WORKFLOW_CONTROLLER_DRIVER` env > 显式参数 > yaml runtime > 默认）。
+> `settings_dir` 让启动方注入自定义配置目录。`set_config_runtime` 把配置的 `runtime` 注入 `driver/factory.py`，让 worker、reviewer、feedback 和 breather 共用启动配置。优先级为 `WORKFLOW_CONTROLLER_DRIVER` 环境变量、显式参数、YAML runtime、默认值。
 
 | 使用面 | 文件 | 调用 |
 |----|------|------|
 | 内核 HTTP API | `api/http/app.py:lifespan` | `await boot(context.config, context.config_path, settings_dir=..., hook_port=...)` |
 | Headless | `headless.py:run()` | `await boot(self._config, Path(self._config_path), settings_dir=sd)` |
-| Web（控制台发行包） | `web/app.py:lifespan` | `await boot(cfg, _config_path)`，保留自己的组合根 |
 
-> `boot()` 的生产调用点由架构门禁固定（`tests/architecture/test_boot_call_sites.py`）：本仓两处（内核 HTTP 应用与 Headless），控制台 Web 组合根住控制台发行包并保留自己的调用。
+> `boot()` 在本仓的两个生产调用点由 `tests/architecture/test_boot_call_sites.py` 校验。
 >
 > Headless 的 `run()` 与 `shutdown()` 必须在同一事件循环内顺序执行（同一协程内 try/finally）：runtime task、aiohttp HookServer 与事件总线都绑定在创建它们的循环上，跨 `asyncio.run` 清理会抛「Event loop is closed」并掩盖原退出码；shutdown 自身异常只留痕，不改变退出码。
 
@@ -66,7 +65,7 @@ async def boot(
 
 ## 内核与控制台边界
 
-> 内核面 HTTP 路由住本仓 `api/http`（决策见 [ADR-0002](adr/0002-kernel-http-api-ownership.md)）；控制台（Web UI、Insight 反代、Context Bay 领域路由）住控制台发行包，在本仓的路由之上叠加。本节同时保留边界约定作为内核侧的约束。
+> 内核 HTTP 路由由 Axcor 的 `api/http` 提供。参考前端与自定义前端通过独立后端的公开接口访问工作流。见 [ADR-0002](adr/0002-kernel-http-api-ownership.md) 和 [ADR-0003](adr/0003-standalone-backend-for-custom-frontends.md)。
 
 内核（core / api / session / store / plugin SDK / driver / event / hooks / watchdog / config / headless）可以在不装配控制台的情况下启动和运行：Headless 与 API 模式只经 `boot()` + CoreAPI 完成 Run 的创建、观察、控制与崩溃恢复。headless 验收在干净子进程内覆盖 Run 的完成、失败与崩溃恢复路径，并以 meta-path 导入守卫阻断 `workflow_controller.web` 与 `workflow_controller.api.http` 的任何导入，锁定「没有 HTTP 路由层也能运行内核」的验收结果；内核 CLI 的导入链（含 `--help` 与子命令选项解析）由同一守卫验证不加载这两个包。
 
@@ -76,7 +75,7 @@ async def boot(
 
 只依赖 `CoreAPI` 的 HTTP 路由下沉到内核包 `workflow_controller.api.http`，内核仅安装自身即可独立接收控制类请求（`workflow-controller serve`）。判定规则：处理器只需要 `CoreAPI` 的进内核；需要领域包、Insight 或浏览器页面资源的留控制台。
 
-- `app.py`：内核独立应用的组合根。`create_app()` 返回的 FastAPI 应用在 lifespan 里调用 `boot()`、设置 `app.state.api`、挂载插件路由，退出时关停 orchestrator（关停超时 120 秒）。启动输入由 `load_boot_context()` 统一解析：配置读启动目录的 `workflow-controller-config.yaml`，`--settings-dir`、`--hook-port`、`--log-level` 经环境变量传入。控制台复用这些启动输入解析、日志准备、SSE 退出标志复位与关停，但保留自己的组合根与 `boot()` 调用。
+- `app.py`：内核独立应用的组合根。`create_app()` 返回的 FastAPI 应用在 lifespan 里调用 `boot()`、设置 `app.state.api`、挂载插件路由。退出时关停 orchestrator，关停超时为 120 秒。启动输入由 `load_boot_context()` 统一解析。配置读取启动目录的 `workflow-controller-config.yaml`，`--settings-dir`、`--hook-port`、`--log-level` 经环境变量传入。
 - `mounting.py`：路由域表 `KERNEL_DOMAIN_ROUTES` 是 URL 前缀、Swagger tag 与挂载顺序的单一来源；`register_kernel_routes(app)` 按表挂载 8 个路由域，`register_plugin_routers(app, api)` 经 `CoreAPI.plugin` 枚举已装载插件并挂载其 router，同时安装运行期注册回调 `app.state.register_runtime_plugin_router`（内核应用没有 catch-all，直接追加；控制台换成前插到 catch-all 之前的版本）。入口层不触碰 orchestrator，也不把它放上 `app.state`。
 - `routes/`：`sessions`、`runs`、`auth`、`config`、`plugins`、`overview`、`sse`、`watchdog` 八个路由模块与共用的 `common.py`。路由处理器只通过 `app.state.api` 访问内核；`ConfigSectionProvider` 协议让宿主在装配期注入领域配置段（`GET/PUT /config` 与 SSE `config_update` 共用），内核独立应用没有领域段。
 - `serve.py`：`workflow-controller serve` 的执行体，用 uvicorn 以工厂方式启动内核应用，不启动 Vite 与 Insight；默认绑定 `127.0.0.1:18600`，无鉴权。
@@ -946,11 +945,9 @@ orch.shutdown()
 > - **从 cannbot db 重建的 session 目录持久登记**：`POST /api/sessions/import-db` 重建成功后把 `target_cwd` 写入 `recent_dirs.json`。重建 session 的账面与检查点均落守护进程库（重启可还原），`target_cwd` 只承载会话态/文件态产物；session 删除后其 cwd 失去收集来源 → 侧边栏丢失该项目，显式登记兜底运行期可见。
 > - **import-db 的前置条件**：导入会重放 db 内录制的 mutating bash，端点只接受回环客户端（非回环 IP 403）、要求 body 显式 `confirm: true`，且插件配置 `reconstruct.enabled: false` 时直接拒绝；`reconstruction.log` 创建即 `0600`，重放中途被删（如录制里的 `rm -rf .`）后由写入端重建，同样 `0600`。
 
-### Insight 启动命令（控制台侧）
+### 前端启动与领域集成
 
-命令装配实现住控制台发行包；内核 CLI 只保留 `web` 子命令的选项声明，并在控制台缺失时给出可诊断错误（此时可改用内核自带的 `workflow-controller serve`）。
-
-`workflow-controller web --insight` 启动 Insight 服务；传入命令时执行指定可执行文件，省略值时执行 PATH 中的 `cannbot-insight` 命令。命令位于 `node_modules/.bin` 时，子进程工作目录改为对应包目录，避免 Next.js 依赖解析失败。子进程环境包含端口和浏览器控制变量；CLI 启动后把 Workflow Controller 端口写入进程环境，Web worker 只以环境端口为准确认服务可用。
+Axcor 使用 `workflow-controller serve` 启动。前端发行方定义界面和 Insight 等领域集成的启动方式。客户端接入约定见 [HTTP 模式](../HEADLESS.md#http-api-模式workflow-controller-serve)。
 
 本地质量基线和推送策略属于工程治理。
 

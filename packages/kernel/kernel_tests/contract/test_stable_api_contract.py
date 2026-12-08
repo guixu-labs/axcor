@@ -166,6 +166,24 @@ _STATUS_CASES: dict[
     tuple[str, str, int], tuple[str, dict[str, Any] | None, CoreApiMutation | None]
 ] = {
     ("POST", "/api/v1/runs", 201): ("/api/v1/runs", {}, None),
+    ("POST", "/api/v1/runs", 422): ("/api/v1/runs", {"format": "fake@1"}, None),
+    ("POST", "/api/v1/runs/{run_id}/resume", 422): (
+        "/api/v1/runs/r1/resume",
+        {"payload": []},
+        None,
+    ),
+    **{
+        ("POST", f"/api/v1/runs/{{run_id}}/{action}", status): (
+            f"/api/v1/runs/r1/{action}",
+            None,
+            _reject("run", action, error),
+        )
+        for action in ("pause", "resume", "stop")
+        for status, error in (
+            (404, RunApiNotFoundError("r1")),
+            (409, ValueError("invalid run state")),
+        )
+    },
     ("GET", "/api/v1/runs/{run_id}", 404): (
         "/api/v1/runs/r0",
         None,

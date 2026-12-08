@@ -9,7 +9,7 @@ axcor（Agent eXecution Core Orchestration Runtime）是 Workflow Controller 的
 | `workflow-controller-hookserver` | 独立 Claude Code / opencode hook server |
 | `@workflow-controller/file-provenance`（npm） | OpenCode 宿主的文件归因插件 |
 
-内核可在不装配控制台的情况下启动和运行（Headless / HTTP API 模式）；Web 控制台、Insight 反代与领域导出住控制台发行包，在内核的 HTTP 路由之上叠加，只经 `CoreAPI` 与稳定 API 使用内核。
+Axcor 支持 Headless 和独立 HTTP 后端两种启动方式。参考前端和自定义前端可以通过 `workflow-controller serve` 提供的 HTTP/SSE 接口观察和控制工作流。
 
 ## 快速开始
 

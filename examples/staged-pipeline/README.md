@@ -28,10 +28,10 @@
 ## 运行
 
 ```bash
-.venv/bin/workflow-controller web
+uv run workflow-controller serve
 ```
 
-web 主面板 **Browse 选本目录**（`examples/staged-pipeline`）→ **Start Session**。
+用兼容前端连接 Axcor 后，在主面板 **Browse 选本目录**（`examples/staged-pipeline`）→ **Start Session**。
 worker 读 `sample-project/README.md` 的任务说明，按五阶段推进，产物写到本目录根。
 
 ## 观察

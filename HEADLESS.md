@@ -83,7 +83,7 @@ Options:
   --help                    Show this message and exit.
 ```
 
-> `workflow-controller run` 默认即 headless（所有输出为 JSON lines）；交互式 UI 请用 `workflow-controller web`（需另装控制台发行包，内核-only 安装时该子命令给出可诊断错误）；只需要 HTTP 接口时用内核自带的 `workflow-controller serve`（见下文「HTTP API 模式」）。
+> `workflow-controller run` 默认即 headless（所有输出为 JSON lines）。需要从自定义前端或外部程序发起操作时，使用 `workflow-controller serve`。
 
 ## 认证配置
 
@@ -183,7 +183,7 @@ workflow-controller run \
 
 ## HTTP API 模式：`workflow-controller serve`
 
-需要常驻 HTTP 接口而不需要 Web UI 时，用内核自带的 `serve`：仅安装内核包即可用，不启动 Vite 与 Insight。
+使用内核自带的 `serve` 启动常驻后端。自定义前端和命令行客户端通过同一组 HTTP/SSE 接口访问 Axcor。
 
 ```bash
 # 默认 127.0.0.1:18600；hook server 端口默认 18765
@@ -194,7 +194,7 @@ workflow-controller serve --port 18700 --hook-port 18775 \
   --settings-dir ~/.config/workflow-controller --log-level DEBUG
 ```
 
-启动后 `GET /api/v1/health` 返回 200，`/docs` 为 Swagger，`/api/v1` 提供与 Web 控制台相同的内核面端点（清单见 [docs/api-contract.md](docs/api-contract.md)）：
+启动后 `GET /api/v1/health` 返回 200。查看 `/docs` 或 `/openapi.json` 可以发现路由和已声明的类型。稳定性分级、状态码和 SSE 事件名见 [HTTP 与事件约定](docs/api-contract.md)。以下示例需要安装并启用 fake-driver，且 Axcor 主机上已存在首行声明 `format: fake@1` 的 YAML 程序：
 
 ```bash
 curl -s http://127.0.0.1:18600/api/v1/health
@@ -203,13 +203,20 @@ curl -s -X POST http://127.0.0.1:18600/api/v1/runs \
   -d '{"format": "fake@1", "program_path": "/abs/path/fake-program.yaml", "work_dir": "/abs/path/work"}'
 ```
 
-- 配置读启动目录的 `workflow-controller-config.yaml`，与 `web` 子命令同一份。
-- 默认只绑定回环地址且没有鉴权；绑定到其他地址之前先加访问控制。
+- 配置读取启动目录的 `workflow-controller-config.yaml`。示例中的 `program_path` 与 `work_dir` 都是 Axcor 主机路径，且 `work_dir` 必须位于 Run 记录目录之外。
+- 服务默认监听回环地址。浏览器可由受信任的同源反代将 `/api` 转发至 Axcor。反代负责访问控制，并应关闭 SSE 响应缓冲。对外发布前需配置访问控制，`/api/v1/auth/*` 管理的是模型供应商凭据。
 - hook server 端口被占用时以退出码 3 退出，并在标准错误报告监听地址与系统错误。
+
+### 客户端如何观察和控制 Run
+
+1. 创建成功返回 `201`，响应包含 `run_id`、`status`、`format` 和 `kind`。保留 `run_id`，然后从 `GET /api/v1/runs/{run_id}/state` 读取当前状态。创建超时后先核对 Run 列表，再决定是否重试。
+2. 通过 `EventSource('/api/v1/events/stream')` 订阅实时通知。需要控制时，向 `/api/v1/runs/{run_id}/pause`、`/resume` 或 `/stop` 发送 POST。收到 `202` 后查询状态或观察事件确认结果。对同一路径无效的操作可能返回 `409`，未知 Run 返回 `404`。恢复可选的请求体为 `{"payload": {...}}`。
+3. 需要连续历史时，使用 `GET /api/v1/runs/{run_id}/events`。首次省略 `cursor`，之后传入响应中的 `next_cursor`，续读至返回的事件数少于响应中的 `limit`。将游标当成不透明字符串，在处理完一页后保存它。
+4. 断线或切换客户端时重开 SSE，收到首条 `session_update` 后从已保存的游标补读，并刷新 Run 状态。需要连续历史时定期按游标查询，实时通知可用于提前触发续读。关闭客户端连接后，Run 继续由 Axcor 管理。
 
 ## 注意事项
 
 - **headless 模式下 reviewer 自动设为 `auto`**：reviewer 自动执行，不需要手动交互
-- **`workflow-controller run` 始终为 headless**：所有输出为 JSON lines；交互式 UI 请用 `workflow-controller web`（需另装控制台发行包），只要 HTTP 接口用 `workflow-controller serve`
+- **`workflow-controller run` 始终为 headless**：所有输出为 JSON lines。浏览器客户端由所选前端发行方提供。
 - **日志文件**：仍写入项目 `.workflow-controller/` 目录下的日志文件
 - **auth_state.json**：自动创建和维护，记录 provider 轮转状态

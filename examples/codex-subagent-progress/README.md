@@ -10,7 +10,7 @@ Dashboard 实时显示每个子代理的 thinking / tool use / tool result，最
   API key + model，三者必填；Codex 不回退本机登录态）。
 - **HookServer 在役**（Web 默认启动）：模块 B 的 `SubagentStart` / `SubagentStop`
   是进度激活与释放的对账来源。
-- **workflow-controller web**：`workflow-controller web --dev`。
+- **Axcor 与前端**：启动 `uv run workflow-controller serve`，再将兼容前端连接到 Axcor。
 
 ## 跑
 

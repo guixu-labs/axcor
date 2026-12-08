@@ -73,7 +73,7 @@ worker 用真实 LLM（bailian-payg/glm-5.2）续跑。developer subagent 实际
 `--live` 模式的 Phase 3 会等待真实 agent 写 impl.py（timeout=180s）。hint 注入在 replay
 **前**登记在 origin session（fork 继承），让 developer 启动时补充指令已前置进其系统 prompt。
 
-## Live 跑法（workflow-controller web Dashboard 端到端）
+## Live 跑法（兼容前端的 Dashboard 端到端）
 
 > **项目目录** = `examples/session-reconstruct-from-db/`（含 `workflow-controller.yaml`、`AGENTS.md` 等）。
 > Workflow Controller 以此为工作目录（cwd），从 `<cwd>/.opencode/agents/` 加载 subagent 定义。
@@ -86,7 +86,7 @@ worker 用真实 LLM（bailian-payg/glm-5.2）续跑。developer subagent 实际
 3. 准备一个空目录作为重建目标（如 `mkdir -p /tmp/workflow-controller-replay`）。注意：这是**另一个**
    目录，不要跟项目目录搞混——Import Session 会把重建产物（文件态、快照仓、opencode.db）
    写到这里。
-4. 启动 workflow-controller web：`.venv/bin/workflow-controller web`。
+4. 启动 `uv run workflow-controller serve`，再将兼容前端连接到 Axcor。
 
 导入与重放：
 

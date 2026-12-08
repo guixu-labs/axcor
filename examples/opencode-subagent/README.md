@@ -13,7 +13,7 @@ primary agent 起一个 reader subagent 读取 articles/ 下的体育新闻文�
 ## 前置
 
 - **opencode CLI + provider**（全局 `~/.config/opencode/opencode.json`，如 zai-anthropic + glm-5.2）。
-- **workflow-controller web**：`.venv/bin/workflow-controller web`。
+- **Axcor 与前端**：启动 `uv run workflow-controller serve`，再将兼容前端连接到 Axcor。
 
 ## 跑
 

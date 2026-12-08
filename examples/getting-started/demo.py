@@ -15,7 +15,7 @@
 
 """Workflow Controller getting-started demo —— 真实演练控制面四件套 + 实时观测。
 
-一键起 ``workflow-controller web`` + 跑一个「代码探索」worker session，并在运行中演示：
+一键起 ``workflow-controller serve`` + 跑一个「代码探索」worker session，并在运行中演示：
 
   [观测]   SSE 实时流  —— worker 的 thinking / 工具调用 / 消息
   [改]     inject      —— 注入 feedback，作下一轮消费
@@ -32,7 +32,7 @@ worker 跑的是领域无关的轻量任务（探索 ``sample-project/wordstat``
     python demo.py                 # 默认端口 18602
     python demo.py --port 9000
 
-前置：Workflow Controller 已装（``pip install -e .``）+ API key 已配（见 README.md）。
+前置：Workflow Controller 已装（用 ``uv sync`` 安装仓库依赖）+ API key 已配（见 README.md）。
 
 注：本 demo 在 worker 跑完前就演示控制面并 stop，故 ``SUMMARY.md`` 可能未生成
 （演示控制面的代价，非错误）。想验证 worker 端到端写出产物，用
@@ -80,27 +80,11 @@ WS = str(HERE / "sample-project")
 SSE_SECS = 30
 
 
-def find_controller_cmd() -> tuple[list[str], dict[str, str]]:
-    """定位 Workflow Controller 启动命令 + 额外 env。
-
-    优先级：``WORKFLOW_CONTROLLER_BIN`` env（完整命令，如 ``"workflow-controller"``）>
-    PATH 里的 ``workflow-controller`` > 开发模式 ``python -m workflow_controller`` + 仓库 ``src``。
-    """
-    if "WORKFLOW_CONTROLLER_BIN" in os.environ:
-        return shlex.split(os.environ["WORKFLOW_CONTROLLER_BIN"]), {}
-    controller = shutil.which("workflow-controller")
-    if controller is not None:
-        try:
-            subprocess.run([controller, "--help"], capture_output=True, check=True)
-            return [controller], {}
-        except (FileNotFoundError, subprocess.CalledProcessError):
-            pass
-    src = HERE.parent.parent / "src"  # examples/getting-started → <repo>/src
-    if src.is_dir():
-        return [sys.executable, "-m", "workflow_controller"], {**os.environ, "PYTHONPATH": str(src)}
-    raise RuntimeError(
-        "找不到 workflow-controller：请 `pip install -e .`，或设 WORKFLOW_CONTROLLER_BIN 环境变量。"
-    )
+def find_controller_cmd() -> list[str]:
+    """优先使用指定命令，其次使用当前 Python 环境的 Axcor CLI。"""
+    if command := os.environ.get("WORKFLOW_CONTROLLER_BIN"):
+        return shlex.split(command)
+    return [sys.executable, "-m", "workflow_controller"]
 
 
 def banner(title: str) -> None:
@@ -131,38 +115,32 @@ def tail(path: Path, n: int = 1500) -> str:
         return "(no log)"
 
 
-def _spawn_web(args: argparse.Namespace, web_log_path: Path) -> subprocess.Popen | None:
-    """起 workflow-controller web 子进程；找不到命令时记日志并返回 None。"""
-    try:
-        cmd, child_env = find_controller_cmd()
-    except RuntimeError as exc:
-        logger.error(f"[demo] {exc}")
-        return None
-    with open(web_log_path, "w", encoding="utf-8") as web_log:
+def _spawn_server(args: argparse.Namespace, server_log_path: Path) -> subprocess.Popen:
+    """在示例目录启动 Axcor 后端并记录子进程输出。"""
+    with open(server_log_path, "w", encoding="utf-8") as server_log:
         return subprocess.Popen(
-            [*cmd, "web", "--port", str(args.port), "--host", args.host, "--no-open"],
+            [*find_controller_cmd(), "serve", "--port", str(args.port), "--host", args.host],
             cwd=str(HERE),
-            env=child_env or None,
-            stdout=web_log,
+            stdout=server_log,
             stderr=subprocess.STDOUT,
             text=True,
         )
 
 
-def _wait_web_up(proc: subprocess.Popen, base: str, web_log_path: Path) -> bool:
-    """轮询 /api/v1/health 直到 web 就绪；失败时打印日志并返回 False。"""
+def _wait_server_up(proc: subprocess.Popen, base: str, server_log_path: Path) -> bool:
+    """轮询 /api/v1/health 直到后端就绪；失败时打印日志并返回 False。"""
     for _ in range(40):
         if proc.poll() is not None:
-            logger.info(f"  web 提前退出 rc={proc.returncode}\n{tail(web_log_path)}")
+            logger.info(f"  serve 提前退出 rc={proc.returncode}\n{tail(server_log_path)}")
             return False
         if req("GET", base, "/api/v1/health")[0] == 200:
             return True
         time.sleep(0.5)
-    logger.info(f"  ✗ web 未起\n{tail(web_log_path)}")
+    logger.info(f"  ✗ serve 未起\n{tail(server_log_path)}")
     return False
 
 
-def _start_worker_session(base: str, web_log_path: Path) -> str | None:
+def _start_worker_session(base: str, server_log_path: Path) -> str | None:
     """POST /api/v1/sessions/start 起一个 worker session；失败时返回 None。"""
     st, body = req("POST", base, "/api/v1/sessions/start", {"project_dir": WS}, timeout=20)
     sid = None
@@ -170,7 +148,7 @@ def _start_worker_session(base: str, web_log_path: Path) -> str | None:
         sid = json.loads(body).get("session_id")
     logger.info(f"  POST /api/v1/sessions/start → {st}  sid={sid}")
     if not sid:
-        logger.info(f"  ✗ start 失败：{body[:200]}\n{tail(web_log_path)}")
+        logger.info(f"  ✗ start 失败：{body[:200]}\n{tail(server_log_path)}")
     return sid
 
 
@@ -286,26 +264,24 @@ def main() -> int:
     args = ap.parse_args()
 
     base = f"http://{args.host}:{args.port}"
-    web_log_path = HERE / ".demo-web.log"
+    server_log_path = HERE / ".demo-serve.log"
     sse_log_path = HERE / ".demo-sse.log"
 
     banner("Workflow Controller getting-started demo")
     logger.info(f"  config : {HERE / 'workflow-controller-config.yaml'}")
     logger.info(f"  target : {WS}  (worker 探索 wordstat，写 SUMMARY.md)")
-    logger.info(f"  web    : {base}")
+    logger.info(f"  backend: {base}")
 
-    banner("[启动] workflow-controller web（读 workflow-controller-config.yaml）")
-    proc = _spawn_web(args, web_log_path)
-    if proc is None:
-        return 1
+    banner("[启动] workflow-controller serve（读 workflow-controller-config.yaml）")
+    proc = _spawn_server(args, server_log_path)
     sse = None
     try:
-        if not _wait_web_up(proc, base, web_log_path):
+        if not _wait_server_up(proc, base, server_log_path):
             return 2
-        logger.info("  ✓ web up")
+        logger.info("  ✓ backend ready")
 
         banner("[观测-准备] 起一个 worker session")
-        sid = _start_worker_session(base, web_log_path)
+        sid = _start_worker_session(base, server_log_path)
         if not sid:
             return 2
 
@@ -330,7 +306,7 @@ def main() -> int:
                 proc.wait(timeout=8)
             except subprocess.TimeoutExpired:
                 proc.kill()
-        logger.info("\n[demo] web 已停止。完整 web 日志见 .demo-web.log")
+        logger.info("\n[demo] 后端已停止。完整启动日志见 .demo-serve.log")
 
 
 if __name__ == "__main__":

@@ -130,7 +130,7 @@ flowchart TD
 
 ## 端到端使用流程
 
-1. workflow-controller web → Settings → enable graph plugin
+1. 启动 `workflow-controller serve`，连接兼容前端，在 Settings 中启用 graph 插件。
 2. Dashboard → 「导入」→ Graph tab → 填 yaml 路径 + OP 变量 + 代理框架 + 会话模型 → 加载
 3. 跳 `/graph/:graph_id` → 显示 DAG 静态图
 4. 点「开始」→ 按拓扑序调度节点，bash 真并行、agent 串行（`_agent_semaphore(1)`）

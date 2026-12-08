@@ -21,15 +21,15 @@ Watchdog 配置写在 `workflow-controller.yaml` 的 `watchdog:` 段，**选目�
 ## 前置
 
 - **opencode CLI + provider**（全局 `~/.config/opencode/opencode.json`，如 zai-anthropic + glm-5.2）。
-- **workflow-controller web**：`workflow-controller web --dev`。
+- **兼容前端**：按前端文档配置 Axcor 后端地址。
 - **git 凭据**：本机已配好对 Context Bay 仓的写权限（HTTPS token 存 `~/.git-credentials`，或 SSH key 加到 gitcode）。
 
 ## 跑
 
 1. 进入示例目录：`cd examples/subagent-timeout`。
 2. 安装 agents：`mkdir -p .opencode/agents && cp agents/*.md .opencode/agents/`。
-3. 启动 workflow-controller web：`workflow-controller web --dev`。
-4. 打开浏览器进入 workflow-controller web（默认 `http://localhost:18601`）。
+3. 启动 Axcor 后端：`uv run workflow-controller serve`。
+4. 单独启动前端并连接 Axcor（默认 `http://127.0.0.1:18600`）。
 5. 主面板选本目录 → 选中的瞬间 watchdog 配置自动加载。
 6. **Start**。
 7. 观察告警徽标依次变红 → 三条告警依次出现在弹窗中。
