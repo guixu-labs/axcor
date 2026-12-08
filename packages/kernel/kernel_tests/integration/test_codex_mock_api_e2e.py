@@ -26,12 +26,10 @@ codex 不在 PATH 时跳过；CI 由 ``backend`` job 安装固定版本的 codex
 
 from __future__ import annotations
 
-import http.server
 import importlib
 import json
 import shutil
 import sys
-import threading
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock
 
@@ -57,6 +55,8 @@ from workflow_controller.driver.protocol import SubscriptionBinding
 from workflow_controller.hooks.server import HookServer
 from workflow_controller.session.session import Session, SessionState
 
+from ._mock_model_api import MockModelAPI
+
 if TYPE_CHECKING:
     from pathlib import Path
 
@@ -67,194 +67,6 @@ requires_real_codex = pytest.mark.skipif(
     shutil.which("codex") is None,
     reason="codex CLI not found in PATH",
 )
-
-
-def _canned_response_start_events() -> list[tuple[str, dict]]:
-    """构造罐头 SSE 流前半段（创建响应与内容块）。"""
-    return [
-        (
-            "response.created",
-            {
-                "type": "response.created",
-                "response": {
-                    "id": "resp_mock",
-                    "status": "in_progress",
-                    "model": "gpt-test",
-                },
-            },
-        ),
-        (
-            "response.output_item.added",
-            {
-                "type": "response.output_item.added",
-                "output_index": 0,
-                "item": {
-                    "type": "message",
-                    "role": "assistant",
-                    "status": "in_progress",
-                    "content": [],
-                },
-            },
-        ),
-        (
-            "response.content_part.added",
-            {
-                "type": "response.content_part.added",
-                "item_id": "msg_mock",
-                "output_index": 0,
-                "content_index": 0,
-                "part": {"type": "output_text", "text": ""},
-            },
-        ),
-    ]
-
-
-def _canned_response_text_events() -> list[tuple[str, dict]]:
-    """构造罐头 SSE 流中段（文本增量与文本段完成）。"""
-    return [
-        (
-            "response.output_text.delta",
-            {
-                "type": "response.output_text.delta",
-                "output_index": 0,
-                "content_index": 0,
-                "item_id": "msg_mock",
-                "delta": "OK",
-            },
-        ),
-        (
-            "response.content_part.done",
-            {
-                "type": "response.content_part.done",
-                "item_id": "msg_mock",
-                "output_index": 0,
-                "content_index": 0,
-                "part": {"type": "output_text", "text": "OK"},
-            },
-        ),
-    ]
-
-
-def _canned_response_finish_events() -> list[tuple[str, dict]]:
-    """构造罐头 SSE 流尾段（输出项完成与响应完成）。"""
-    return [
-        (
-            "response.output_item.done",
-            {
-                "type": "response.output_item.done",
-                "output_index": 0,
-                "item": {
-                    "type": "message",
-                    "role": "assistant",
-                    "status": "completed",
-                    "content": [{"type": "output_text", "text": "OK"}],
-                },
-            },
-        ),
-        (
-            "response.completed",
-            {
-                "type": "response.completed",
-                "response": {
-                    "id": "resp_mock",
-                    "status": "completed",
-                    "model": "gpt-test",
-                    "usage": {
-                        "input_tokens": 3,
-                        "output_tokens": 2,
-                        "total_tokens": 5,
-                    },
-                },
-            },
-        ),
-    ]
-
-
-def _build_canned_sse_stream() -> bytes:
-    """构造极简 SSE 流模拟 OpenAI Responses API 一次完整回复."""
-    events = [
-        *_canned_response_start_events(),
-        *_canned_response_text_events(),
-        *_canned_response_finish_events(),
-    ]
-    chunks: list[bytes] = []
-    for event_type, data in events:
-        chunks.append(f"event: {event_type}\n".encode())
-        chunks.append(f"data: {json.dumps(data)}\n\n".encode())
-    return b"".join(chunks)
-
-
-class _MockResponsesHandler(http.server.BaseHTTPRequestHandler):
-    """处理 POST /v1/responses, 返回罐头 SSE 流."""
-
-    protocol_version = "HTTP/1.1"
-
-    def handle_post(self) -> None:
-        """处理 POST 请求并记录请求头与请求体。"""
-        if self.path != "/v1/responses":
-            self.send_error(404)
-            return
-        length = int(self.headers.get("Content-Length", 0))
-        body = self.rfile.read(length)
-        captured = getattr(self.server, "captured_requests", None)
-        if isinstance(captured, list):
-            captured.append(
-                {
-                    "path": self.path,
-                    "headers": dict(self.headers),
-                    "body": body,
-                }
-            )
-        sse_body = _build_canned_sse_stream()
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream")
-        self.send_header("Cache-Control", "no-cache")
-        self.send_header("Content-Length", str(len(sse_body)))
-        self.end_headers()
-        self.wfile.write(sse_body)
-
-    def log_message(self, *_args: object) -> None:
-        pass
-
-
-setattr(_MockResponsesHandler, "do_POST", _MockResponsesHandler.handle_post)
-
-
-class _MockHTTPServer(http.server.ThreadingHTTPServer):
-    """携带请求记录列表的测试 HTTP 服务。"""
-
-    def __init__(self, server_address: tuple[str, int]) -> None:
-        super().__init__(server_address, _MockResponsesHandler)
-        self.captured_requests: list[dict] = []
-
-
-class _MockServer:
-    """mock Responses API HTTP server (临时端口, 上下文管理)."""
-
-    def __init__(self) -> None:
-        self._server = _MockHTTPServer(("127.0.0.1", 0))
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
-
-    def __enter__(self) -> _MockServer:
-        self._thread.start()
-        return self
-
-    def __exit__(self, *_exc: object) -> None:
-        self._server.shutdown()
-        self._server.server_close()
-        self._thread.join(timeout=5)
-
-    @property
-    def port(self) -> int:
-        return self._server.server_address[1]
-
-    @property
-    def base_url(self) -> str:
-        return f"http://127.0.0.1:{self.port}/v1"
-
-    @property
-    def captured_requests(self) -> list[dict]:
-        return self._server.captured_requests
 
 
 def _write_model_catalog(path: Path) -> None:
@@ -369,7 +181,7 @@ async def test_real_codex_with_mock_api_streams_events(
     _write_codex_config(tmp_path / ".codex")
     original_home = _original_home(request)
 
-    with _MockServer() as mock_server:
+    with MockModelAPI() as mock_server:
         rotator = _auth_rotator_with_api_key(tmp_path, mock_server.base_url, model_catalog)
         session = _codex_worker_session(tmp_path, original_home)
         session.set_auth_rotator(rotator)
@@ -398,14 +210,12 @@ async def test_real_codex_with_mock_api_streams_events(
     assert usage.get("input_tokens") == 3
     assert usage.get("output_tokens") == 2
 
-    assert len(mock_server.captured_requests) >= 1
-    req = mock_server.captured_requests[0]
-    assert req["path"] == "/v1/responses"
-    headers = {k.lower(): v for k, v in req["headers"].items()}
-    auth_header = headers.get("authorization", "")
+    assert len(mock_server.requests) >= 1
+    request = mock_server.requests[0]
+    assert request.path == "/v1/responses"
+    auth_header = request.headers.get("authorization", "")
     assert "test-secret-key" in auth_header
-    req_body = json.loads(req["body"])
-    assert req_body.get("model") == "gpt-test"
+    assert request.body.get("model") == "gpt-test"
 
 
 @requires_real_codex
@@ -422,7 +232,7 @@ async def test_real_codex_mock_api_preserves_codex_home(
     config_text = _write_codex_config(tmp_path / ".codex")
     original_home = _original_home(request)
 
-    with _MockServer() as mock_server:
+    with MockModelAPI() as mock_server:
         rotator = _auth_rotator_with_api_key(tmp_path, mock_server.base_url, model_catalog)
         session = _codex_worker_session(tmp_path, original_home)
         session.set_auth_rotator(rotator)
@@ -430,7 +240,7 @@ async def test_real_codex_mock_api_preserves_codex_home(
         events = [event async for event in session.query("Reply OK")]
 
     # 链路真实跑通：codex 确实打了 mock API
-    assert len(mock_server.captured_requests) >= 1
+    assert len(mock_server.requests) >= 1
     # 事件流无 ERROR、含 step_finish（turn.completed 被正确翻译）
     event_types = [event.event_type.value for event in events]
     assert "error" not in event_types
