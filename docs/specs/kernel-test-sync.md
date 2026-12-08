@@ -11,7 +11,7 @@
 2. 需求与回归登记：采用棘轮策略，历史项不强制一次性补齐。
 3. HTTP 接口分工：OpenAPI 管结构，manifest 管语义。
 4. 行为等价豁免：通过 GitHub PR 标签 `test-sync: behavior-neutral` 执行。
-5. 弱断言检测：coverage 与 mutation testing 移入后续可选扩展，不进入本施工目标。
+5. 后续扩展：SQLite schema 快照、coverage 与 mutation testing 均不进入本施工目标。
 
 ## 背景
 
@@ -43,7 +43,9 @@ Executable Spec 把需求与历史缺陷回归登记为机器可读事实源，�
 2. 不自动改写测试断言或验收期望。
 3. 不把所有私有函数测试一刀切禁止；实现级测试允许存在，但不作为共享资产。
 4. 不把 coverage 或 mutation testing 纳入当前施工；二者仅作为后续可选扩展。
-5. 不改变内核公开 API 的兼容策略；本设计只补同步与治理机制。
+5. 不把 SQLite schema 快照纳入当前施工；它仅作为 OpenAPI 基线稳定后的候选扩展。
+6. 不做配置 schema 快照、CLI help 快照、Pydantic model JSON schema 快照、Run/Session 全事件序列快照或 Driver 全量输出快照。
+7. 不改变内核公开 API 的兼容策略；本设计只补同步与治理机制。
 
 ## 测试分层与标记
 
@@ -167,7 +169,7 @@ async def test_boot_recovers_unfinished_run():
 
 当前 `manifest.yaml` 手工登记路由方法、路径和状态码。路由注册的真实事实源是 FastAPI 应用；这会形成结构面双写，路由增删、路径改写或参数变更时可能出现代码已变而 manifest 未同步。自定义 YAML 也难以表达 query 参数、request body、response schema、必填字段和枚举等结构信息。
 
-OpenAPI 是 HTTP 结构化接口事实源，引入动机是：
+OpenAPI 是 HTTP 结构化接口事实源。快照只覆盖 HTTP 结构面，不覆盖运行时行为、事件副作用、错误文案或接口生命周期语义。引入动机是：
 
 1. 结构面从 FastAPI 单一事实源导出，避免路径、方法、参数和 schema 与 manifest 重复维护
 2. 提交 `packages/kernel/kernel_tests/contract/openapi.json` 快照后，任何未声明的结构变化都会被 CI 拦截
@@ -286,7 +288,20 @@ items:
 4. 架构门禁要求清单只减不增
 5. 不新增长期 `skip` 或 `xfail`；历史既有项单独冻结
 
-### 6. 后续可选扩展：覆盖与弱断言检测
+### 6. 后续可选扩展：SQLite schema 快照
+
+本节不属于当前施工目标；在 OpenAPI 基线与变更门禁稳定运行后再评估是否启用。
+
+非 HTTP 结构基线仅评估 SQLite schema 快照。存储结构是 Run、Session、事件与工作区记录的持久化基础，列、索引、约束或 `user_version` 变化会直接影响恢复、删除、导出和迁移。测试从空库初始化到目标版本，导出规范化 schema 摘要：
+
+1. `user_version`
+2. 表、列、类型、约束
+3. 索引
+4. 触发器与视图（如有）
+
+快照不含业务数据、时间戳、路径或随机值。生成器必须按表名、列名与索引名稳定排序；CI 比较当前 schema 摘要与提交基线，只报告差异，不自动更新。schema 快照发现结构漂移，不证明迁移后的数据行为正确，迁移语义仍由 storage 场景测试覆盖。
+
+### 7. 后续可选扩展：覆盖与弱断言检测
 
 本节不属于当前施工目标；在主体机制稳定运行后再评估是否启用。
 
@@ -388,6 +403,7 @@ items:
 4. `scripts/check_kernel_test_sync.py`
 5. `packages/kernel/kernel_tests/test_debt.yaml`
 6. `tests/architecture/test_test_tree_decoupling.py` 对应的新规则
+7. `packages/kernel/kernel_tests/storage/schema.json`（仅后续可选扩展，不属于本次施工）
 
 修改：
 
@@ -414,6 +430,7 @@ items:
 7. 无治理层标记的存量测试只存在于 nodeid 基线，且只减不增；新增测试不得处于隐式 `unclassified` 状态。
 8. 过时测试进入 `test_debt.yaml` 后有迁移/删除/替换计划，清单只减不增。
 9. 现有测试语义不因台架迁移而改变；仅允许测试装配代码位置和导入路径变化。
+10. SQLite schema 快照、coverage 与 mutation testing 不进入本次施工的 CI 阻断条件。
 
 ## 风险与对策
 
@@ -425,4 +442,5 @@ items:
 | OpenAPI 快照产生大量噪声 | 快照只包含正式路由面；测试失败时输出结构化 diff 摘要 |
 | 变更门禁误伤重构 | 提供 behavior-neutral 豁免，并在报告中给出映射原因 |
 | 接口文档生成过度复杂 | 保持单一渲染入口；生成逻辑不超过 OpenAPI 与 manifest 合并 |
+| SQLite schema 快照引入额外维护成本 | 作为后续可选扩展，且只导出排序后的 schema 摘要，不包含业务数据 |
 | coverage / mutation 扩展引入额外复杂度 | 保持为后续可选项，不进入当前施工目标与 CI 阻断条件 |
