@@ -4,7 +4,7 @@ title: "工作区隔离与节点回滚技术规格（git worktree 写者作用�
 status: Implemented
 owner: "chenyangwang"
 created: 2026-11-23
-updated: 2026-12-08
+updated: 2026-12-09
 related_adrs:
   - docs/adr/0001-worktree-scope-tree-unified-rollback.md
 ---
@@ -39,7 +39,7 @@ related_adrs:
 - 回滚请求幂等：客户端操作号加预期代次校验；重复请求返回原结果，旧请求拒绝。
 - 未开启 traceback 或无有效检查点时明确拒绝文件回滚。
 - 无法建立安全隔离时显式失败（fail-fast），不自动降级。
-- git 子进程只出现在 `core/workspace/repository.py` 与 `core/workspace/integration.py`，由 `tests/architecture/` 的门禁强制；核心不 import 具体插件，插件经 SDK 端口使用核心能力。
+- git 子进程只出现在 `core/workspace/repository.py` 与 `core/workspace/integration.py`，由 `tests/architecture/` 的门禁强制；核心不 import 具体插件，插件经 SDK 端口使用核心能力。git 子进程的公共封装（环境、公共参数、启动与收尾）只有 `repository.py` 里的一份（§3），`integration.py` 引用它。
 - 工作区核心（`core/workspace/`）与检查点记录（`core/checkpoints.py`）只由 RunCoordinator 使用，内核其余模块不得 import；由 `tests/architecture/` 的门禁强制。
 - 不用 `getattr` 等字符串形态访问受保护成员。
 
@@ -113,6 +113,15 @@ stateDiagram-v2
 | 核心表 schema | 经 RunStore 统一迁移管理，不各建表 |
 
 托管作用域 worktree 与根检出保留托管 `.git` 指针，原项目 git 状态只作为保留路径下的基线内容存在（把保留路径直接改名回 `.git` 会摧毁托管指针，不可用）。
+
+**git 子进程封装**只有一份，住 `repository.py`，`integration.py` 引用它；门禁的出口清单仍是这两个模块。
+
+| 入口 | 用途 |
+|---|---|
+| `start_git(args, git_dir=, work_tree=, index_file=, cwd=)` | 按分离环境启动 git 子进程：剥掉分离变量残留后按需注入，带统一提交身份与公共开关（禁自动整理与签名），三条标准流接管道；git 缺失显式抛错 |
+| `run_git(args, …, input_bytes=)` | `start_git` 并等待结束：成功返回 stdout 原始字节，非零退出抛 `WorkspaceRepositoryError`（带退出码与 stderr 尾部） |
+
+以终态提交为例的调用链：`RunCoordinator._execute_workspace_terminal` → `WorkspaceManager.commit_scope_terminal` → 闸门内 `IntegrationCoordinator.commit_pending_state(target, exclude_pathspecs, message)` → `_run_target_git` → `_run_git` → `repository.run_git` → `start_git`。调用方给出参数列表，以及分离环境三元组（`git_dir` / `work_tree` / `index_file`）或工作区目录，取回 stdout 字节；环境拼装、公共参数与子进程启停归 `repository.py`，状态判定、路径构造与合并判定归 `integration.py`。错误约定不变：私有仓出口失败抛 `WorkspaceRepositoryError`（带退出码），集成出口把同一失败转成 `IntegrationCoordinatorError`；需要读退出码的判定（`merge-base --is-ancestor`、`rev-parse --verify`、`merge-tree`）直接用 `start_git`。
 
 ```text
 $WORK_DIR/

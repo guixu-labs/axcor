@@ -22,12 +22,13 @@
 冲突路径与双方身份。集成线只前进不回退；已合并回滚的集成线回退与
 保留者换序重放也经本模块：回退链先在对象库内构造完成、再一次性
 推进根引用与根检出，失败时引用不动。
+
+git 子进程的环境、公共参数与启停取自私有仓模块（``repository.py``）的
+公共封装，本模块只把子进程失败转成集成错误。
 """
 
 from __future__ import annotations
 
-import asyncio
-import os
 import re
 import subprocess
 import uuid
@@ -36,9 +37,15 @@ from enum import StrEnum
 from typing import TYPE_CHECKING
 
 from workflow_controller.core.workspace.oplog import CommitFacts, operation_marker
-from workflow_controller.core.workspace.repository import ROOT_INTEGRATION_REF
+from workflow_controller.core.workspace.repository import (
+    ROOT_INTEGRATION_REF,
+    WorkspaceRepositoryError,
+    run_git,
+    start_git,
+)
 
 if TYPE_CHECKING:
+    import asyncio
     from collections.abc import Sequence
     from pathlib import Path
 
@@ -61,23 +68,6 @@ MERGE_TREE_MIN_GIT_VERSION = (2, 38)
 # 根检出状态提交的固定排除：用户仓与托管目录（私有仓住在其中，吞入会
 # 反噬索引与对象库）
 _ROOT_RESERVED_EXCLUDES = (":(exclude).git", ":(exclude).workflow-controller")
-
-# 全部 git 调用共带的开关与提交身份（与私有仓出口保持一致）
-_GIT_COMMON_ARGS = (
-    "-c",
-    "gc.auto=0",
-    "-c",
-    "maintenance.auto=false",
-    "-c",
-    "commit.gpgsign=false",
-)
-_GIT_IDENTITY_ENV = {
-    "GIT_AUTHOR_NAME": "workflow-controller-workspace",
-    "GIT_AUTHOR_EMAIL": "workflow-controller-workspace@local",
-    "GIT_COMMITTER_NAME": "workflow-controller-workspace",
-    "GIT_COMMITTER_EMAIL": "workflow-controller-workspace@local",
-}
-_SEPARATED_GIT_VARS = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")
 
 _VERSION_PATTERN = re.compile(r"git version (\d+)\.(\d+)")
 
@@ -510,6 +500,23 @@ class IntegrationCoordinator:
         """启动私有仓级 git 子进程（冲突判定需读退出码，不走统一封装）。"""
         return await self._start_git(args, git_dir=self._repository.repo_dir)
 
+    async def _start_git(
+        self,
+        args: Sequence[str],
+        *,
+        git_dir: Path | None = None,
+        work_tree: Path | None = None,
+        index_file: Path | None = None,
+        cwd: Path | None = None,
+    ) -> asyncio.subprocess.Process:
+        """按分离环境约定启动 git 子进程；git 缺失转集成错误。"""
+        try:
+            return await start_git(
+                args, git_dir=git_dir, work_tree=work_tree, index_file=index_file, cwd=cwd
+            )
+        except WorkspaceRepositoryError as exc:
+            raise IntegrationCoordinatorError(str(exc)) from exc
+
     async def _run_git(
         self,
         args: Sequence[str],
@@ -520,48 +527,15 @@ class IntegrationCoordinator:
         cwd: Path | None = None,
         input_bytes: bytes | None = None,
     ) -> bytes:
-        """执行 git 子进程：成功返回 stdout 字节，失败显式抛错。"""
-        proc = await self._start_git(
-            args, git_dir=git_dir, work_tree=work_tree, index_file=index_file, cwd=cwd
-        )
-        stdout, stderr = await proc.communicate(input_bytes)
-        if proc.returncode != 0:
-            detail = stderr.decode("utf-8", "replace").strip()[-500:]
-            raise IntegrationCoordinatorError(
-                f"git {' '.join(args)} 失败（rc={proc.returncode}）：{detail}"
-            )
-        return stdout
-
-    async def _start_git(
-        self,
-        args: Sequence[str],
-        *,
-        git_dir: Path | None = None,
-        work_tree: Path | None = None,
-        index_file: Path | None = None,
-        cwd: Path | None = None,
-    ) -> asyncio.subprocess.Process:
-        """按分离环境约定启动 git 子进程。"""
-        env = dict(os.environ)
-        for var in _SEPARATED_GIT_VARS:
-            env.pop(var, None)
-        if git_dir is not None:
-            env["GIT_DIR"] = str(git_dir)
-        if work_tree is not None:
-            env["GIT_WORK_TREE"] = str(work_tree)
-        if index_file is not None:
-            env["GIT_INDEX_FILE"] = str(index_file)
-        env.update(_GIT_IDENTITY_ENV)
+        """执行 git 子进程：成功返回 stdout 字节，失败转集成错误。"""
         try:
-            return await asyncio.create_subprocess_exec(
-                "git",
-                *_GIT_COMMON_ARGS,
-                *args,
-                cwd=str(cwd) if cwd is not None else None,
-                env=env,
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
+            return await run_git(
+                args,
+                git_dir=git_dir,
+                work_tree=work_tree,
+                index_file=index_file,
+                cwd=cwd,
+                input_bytes=input_bytes,
             )
-        except FileNotFoundError as exc:
-            raise IntegrationCoordinatorError("git 不可用") from exc
+        except WorkspaceRepositoryError as exc:
+            raise IntegrationCoordinatorError(str(exc)) from exc
