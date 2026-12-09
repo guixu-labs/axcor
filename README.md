@@ -95,6 +95,10 @@ tests/                       # 跨包架构门禁（architecture）与共享测�
 examples/  conf/  docs/
 ```
 
+## 内核行为变更要求
+
+内核测试同步机制启用后，新增或修改 Run、Session、Driver、内核 HTTP 等公开行为时，必须在同一 PR 中手动登记或更新 `docs/requirements/kernel.yaml` 的 active requirement，同步 `spec` 指向的文档，并让对应 `contract` / `scenario` 测试通过 `@pytest.mark.requirement("<ID>")` 绑定。同一行为演进时复用稳定 ID；新增独立行为创建新 ID；废弃行为先迁移或删除对应测试并同步文档，再将记录置为 inactive。详细设计见 [docs/specs/kernel-test-sync.md](docs/specs/kernel-test-sync.md)。
+
 ## 文档
 
 - [HEADLESS.md](HEADLESS.md) — headless 运行手册与 `serve` HTTP API 模式

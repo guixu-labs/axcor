@@ -12,6 +12,7 @@
 3. HTTP 接口分工：OpenAPI 管结构，manifest 管语义。
 4. 行为等价豁免：通过 GitHub PR 标签 `test-sync: behavior-neutral` 执行。
 5. 后续扩展：SQLite schema 快照、coverage 与 mutation testing 均不进入本施工目标。
+6. 旧测试治理不引入 `test_debt`；过时测试在相关行为变更 PR 中直接维护、迁移、替换或删除。
 
 ## 背景
 
@@ -32,7 +33,7 @@ Executable Spec 把需求与历史缺陷回归登记为机器可读事实源，�
 
 1. 内核行为变更能在 PR 最终状态中强制触发对应的测试、接口或文档更新。
 2. 新测试优先复用共享测试台架，不再从零搭建同类环境。
-3. 旧测试有明确生命周期：继续维护、迁移为接口/场景测试，或登记后删除。
+3. 旧测试在相关行为变更 PR 中直接维护、迁移、替换或删除。
 4. OpenAPI 继续作为 HTTP 结构化接口事实源；manifest 只治理 OpenAPI 表达不了的接口语义。
 5. 机器可生成的文档必须由单一来源生成，并用测试拦截漂移。
 6. 行为期望不由当前实现自动生成，避免测试变成自我确认。
@@ -151,6 +152,8 @@ async def test_boot_recovers_unfinished_run():
 
 需求登记文件是可提交、可 diff、可被文档与静态门禁引用的事实源。读取与格式校验用 Pydantic 模型实现：YAML 负责存储需求事实，Pydantic 负责字段类型、枚举值和加载错误信息，两者不是替代关系。
 
+需求记录由 PR 手工登记，不从代码自动推断，也不自动生成测试。新增或修改公开行为时，开发者同步添加或更新 requirement 记录、`spec` 指向的文档和绑定该 ID 的测试；同一行为承诺演进时复用稳定 ID，新增独立行为使用新 ID。废弃行为须先迁移或删除对应测试、同步文档，再将记录状态改为 inactive。
+
 新增架构门禁校验：
 
 1. marker 中的需求 ID 必须存在且 `active`
@@ -265,28 +268,9 @@ uv run python scripts/check_kernel_test_sync.py --base origin/main
 | 断言有效性 | 验证最终状态或公开结果 | 验证关键中间态 | 只验证调用发生 |
 | 维护成本 | 与行为价值匹配 | 可接受 | 高且无行为承诺 |
 
-只有评估后确认过时或低价值，才允许进入债务登记。
+行为变更评审使用上述矩阵判断旧测试处置方式。确认过时或低价值时，应在同一 PR 内删除、迁移或替换；不引入 `test_debt`，避免把人工判断转化为长期维护的登记机制。
 
 `regression` 测试默认视为高价值资产，尤其是用户在生产或真实使用中发现的缺陷。新增 regression 测试须记录缺陷来源（issue、PR 或事故报告）、触发条件、受影响版本和期望行为；删除或替换时必须说明缺陷已失效，或新的测试能以等价或更强断言覆盖同一故障。
-
-新增 `packages/kernel/kernel_tests/test_debt.yaml`，仅用于已确认过时的测试：
-
-```yaml
-owner: kernel
-items:
-  - test: unit/run_plane/test_legacy.py::TestOldBehavior
-    reason: behavior moved to Contract layer
-    action: migrate
-    delete_after: 2026-12-31
-```
-
-规则：
-
-1. 只记录测试 ID、原因、动作和删除条件
-2. 动作只能是 `migrate`、`delete` 或 `replace`
-3. 每条债务必须有目标完成条件
-4. 架构门禁要求清单只减不增
-5. 不新增长期 `skip` 或 `xfail`；历史既有项单独冻结
 
 ### 6. 后续可选扩展：SQLite schema 快照
 
@@ -320,39 +304,39 @@ items:
 
 ## 质量指标
 
-先采用最小指标集衡量机制效果，指标只做周期性观察，不作为合入门禁。施工前采集一次基线，之后每 4 周统计一次。
+质量指标只做周期性观察，不作为合入门禁。施工前采集一次基线，之后每 4 周统计一次。指标分为“质量影响”和“门禁健康”：质量影响观察漂移拦截与覆盖缺口；门禁健康只确认机制没有失效，不用于证明质量提升。
 
-数据来源与产出：
+质量影响指标：
 
-1. 新增与修改测试、治理层标记、`unclassified` 基线和 `test_*.py` 互导数来自 git diff 与测试源码静态扫描
-2. requirement / regression 绑定与 active requirement 覆盖来自 `kernel.yaml` 和 pytest collect 的测试元数据
-3. Run 平面台架复用率来自测试源码中 `RunPlaneHarness` 引用扫描
-4. 豁免率与合入后补测试数来自 GitHub PR 标签、PR 变更文件和合入后 14 天内的后续 PR 数据
-5. 指标由脚本汇总为 Markdown 报告，基线值随设计文档提交；报告只入仓，不加入 CI 阻断条件
+| 指标 | 定义 | 目标 |
+|---|---|---|
+| 同步门禁有效拦截次数 | 敏感路径 PR 的同步检查初次失败，开发者随后补齐测试、OpenAPI、manifest 或文档并最终合入的次数 | 周期内发生且逐期可比 |
+| OpenAPI 快照拦截次数 | contract 测试因当前 OpenAPI 与提交快照不一致而失败的 PR 次数 | 周期内发生且逐期可比 |
+| 接口文档同步拦截次数 | OpenAPI / manifest / `docs/api-contract.md` 互锁测试失败的 PR 次数 | 周期内发生且逐期可比 |
+| active requirement 无测试数 | 状态为 active 且没有非 skip 测试的 requirement 数 | 逐步下降 |
 
-| 指标 | 目标 |
-|---|---|
-| 新增测试治理标记覆盖率 | 100% |
-| 新增 `unclassified` 数 | 0 |
-| Run 平面新测试台架复用率 | 100% |
-| `test_*.py` 互导数 | 0 |
-| `contract` / `scenario` requirement 绑定缺失数 | 0 |
-| active requirement 无测试数 | 逐步下降 |
-| behavior-neutral 豁免率 | 保持低位并观察 |
-| 合入后 14 天内补测试的行为变更 PR 数 | 逐步下降 |
+门禁健康项：
 
-指标定义：
+1. 新增测试治理标记覆盖率
+2. 新增 `unclassified` 数
+3. Run 平面新测试台架复用率
+4. `test_*.py` 互导数
+5. `contract` / `scenario` requirement 绑定缺失数
 
-1. 新增测试治理标记覆盖率 = 有治理层标记的新增测试数 / 可治理的新增测试总数。
-2. 新增 `unclassified` 数 = 不在基线中且缺少治理层标记的新增测试 nodeid 数。
-3. Run 平面新测试台架复用率 = 使用 `RunPlaneHarness` 的 Run 平面新增测试数 / Run 平面新增测试总数。
-4. `test_*.py` 互导数 = 测试文件之间的绝对或相对 import 数量。
-5. requirement 绑定缺失数 = `contract` / `scenario` 测试中缺失有效需求 ID 的数量。
-6. active requirement 无测试数 = 状态为 active 且没有绑定非 skip 测试的 requirement 数。
-7. behavior-neutral 豁免率 = 使用豁免标签的敏感路径 PR 数 / 命中敏感路径的 PR 总数。
-8. 合入后 14 天内补测试的行为变更 PR 数 = 合入时缺少测试同步，随后 14 天内追加测试的 PR 数。
+这些项在门禁生效后预期为 100% 或 0，只作为健康检查；若偏离预期，说明门禁或豁免流程失效，不作为质量提升证据。
 
-汇报结论按改善、无变化、恶化三分类，并记录下一步动作；不把测试行数或测试数量增长作为质量目标。
+统计与脚本化：
+
+1. 新增脚本 `scripts/report_kernel_test_quality.py`，输出 Markdown 报告，例如 `docs/quality/kernel-test-sync-report.md`。
+2. 施工前手动生成一次基线；之后每 4 周生成一次。首期只支持手动运行，后续可增加 GitHub Actions 定时任务；定时任务只产出 artifact，由维护者确认后提交报告。
+3. PR / CI 数据采用增量窗口：统计 `merged_at` 落在报告期内的 PR，不回放全部历史 PR；PR 创建时间早于窗口也计入。未合入 PR 暂不计入，避免同一 PR 多次更新导致重复计数。
+4. git diff / commit 分析提供基线变化、测试互导和台架引用趋势；比较范围从上一份报告对应的提交或时间边界开始。
+5. AST 静态扫描提供治理层 marker、`requirement` marker、测试 nodeid 与 `unclassified` 基线，不依赖运行测试；这类仓库现状指标在每期 HEAD 上完整扫描。
+6. GitHub Actions API 提供同步门禁和接口互锁测试的失败、失败原因分类与后续通过记录；失败原因须由脚本输出稳定 machine-readable 前缀。
+7. GitHub PR API 提供变更文件与标签；只用明确分类字段或标签，不做语义猜测。
+8. 报告只入仓，不加入 CI 阻断条件。
+
+汇报结论按改善、无变化、恶化三分类，并记录数据来源和定义限制；不把测试行数、测试数量增长或门禁自身成功率作为质量目标。
 
 ## 施工计划
 
@@ -371,7 +355,8 @@ items:
 3. 新增需求 ID 与测试映射门禁
 4. 新增隐式 `unclassified` 测试 inventory 与 nodeid 基线
 5. 先为 Run 恢复、取消、Session 停止语义绑定 ID
-6. 更新本设计文档状态与架构文档中的测试约定
+6. 在根 README 维护要求中说明 active requirement 必须随 PR 手动登记
+7. 更新本设计文档状态与架构文档中的测试约定
 
 ### 阶段 3：OpenAPI 快照与文档生成
 
@@ -388,11 +373,6 @@ items:
 4. 增加 behavior-neutral 豁免约定
 5. 输出缺失同步面报告
 
-### 阶段 5：测试债务治理
-
-1. 新增 `test_debt.yaml` 与只减不增门禁
-2. 迁移或删除第一批确认过时测试
-
 ## 影响文件
 
 新增：
@@ -401,8 +381,8 @@ items:
 2. `docs/requirements/kernel.yaml`
 3. `packages/kernel/kernel_tests/contract/openapi.json`
 4. `scripts/check_kernel_test_sync.py`
-5. `packages/kernel/kernel_tests/test_debt.yaml`
-6. `packages/kernel/kernel_tests/storage/schema.json`（仅后续可选扩展，不属于本次施工）
+5. `packages/kernel/kernel_tests/storage/schema.json`（仅后续可选扩展，不属于本次施工）
+6. `scripts/report_kernel_test_quality.py`
 
 修改：
 
@@ -418,6 +398,8 @@ items:
 10. `.github/workflows/ci.yml`
 11. 根 `pyproject.toml` 的 pytest marker 注册
 12. `tests/architecture/test_test_tree_decoupling.py`（追加测试文件互导规则）
+13. `docs/quality/kernel-test-sync-report.md`（指标报告，生成产物）
+14. 根 `README.md`
 
 ## 验收标准
 
@@ -428,9 +410,10 @@ items:
 5. OpenAPI 快照、manifest、`docs/api-contract.md` 三者由生成与互锁测试保持一致。
 6. 行为敏感路径变更时，同步检查能给出明确失败或豁免路径。
 7. 无治理层标记的存量测试只存在于 nodeid 基线，且只减不增；新增测试不得处于隐式 `unclassified` 状态。
-8. 过时测试进入 `test_debt.yaml` 后有迁移/删除/替换计划，清单只减不增。
-9. 现有测试语义不因台架迁移而改变；仅允许测试装配代码位置和导入路径变化。
-10. SQLite schema 快照、coverage 与 mutation testing 不进入本次施工的 CI 阻断条件。
+8. 现有测试语义不因台架迁移而改变；仅允许测试装配代码位置和导入路径变化。
+9. SQLite schema 快照、coverage 与 mutation testing 不进入本次施工的 CI 阻断条件。
+10. 质量报告可区分质量影响指标与门禁健康项，并标注 CI / PR / git / AST 数据来源；报告不作为合入门禁。
+11. 根 README 明确 active requirement 由 PR 手工登记，并说明同 ID 复用、新 ID 创建和 inactive 转换条件。
 
 ## 风险与对策
 
