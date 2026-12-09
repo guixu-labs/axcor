@@ -149,7 +149,202 @@ GitHub Actions 的 `backend` job 在全量 pytest 前安装固定版本的 `code
 
 ## Session 生命周期
 
-所有 Worker Driver 的执行约定见[执行准备与查询生命周期](specs/driver-execution-lifecycle.md)。Session 协调启动和恢复，各 Driver 实现自己的执行前置条件。
+每个活跃 Session 有独立的 `SingleLoopEngine`、后台任务和输入队列。Orchestrator 按会话 ID 管理引擎和任务，任务退出后回收运行时，保留会话与事件记录。Driver 前置条件见[执行准备与查询生命周期](specs/driver-execution-lifecycle.md)。
+
+### 启动会话与执行一轮
+
+```mermaid
+sequenceDiagram
+    actor C as 调用方
+    participant A as SessionAPI
+    participant O as Orchestrator
+    participant P as SessionPool
+    participant L as SingleLoopEngine
+    participant S as Session
+    participant D as Driver
+    participant B as EventBus
+
+    C->>A: 启动会话 start(project_dir)
+    A->>A: 准备 hooks 与工作区 _prepare_start_workspace()
+    A->>A: 读取配置并构造 SessionConfig _start_config_source() → _build_start_config()
+    A->>O: 创建并启动 start_session_with_config(config)
+    O->>P: 创建并记录会话 create(config)
+    P-->>O: 返回 Session
+    O->>O: 激活或回滚 _activate_or_discard() → _activate_session()
+    O->>S: 准备执行上下文 prepare_execution()
+    S->>D: 准备运行时前置条件 prepare_execution()
+    alt 准备就绪并通过激活检查
+        O->>L: 配置评估器 configure_for_session()
+        O->>L: 绑定会话 take_over(session)
+        L->>L: 开启循环 _set_loop_status(session, "yes")
+        Note over L,S: 写入 Session.loop_status=yes
+        O-)L: 后台启动 _run_session_runtime() → run()
+        O-->>A: 返回已激活的 Session
+        A-->>C: 返回 session_id
+    else 激活失败或取消
+        O->>O: 清理未启动会话 _discard_unstarted_session()
+        O-->>A: 传播错误或取消
+    end
+
+    opt 已激活且循环允许开始本轮
+        L->>L: 检查控制位并分配轮次 _begin_iteration()
+        L->>S: 等待解除暂停 wait_if_paused()
+        L->>L: 组装提示词 _compose_iteration_prompt()
+        L->>S: 读取人工输入、程序反馈和门禁反馈<br/>poll_manual_prompt() / poll_feedback_prompt() / take_gate_feedback()
+        L->>L: 执行查询并转发事件 _run_session_query()
+        L->>B: 记录本轮提示 emit(LOG_QUERY)
+        L->>S: 开始计时 start_active()
+        L->>S: 发起本轮查询 query(prompt, iteration)
+        S->>S: 置 RUNNING，解析 provider，创建本轮 Driver _create_driver_for_query()
+        S->>D: 复查前置条件并执行 query(...)
+        loop 逐条处理查询事件
+            D-->>S: 产出 Event
+            S->>S: 更新活动时间及错误状态 _process_query_event()
+            S-->>L: 返回 Event
+            L->>B: 转发并入库 emit(event)
+        end
+        S->>S: 清除当前 Driver 引用
+        L->>S: 结算运行时长 settle_active()
+    end
+```
+
+首次收到带原生会话 ID 的 `ITERATION_START` 时，`Orchestrator._register_session()` 记录并持久化该 ID，供后续轮次及恢复使用。事件入库和分发见[事件系统](event-system.md#6-完整数据流)。
+
+### 一轮结束后决定下一步
+
+```mermaid
+sequenceDiagram
+    actor U as 用户
+    participant O as Orchestrator
+    participant L as SingleLoopEngine
+    participant S as Session
+    participant R as EventStoreRouter
+    participant E as Evaluator
+
+    Note over L,S: 查询返回事件数，进入本轮收尾
+    alt 收到认证切换信号
+        L->>L: 处理切换 _resume_after_auth_switch()
+    else 检查轮次边界
+        L->>L: 执行门禁 _run_iteration_gate()
+        L->>O: 获取门禁结果 _run_iteration_boundary_gates()
+        O-->>L: 停止、拦截或放行
+
+        Note over L,S: 以下分支按顺序检查，命中即结束本轮
+        alt 门禁要求停止
+            L->>L: 关闭循环 _set_loop_status()
+        else 门禁拦截
+            L->>L: 检查轮次上限 _apply_gate_block()
+            alt 达到轮次上限
+                L->>L: 关闭循环 _set_loop_status()
+            else 可继续
+                L->>S: 有反馈时保存给下一轮 set_gate_feedback()
+            end
+        else loop_status 已为 no
+            L->>L: 结束本轮
+        else 有未回答的问题
+            L->>L: 进入问句停等 _wait_if_unanswered_question()
+            L->>S: 等待人工输入 await_manual_prompt()
+            U->>O: 提交答案
+            O->>S: 经 SessionPool 调用 inject_prompt()
+            S-->>L: 返回答案
+            L->>S: 将答案作为下一轮反馈 inject_feedback()
+        else 收到引擎停止信号
+            L->>L: 关闭循环 _set_loop_status()
+        else 处于 waiting_retry
+            L->>L: _run_waiting_retry() 等待超时或 wake_retry()
+            Note over L,S: 正常唤醒后清除 Session.loop_hold
+        else 进入手动模式
+            L->>L: 检查模式和角色 _run_manual_mode()
+            L->>S: 等待人工输入 await_manual_prompt()
+            U->>O: 提交输入
+            O->>S: 经 SessionPool 调用 inject_prompt()
+            S-->>L: 返回输入
+            L->>S: 将人工输入作为下一轮反馈 inject_feedback()
+        else Reviewer 已给出 let_exit
+            L->>L: 结束循环 _finish_on_reviewer_let_exit()
+            L->>R: 保存完成结果 store_loop_result()
+        else 进入自动评估
+            opt 配置了 Evaluator
+                L->>R: 读取会话事件 get_events()
+                L->>E: 执行评估 evaluate()
+                E-->>L: 返回完成判定和反馈
+                L->>R: 保存评估结果 store_evaluation()
+            end
+            alt 评估完成
+                L->>L: 结束循环 _finish_on_eval_complete()
+                L->>R: 保存完成结果 store_loop_result()
+            else 未完成或未配置评估器
+                L->>L: 检查轮次上限 _finish_on_max_iterations()
+                alt 达到轮次上限
+                    L->>R: 保存循环结果 store_loop_result()
+                else 允许继续
+                    L->>L: 记录继续 _emit_iteration_continue()
+                end
+            end
+        end
+    end
+    L->>L: 返回 run()，重新检查循环状态
+```
+
+人工停等只由用户输入队列唤醒。框架反馈进入独立队列，供下一轮组装提示词时消费。人工停等和轮内重试也可被引擎停止或认证切换打断。Reviewer 进入重试等待时，由 `schedule_retry()` 同步设置 `WAITING_RETRY` 状态与 `loop_hold`。阶段产物校验和审查见[阶段门禁设计](specs/stage-gating.md)。
+
+### 暂停、恢复与停止
+
+```mermaid
+sequenceDiagram
+    actor C as 调用方
+    participant O as Orchestrator
+    participant P as SessionPool
+    participant S as Session
+    participant D as 当前 Driver
+    participant L as SingleLoopEngine
+
+    alt 暂停
+        C->>O: 暂停会话 pause_session(id)
+        O->>P: 暂停并保存 pause(id)
+        P->>S: pause()
+        S->>S: 置 IDLE，关闭循环，结算运行时长
+        opt 有当前 Driver
+            S->>D: 中止查询 stop() → kill()
+        end
+        P->>P: 持久化 _persist_session()
+        O->>O: 排空旧运行时 deactivate_session()
+        opt 引擎仍在监视会话
+            O->>L: 标记暂停 pause_current()
+        end
+        opt 有已绑定的引擎
+            O->>L: 请求结束 request_stop()
+            O->>O: 限时等待旧任务退出
+        end
+    else 恢复
+        C->>O: 恢复会话 resume_session(id)
+        O->>S: _activate_session() 先调用 prepare_execution()
+        opt 准备通过且可激活
+            O->>P: 恢复并保存 resume(id)
+            P->>S: resume()
+            S->>S: 标记续跑，置 RUNNING，重置执行段计时
+            P->>P: 持久化 _persist_session()
+            O->>L: 创建并绑定新引擎 _new_loop() → take_over()
+            O-)L: 后台启动 _run_session_runtime() → run()
+            L->>S: 分配下一轮并执行 query()
+            Note right of S: 有原生会话 ID 时续用上下文<br/>缺少 ID 时新建运行时会话并发送初始提示
+        end
+    else 显式停止
+        C->>O: 停止会话 stop_session(id, reason)
+        O->>S: stop(reason)
+        S->>S: 置 STOPPED，关闭循环，结算运行时长
+        opt 有当前 Driver
+            S->>D: 中止查询 stop() → kill()
+        end
+        S->>S: 发出会话结局 emit_outcome()
+        O->>P: 默认保存停止状态 persist(session)
+        O->>O: 排空运行时 deactivate_session(pause=False)
+        opt 有已绑定的引擎
+            O->>L: 请求结束 request_stop()
+            O->>O: 限时等待任务退出
+        end
+    end
+```
 
 ### OpenCode 文件归因失败收尾
 
@@ -159,22 +354,14 @@ GitHub Actions 的 `backend` job 在全量 pytest 前安装固定版本的 `code
 记录最终结果。OpenCode 的 `filePath`/`filepath` 参数与 Python 侧命名一并提取为绝对路径提示，
 确保 edit/write 的行归因覆盖实际目标文件。
 
-```
-                      ┌─▶ PAUSED ─▶─┐
-CREATING → IDLE → RUNNING            COMPLETED/STOPPED/FAILED
-                      ├─▶ (stop) ───┘
-                      └─▶ WAITING_RETRY ─▶ (wake) ─▶ RUNNING
-```
+### 会话入口与运行时约定
 
-- **SessionAPI.start(project_dir)**：`generate_hook_config` → 读 `workspace.json` 判断是否同项目 → 写 `workspace.json`（记录 project_dir；事件与列表恒守护进程库，换项目不清空）→ 优先用该目录的 `workflow-controller.yaml`（无则全局 config）构造 worker `SessionConfig`（`loop`/`runtime`/`system_prompt`/`starting_prompt` 等取自 yaml）→ `start_session_with_config`
 - **Claude CLI hook 前置**：默认 runtime 为 `claude_cli` 时，controller 启动 Hook Server 后即按当前 endpoint 刷新项目 `.claude/settings.json`；激活任意 `claude_cli` session 前再次刷新目标 cwd 的 hooks，并要求 Hook Server 已在役。刷新失败或 Hook Server 缺失时 activation fail-fast，防止旧 session 继续访问已漂移的历史端口。
 - **Claude hooks 按事件合并**：刷新 `.claude/settings.json` 时不整段覆盖 `hooks`，只认领 controller 自己的条目——`type` 为 `http`、协议为 `http`、主机是当前配置的 hook server 主机或任一回环别名（`localhost`、回环地址）、URL 路径是 9 个 `/hooks/<event>` 端点之一的 matcher 条目。端口不参与判断：旧条目的端口可能已过期，正是要替换的对象；指向其他主机的 http hook 不是 controller 写的，一律保留。每个事件先删掉旧的 controller 条目，保留其余条目，再追加本次生成的条目；`hooks` 以外的顶层键照旧保留。项目原有的 hook（如 harness 安装的 StopFailure / Stop 钩子）不会在起 session 时丢失，重复写入结果一致。现有文件为空、非 JSON 对象或解析失败时，先把原文件备份为 `settings.json.bak`，再以空对象继续写入，不让 hooks 因坏文件静默缺失。
 - **CLI driver hook 归属**：Orchestrator 经 driver factory 创建具体 runtime driver 并调用其 `refresh_hooks`；runtime 分派只存在于 factory，CLI driver 不比较 runtime 字符串。
 - **Hook Server 实际端口**：controller 实例维护 `effective_hook_port`，端口只来自启动参数 CLI `--hook-port`，未指定时使用默认 `18765`；YAML 不再支持 `hook_server.port`。Hook Server 绑定、Claude `.claude/settings.json` 与 Codex `WORKFLOW_CONTROLLER_HOOK_SERVER_URL` 都以 `effective_hook_port` 为唯一事实源。完整设计见 [hook-server-port.md](specs/hook-server-port.md)。
 - **Hook 启动事务回滚**：Hook Server 绑定成功后的任何启动步骤失败（如 Claude hooks 写入失败）都必须先停止已绑定的 Hook Server，再卸载插件并停事件总线；不能只丢弃对象引用，留下仍监听端口的 TCPSite。
 - **SessionAPI.delete()**：统一执行 `stop_session → pool.remove → bus.emit(session_delete) → event_router.delete_session`；Web DELETE 路由只做参数校验和 HTTP 错误映射，不另行实现删除链路
-- **SessionAPI.inject_prompt()**：`pool.inject_prompt()` + `event_store.store(LOG_MANUAL)`
-- **人工与反馈输入分离**：`Session.inject_prompt()` 只承载用户输入，`await_manual_prompt()` 与前端停等状态共享同一语义；问句停等、manual 模式和 `gate_question` 人工等待因此都不会被框架反馈释放。reviewer 的 stop/NL 问句反馈、问句回答后的下一轮提示、manual 模式下一轮提示、breather 恢复/失败恢复指令和超时续跑提示走 `inject_feedback()`，在下一轮 `compose` 时与 gate 反馈合并并按 FIFO 逐轮消费；暂停后恢复轮同样消费已入队 feedback，不能退化为通用续跑提示。
 - **会话转录源查询**：调用方通过 `GET /api/v1/sessions/{session_id}/transcript-source` 按 Axcor 会话 ID 查询转录源。路由调用公开入口 `SessionAPI.locate_transcript_source()`，后者通过 `transcript_context()` 优先读取内存会话，池外则经 `EventStoreRouter.get_session_sync()` 读取 `sessions` 表中的原生 ID 和配置。后端用会话保存的 runtime、工作目录、环境覆盖、CLI wrapper 和 Codex 订阅目录定位文件。结果为 HTTP 200，成功体为 `{"ok":true,"source":"codex-jsonl","sessionId":"<原生会话 ID>","filePath":"<服务端绝对路径>"}`，会话不存在、原生 ID 未登记或文件缺失等业务失败返回 `{"ok":false,"error":"…"}`。
 - 转录源路由通过 Pydantic 校验 HTTP 响应，OpenAPI 以 `ok: true` 和 `ok: false` 声明两种 HTTP 200 响应体及各自的必填字段。
 - **转录源错误边界**：`locate_transcript_source()` 将会话不存在、原生 ID 未登记、存储配置损坏（例如 `env_overrides` 不是字典）及文件缺失等业务失败转换为 `ok:false` 响应。SQLite 锁忙等基础设施故障由 HTTP 层返回 500。
@@ -192,26 +379,13 @@ CREATING → IDLE → RUNNING            COMPLETED/STOPPED/FAILED
 - **恢复与超时**：崩溃遗留的 running 会话恢复成 idle/user_pause，保留 SDK 会话身份供 Run 驱动复用；Graph 成员显式 `timeout <= 0` 表示不挂超时定时器，未配置则沿用 7200 秒默认值。复用成员时由 GraphDriver 在 RestartSession 动作中提交当前模型配置，RunHost 在续跑前应用。若恢复时发现成员已自然结束，GraphDriver 请求 Run 平面回放该成员的持久结局，再据此推进执行或验收，不重建验收 session。通用 resume 状态机测试不得触发 OpenCode 宿主 DB 兜底，应预置 SDK/native session ID 或显式隔离恢复入口；OpenCode 恢复启发式由专用测试守护。
 - **上下文管理**：插件以通用能力声明是否管理上下文窗口；Orchestrator 将布尔策略交给 driver，OpenCode driver 据此配置自动 compaction，核心不依赖插件名称。事件读连接按次关闭，SSE 的共享快照限定在单个 Web 应用实例内，事件回放与最近活动通过 SQL LIMIT 限量读取。
 
-> **WAITING_RETRY**：reviewer 返回 `wait_and_retry` 时由 `schedule_retry` 同时置 `state=WAITING_RETRY` 与 `loop_hold=waiting_retry`（两者同置同清）：loop 的等待分支按 `loop_hold` 进入 600 秒可中断退避，`SubagentTracker` 按 `state` 在处理中任务归零时精确唤醒；窗口结束自动唤醒回 `RUNNING`。
-> **终态映射**：`LoopStatus`（`COMPLETED` / `MAX_ITERATIONS` / `BLOCKED` / `ERROR` / `MANUAL_STOP`）映射到 `SessionState` 时，**`MAX_ITERATIONS` 也坍缩为 `COMPLETED`** —— 真实终止原因看 `final_loop_status` 字段（SessionInfo 已暴露）。
-
 ### Claude CLI 会话文件定位
 
 Claude CLI 子进程以 Session 的项目目录为 cwd；`--add-dir` 只授予额外目录访问权限，不改变会话文件的项目归属。会话列表和导入按 `CLAUDE_CONFIG_DIR`、环境中的 `HOME/.claude`、进程用户目录查找 JSONL；额外扫描 `/home`、`/Users` 下其他用户的 `~/.claude` 由配置项 `claude_scan_user_homes` 显式开启（默认关闭，共享主机上无条件扫描会暴露其他 Unix 用户的会话，可经 Web 端口导入）。所有探测点统一 `except OSError` 兜底，不可读主目录（如 macOS `/Users/Guest`）只被跳过，不会让列表/导入整体报错。导入优先匹配请求的项目目录；兼容旧驱动写入其他项目目录的历史文件时，仅接受唯一会话 ID 命中，避免导错会话。
 
 ### 多 Session 并发运行时
 
-Orchestrator 维护 `session_id -> SessionRuntime(engine, task)` 注册表。每个 running
-session 拥有独立的 loop、停止/重试/auth-switch 事件和人工输入队列，因此启动、暂停、
-恢复、停止、Reviewer 放行及 subagent 唤醒只影响目标 session。完成后的 runtime task 会被
-回收，Session 与事件元数据继续保留；shutdown 并发停止并等待所有 runtime。
-
-暂停和恢复保留 Session 的当前轮次。循环引擎为恢复后发出的查询分配下一轮编号；第 3 轮暂停后从第 4 轮继续，首轮开始前暂停则从第 1 轮发送初始提示。
-
-Session 创建与 runtime 激活构成原子生命周期：`pool.create` 会先写入 session 元数据，
-但后续配置快照、Reviewer 或 loop 初始化任一步失败（包括请求被取消）时，Orchestrator 必须
-停止已部分创建的 Reviewer/runtime、清除 overlay，并从 pool 与 events.db 回滚该 session。
-只有激活成功返回后，调用方才能把临时工作目录的清理责任移交给 session 删除链路。
+shutdown 并发停止并等待所有会话任务。新会话激活成功后，临时工作目录的清理由会话删除链路接管。
 
 Provider 池每个条目带全局唯一的 `custom_name` 显示名（随 `settings.conf` 条目持久化，
 `auth_state.json` 同步冗余）：保存整池时，留空条目在模型名未被任何自定义名占用的前提下
@@ -464,32 +638,9 @@ class RunRecord:
 
 > `subagent_start` / `subagent_progress` / `subagent_stop` 是 sub-agent 跟踪的三个事件（worker 派生的 subagent 经它们可观测）——按生命周期阶段拆成独立 event_type，消费者按类型订阅；`rate_limit_event` 是**driver 无关的归一化限流信号**——四路 driver（claude_cli 结构化 `rate_limit_info` / claude_sdk 异常文本正则 / opencode error dict `statusCode` / codex_cli 错误文本）各自把上游限流·鉴权错误翻译成统一的 `data.limit_signal`（`{kind, scope, reset_at, utilization, source}`）并 emit 该事件，`data.raw` 保留原生负载供观测；Codex 错误文本无结构化恢复字段，能识别 `resets at HH:MM` / `try again at HH:MM` 时解析为当日或次日时间，否则按 5 小时保守窗口回退。`LimitDetector` 单路径消费该事件触发 key 轮换，不再按事件类型 / error 是 str 还是 dict 分流。撞限流时 driver **同时** emit `ERROR`（可观测日志，前端 VirtualLog 照常渲染）+ `RATE_LIMIT`（控制信号），把「日志看到什么」与「触发轮换」解耦。`delete_session()` 会同时清这三张表（events / evaluations / loop_results + sessions + handoff_relations）。
 
-## 数据流（Start Session）
+## 事件推送
 
-```
-UI (click "Start Session")
-  │
-  ▼
-SessionAPI.start(project_dir)
-  │
-  ├─ generate_hook_config(project_dir) → <project_dir>/.claude/settings.json
-  ├─ write workspace.json            (records project_dir; no clear_all — events live in the daemon-level library)
-  ├─ orchestrator.start_session_with_config()
-  │   ├─ pool.create_and_run()
-  │   │   └─ _run_session()
-  │   │       └─ LoopEngine.run_loop(initial_prompt)
-  │   │           ├─ iter 1..N:
-  │   │           │   └─ session.query(prompt)
-  │   │           │       └─ driver.query(prompt)  (SDK or CLI subprocess)
-  │   │           │           └─ yields Event objects → event_store.store()
-  │   │           └─ evaluator → COMPLETED / MAX_ITERATIONS / BLOCKED / ERROR / MANUAL_STOP
-  │   └─ event_store.store(LOG_AUTO: "session_started")
-  │
-  ▼
-Events streamed to UI:
-  Web:      SSE event_stream() → EventAPI.get_since()
-  Headless: poll loop → EventAPI.get_since() → stdout JSON
-```
+Web 通过 SSE 推送查询事件，Headless 轮询 `EventAPI.get_since()` 后将事件写到 stdout。
 
 > **SSE 稳定性硬化**（能耗报告 §八）：`api/http/routes/sse_routes.py` 的 `event_stream` 在 `while` 循环内每个 yield 段（增量事件 / 会话 / 流水线 / 用量 / 配置 / auth / handoff / loop）独立 `try/except`，单段异常只 `continue` 跳下一轮、不杀整个连接；`event_store` 所有查询连接 `sqlite3.connect` 处统一 `PRAGMA busy_timeout=5000`，避免多生成器并发读时 WAL checkpoint 立即抛 `database is locked`。前端 `useSSE` 改模块级单例（全局只一条 EventSource，由 `App.vue` 根组件托管生命周期）+ 指数退避重连，根治「断开/重连 toast 死循环」与连接泄漏。服务端 shutdown（uvicorn reload 的 SIGTERM）用 sse-starlette 协作式 shutdown：`EventSourceResponse` 带 `shutdown_event` + `shutdown_grace_period=2`（须小于 uvicorn `timeout_graceful_shutdown=3`，`web` 与 `serve` 同值），生成器在 `while` 循环头检查 event、break 后发出 `server_reload` farewell 再退出——不能在 `CancelledError` 处理器里补发（任务组已取消，`send` 立即再次被取消，事件到不了浏览器）。
 

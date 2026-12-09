@@ -477,9 +477,9 @@ OpenCodeDriver.query (opencode.py:189)
   产出 [TOOL_USE, TOOL_RESULT, TOOL_CALL] 三个 Event, yield
         │
         ▼
-SingleLoopEngine._run_iteration (loop.py:362)
+SingleLoopEngine._run_session_query
   async for event in session.query(...):
-    bus.emit(event)          ← 内联于 _run_iteration; EventBus.emit:
+    bus.emit(event)          ← EventBus.emit:
          1. store_router.store (INSERT OR REPLACE; 入库 {cwd}/.workflow-controller/events.db, 单次)
          2. _run_interceptors (TOOL_USE 无拦截器 → None)
          3. _observer_queue.put
@@ -527,7 +527,7 @@ run 平面的事件不走 session 事件总线，写守护进程级单库里的 
 
 1. **EventBus 无 unsubscribe**：`observe`/`intercept` 只 append，无移除 API。插件卸载后回调留在列表里，但回调内部检查 `_orchestrator is None` 后早返回，不会崩溃。
 2. **观察者串行阻塞**：`_process_observers` 单 task，同 type 观察者按注册顺序串行 await，一个慢观察者会阻塞后续事件（含其他观察者的事件）。watchdog/breather 的 `on_event` 都是纯内存操作，不会慢；自定义插件需注意。拦截器通道 inline 阻塞调用方，但控制事件频率低、链短。
- 3. **入库路径**：`_run_iteration` 内联 `bus.emit`——而 `bus.emit` 内部第一步就是 `store_router.store`，且 bus 的 `store_router` 就是 loop 的 `event_router`（`orchestrator.py:110-111`），故 driver 事件单次入库。`SingleLoopEngine.bus` 为必填（非 `None`）——`None` 默认值与 `_store_event` 包装方法都是已移除的 per-session `LoopEngine` API 的死脚手架，已删。orchestrator 自发 / HookServer 路径只经 `bus.emit` 一次，同样不重复。> 历史上 `_store_event` 曾先 `event_router.store` 再 `bus.emit`，导致同 id 事件 `INSERT OR REPLACE` 写两次（幂等覆盖、轻微开销），已修正为单写。
+ 3. **入库路径**：`_run_session_query()` 调用 `bus.emit(event)`——而 `bus.emit` 内部第一步就是 `store_router.store`，且 bus 的 `store_router` 就是 loop 的 `event_router`（`orchestrator.py:110-111`），故 driver 事件单次入库。`SingleLoopEngine.bus` 为必填（非 `None`）——`None` 默认值与 `_store_event` 包装方法都是已移除的 per-session `LoopEngine` API 的死脚手架，已删。orchestrator 自发 / HookServer 路径只经 `bus.emit` 一次，同样不重复。> 历史上 `_store_event` 曾先 `event_router.store` 再 `bus.emit`，导致同 id 事件 `INSERT OR REPLACE` 写两次（幂等覆盖、轻微开销），已修正为单写。
 4. **events 表无 timestamp 索引**：`get_events_since_ts` 全表扫。大库可能慢。
 5. **progress 不规律**：opencode 按 block 边界写 part，subagent 思考期间无 progress。不能依赖 progress 做心跳，超时检测需在 stop 时兜底或用定时器。
 6. **工具事件曾不对齐**（见 §1.3）：三路 driver（`claude_sdk._sdk_to_events` / `claude_cli._parse_assistant` / `opencode._parse_tool`）已按 §1.3.2 统一产出 `TOOL_USE` + `TOOL_RESULT` + `TOOL_CALL` 三个独立事件，data shape 见 §1.3.1（`TOOL_RESULT.data.tool_name` 必填，三路均从配对的 `TOOL_USE.name` / opencode 的 `part.tool` 回填）。§1.3.4 peel 已落地：SDK/CLI 的 `ASSISTANT_MESSAGE.content` 剥离 `tool_use`/`tool_result` 块，只保留 `text`/`thinking`，与 opencode 同形；消费方（`feedback_evaluator._build_event_summary` / `question_payload.extract_questions`）已迁到读独立 `TOOL_USE` 事件。`RESULT` 事件已重命名为 `STEP_FINISH`（值 `step_finish`，旧 `"result"` 字符串读侧仍兼容映射）。**仍待补**：`HookServer._handle_post_tool_use` 的 `TOOL_RESULT.data` 仍混 `source`/原始 payload（需收敛为 §1.3.1 shape；`hook_type` 已移除）；`session_api` 重放路径仍缺 `TOOL_CALL`；`HookServer._handle_pre_tool_use` 的 `TOOL_USE` 时序在前（§1.3.3 控制事件迁移未落地，过渡期保留为已知偏差）；opencode 的 `ASSISTANT_MESSAGE` 无 `thinking` 块（stream 未捕获）。

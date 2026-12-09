@@ -112,24 +112,11 @@ breather 实现 `on_iteration_boundary`：上下文超阈值 → 发起 handoff 
 
 reviewer 的内部机制（裸 HTTP / 固定请求形状 / 与 runtime 解耦）见 [架构文档](../ARCHITECTURE.md)。
 
-### 3.1 evaluator 在 staged 场景的位置（三者优先级链）
+### 3.1 evaluator 在 staged 场景的位置
 
-Workflow Controller 的 loop 在每个 iteration 末尾有一条**判定优先级链**（`loop.py:run_loop`，worker 自然 EOF 之后），evaluator 排在**最后**:
+通用轮次判定顺序见[一轮结束后决定下一步](../ARCHITECTURE.md#一轮结束后决定下一步)。
 
-| 顺序 | 环节 | 短路 evaluator? |
-|---|---|---|
-| ① | **iteration_gate**（`on_iteration_boundary`，driver-agnostic） | `block` → 进下一轮，跳过下面全部 |
-| ② | stop_event / WAITING_RETRY / manual mode | manual 跳过 |
-| ③ | **reviewer_let_exit**（auto 模式 reviewer 判完成） | COMPLETED，跳过 evaluator |
-| ④ | **evaluator**（`evaluator.evaluate`） | — 它自己 |
-
-**staged 场景下 evaluator 几乎从不被触及**——① 和 ③ 把它短路了。worker 每轮做一个阶段、停下 → ① 算 `k = completed_prefix`：`k==0` / 跳步 → `block`（短路 ④）；`0<k<总` → defer 给 boundary reviewer per-stage → 仍 `block`（短路 ④）；全过 → 置 `stages_complete` → ③ `let_exit` → COMPLETED（短路 ④）。
-
-所以 staged-pipeline 的完成语义由**门禁（结构）+ reviewer（语义）**接管，evaluator 退居后备——只在门禁和 reviewer 都放行的边界情况、或最终 `max_iterations` 硬封顶时间接起作用。
-
-**为什么这样设计**：evaluator 是扁平的「这一轮完没完」判定（一个 `is_complete` bool），**它不懂阶段**；staged 的完成语义是「分阶段、每阶段都得过语义审」——evaluator 的模型表达不了。所以完成判定责任从 evaluator 转移到门禁+reviewer，否则一个 `PassThroughEvaluator`（`is_complete=False`）会让 loop 只在 `max_iterations` 停，把 reviewer 的判定整个吞掉（见 `loop.py` reviewer_let_exit 分支注释）。
-
-**反过来，通用 loop（无 stages）里 evaluator 是主裁判**：① 返回 None（无 staged plugin block）、③ 不触发（无 stages_complete），完成判定落到 ④ evaluator（passthrough / feedback / always_complete / max_iteration 四种）。这正是 evaluator 的本职——staged 场景只是被 plugin 接管了。
+阶段门禁返回 `block` 后，本轮跳过 evaluator，反馈进入下一轮提示。阶段全部通过时，Orchestrator 消费 `stages_complete` 并调用 `mark_reviewer_let_exit()`，由循环完成收尾。阶段完成由门禁的结构检查和 Reviewer 的语义审查共同判定。
 
 ## 4. `staged_pipeline` 门禁执行器 plugin
 
@@ -187,9 +174,9 @@ stages 非空时，算 `k = completed_prefix(stages, cwd)`，按阶段状态决�
 ```
 worker subprocess (iter N) ── 写阶段产物、停下、EOF ──┐
                                                       ▼
-LoopEngine._run_iteration (worker EOF 后)
+SingleLoopEngine._run_iteration (worker EOF 后)
   │
-  └─► gate = orchestrator._run_iteration_boundary_gates(session, N)
+  └─► gate = orchestrator._run_iteration_boundary_gates(session_id, session, N)
         │
         ├─► 每个 plugin: await on_iteration_boundary(session)
         │     └─► StagedPipelinePlugin: k = completed_prefix(stages, cwd)
@@ -206,9 +193,9 @@ LoopEngine._run_iteration (worker EOF 后)
              │    └─ emit gate_pass + emit reviewer verdict → return block(feedback)
              └─ stages_complete → mark_reviewer_let_exit → return None (→ COMPLETED)
   │
-  ├─ gate == None  → 正常往下 (stop_event / WAITING_RETRY / manual / let_exit / evaluator)
-  ├─ gate.stop     → LOG_LOOP, MANUAL_STOP, 结束
-  └─ gate.block    → _pending_gate_feedback=feedback; LOG_LOOP("continue")
+  ├─ gate == None  → 回到通用轮次判定
+  ├─ gate.stop     → 关闭循环并记录 LOG_LOOP
+  └─ gate.block    → 未达轮次上限时保存门禁反馈并记录 LOG_LOOP("continue")
                        │
                        ▼
           下一轮 iter N+1: fresh worker subprocess --resume native_session_id
