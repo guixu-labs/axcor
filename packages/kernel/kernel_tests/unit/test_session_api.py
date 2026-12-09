@@ -31,7 +31,9 @@ from workflow_controller.api.session_api import (
     WorkflowSessionOperationError,
 )
 from workflow_controller.config.settings import AppConfig, SessionConfig, SessionReviewerConfig
+from workflow_controller.core.reviewer import ReviewerInterceptor
 from workflow_controller.core.runs import RunKind
+from workflow_controller.session.events import Event
 from workflow_controller.session.manager import SessionPool
 from workflow_controller.session.session import Session, SessionState
 
@@ -191,6 +193,53 @@ async def test_send_during_human_wait_injects_without_restarting_runtime() -> No
     inject.assert_awaited_once_with("s1", "继续方案 A")
     pause.assert_not_awaited()
     resume.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_send_during_gate_question_wait_answers_gate_without_restarting_runtime() -> None:
+    """gate_question 等人工答复期间查询不计为活动：只注入消息，答复回到门禁。"""
+    session = Session(config=SessionConfig(name="worker", role="worker"))
+    session.state = SessionState.RUNNING
+    session.start_active()  # 查询进行中，随后停在门禁上等人
+    host = MagicMock()
+    host.get_reviewer_mode.return_value = "manual"
+    host.get_session.return_value = session
+    interceptor = ReviewerInterceptor(host, MagicMock(), MagicMock())
+    event = Event.create(
+        session_id=session.id,
+        iteration=1,
+        event_type="gate_question",
+        data={"tool_input": {}},
+    )
+
+    async def inject(_sid: str, text: str) -> None:
+        await session.inject_prompt(text)
+
+    pause = AsyncMock()
+    resume = AsyncMock()
+    orch = SimpleNamespace(
+        affiliation=SimpleNamespace(resolve=lambda _sid: None),
+        pool=SimpleNamespace(get=lambda _sid: session),
+        has_running_runtime=lambda _sid: True,
+        pause_session=pause,
+        inject_prompt=inject,
+        resume_session=resume,
+    )
+    answering = asyncio.create_task(getattr(interceptor, "_on_gate_question")(event))
+    try:
+        await asyncio.sleep(0)  # 让拦截器跑到等待人工答复处
+        assert session.is_query_active is False
+
+        assert await SessionAPI(orch).send_message(session.id, "继续方案 A") is False
+        answered = await asyncio.wait_for(answering, timeout=5)
+    finally:
+        answering.cancel()
+
+    pause.assert_not_awaited()
+    resume.assert_not_awaited()
+    assert answered.action == "block"
+    assert answered.feedback == "继续方案 A"
+    assert session.is_query_active is True
 
 
 def test_list_claude_sessions_discovers_other_user_home(tmp_path, monkeypatch):

@@ -454,7 +454,10 @@ class ReviewerInterceptor:
                 workflow_controller_session_id[:12],
             )
             return InterceptResult(action="block", feedback="")
+        # 等人工答复期间查询不在干活：暂停计时，send 才不会把它当作活动查询打断。
+        session_obj.settle_active()
         human_input = await session_obj.await_manual_prompt()
+        session_obj.start_active()
         return InterceptResult(action="block", feedback=human_input)
 
     async def _on_iteration_boundary(

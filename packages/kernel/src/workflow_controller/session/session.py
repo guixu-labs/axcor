@@ -345,12 +345,12 @@ class Session:
 
     # ── 运行时长记账（超时预算按实际运行计，暂停不消耗）─────────────
     def start_active(self) -> None:
-        """进入运行段（loop 每轮 query 前调用；幂等）。"""
+        """进入运行段（loop 每轮 query 前、gate_question 拿到人工答复后调用；幂等）。"""
         if self._active_since is None:
             self._active_since = time.monotonic()
 
     def settle_active(self) -> None:
-        """结算当前运行段到累计值（query 结束/暂停/停止时调用；幂等）。"""
+        """结算当前运行段到累计值（query 结束/暂停/停止、gate_question 等人工答复前调用；幂等）。"""
         if self._active_since is not None:
             self.active_seconds += time.monotonic() - self._active_since
             self._active_since = None
