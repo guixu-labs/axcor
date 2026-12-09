@@ -1091,7 +1091,12 @@ class SessionAPI:
             raise ValueError(f"session not found: {session_id}")
         async with session.manual_prompt_guard():
             was_running = session.is_query_active
-            if was_running or self._orch.has_running_runtime(session_id):
+            # 运行中但没有活动查询的循环可能在等人工输入，只注入、不重启；
+            # 只有已暂停会话挂着的 task 才是排空超时留下的残留。
+            leftover_runtime = session.state.value == "idle" and self._orch.has_running_runtime(
+                session_id
+            )
+            if was_running or leftover_runtime:
                 drained = await self._orch.pause_session(session_id)
                 if not drained:
                     raise RuntimeError(

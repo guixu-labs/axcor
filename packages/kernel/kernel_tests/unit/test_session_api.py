@@ -163,6 +163,36 @@ async def test_send_re_drains_leftover_runtime_task_after_timeout() -> None:
     resume.assert_not_awaited()
 
 
+@pytest.mark.asyncio
+async def test_send_during_human_wait_injects_without_restarting_runtime() -> None:
+    """会话运行中但没有查询在执行（循环在等人工输入）：只注入，不暂停也不恢复。"""
+
+    @asynccontextmanager
+    async def guard():
+        yield
+
+    session = SimpleNamespace(
+        state=SimpleNamespace(value="running"),
+        is_query_active=False,
+        manual_prompt_guard=guard,
+    )
+    inject = AsyncMock()
+    pause = AsyncMock()
+    resume = AsyncMock()
+    orch = SimpleNamespace(
+        affiliation=SimpleNamespace(resolve=lambda _sid: None),
+        pool=SimpleNamespace(get=lambda _sid: session),
+        has_running_runtime=lambda _sid: True,
+        pause_session=pause,
+        inject_prompt=inject,
+        resume_session=resume,
+    )
+    assert await SessionAPI(orch).send_message("s1", "继续方案 A") is False
+    inject.assert_awaited_once_with("s1", "继续方案 A")
+    pause.assert_not_awaited()
+    resume.assert_not_awaited()
+
+
 def test_list_claude_sessions_discovers_other_user_home(tmp_path, monkeypatch):
     monkeypatch.setattr(
         "workflow_controller.transcript.sources._USER_HOME_ROOTS", (tmp_path / "users",)
