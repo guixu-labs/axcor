@@ -107,9 +107,9 @@ def is_nl_question(text: str, markers: Sequence[str] | None = None) -> bool:
 
 
 def _stop_feedback_needs_queue(session: Session) -> bool:
-    """驱动不在当前这一轮内响应 Stop 的 block 时，反馈才需要写入反馈队列供下一轮使用。"""
+    """驱动声明 worker 不在当前这一轮内继续时，反馈才写入反馈队列供下一轮使用；没有运行中的查询时不写入。"""
     driver = session.driver
-    return driver is None or not driver.continues_turn_on_stop_block
+    return driver is not None and not driver.continues_turn_on_stop_block
 
 
 class ReviewerHost(Protocol):

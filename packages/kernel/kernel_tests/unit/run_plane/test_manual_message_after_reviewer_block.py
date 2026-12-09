@@ -16,7 +16,7 @@
 
 reviewer 判 ``block_with_feedback`` 时，反馈作为 block 原因交还驱动。驱动声明 worker 会在当前这一轮内继续时
 （``Driver.continues_turn_on_stop_block`` 为真），反馈已经送达，不再写入反馈队列；否则经 ``inject_feedback()``
-写入反馈队列，由下一轮 prompt 送达。两类用例分别守住这两种行为。
+写入反馈队列，由下一轮 prompt 送达。没有运行中的查询时（例如会话停止后审查才完成），反馈不写入反馈队列。
 """
 
 from __future__ import annotations
@@ -75,13 +75,18 @@ class _ScriptedWorker(Driver):
 
     is_running = False
 
-    def __init__(self, *, continues_turn_on_stop_block: bool) -> None:
+    def __init__(
+        self, *, continues_turn_on_stop_block: bool, run_until_stopped: bool = False
+    ) -> None:
         super().__init__()
         self.continues_turn_on_stop_block = continues_turn_on_stop_block
+        self.run_until_stopped = run_until_stopped
         self.prompts: list[str] = []
+        self._end = asyncio.Event()
 
     async def stop(self) -> None:
-        """替身无需停止。"""
+        """结束持续运行中的查询。"""
+        self._end.set()
 
     async def query(
         self,
@@ -100,7 +105,9 @@ class _ScriptedWorker(Driver):
             data={"session_id": "native-session"},
         )
         yield _assistant_message(session_id, _WORKER_REPORT)
-        while hooks is not None and hooks.on_stop is not None:
+        if self.run_until_stopped:
+            await self._end.wait()
+        while hooks is not None and hooks.on_stop is not None and not self.run_until_stopped:
             decision = await hooks.on_stop(
                 hooks.session_id,
                 {"last_assistant_message": _WORKER_REPORT, "background_tasks": []},
@@ -209,3 +216,43 @@ async def test_reviewer_feedback_reaches_next_turn_when_worker_does_not_continue
 
         assert worker.prompts == [_INITIAL_PROMPT, _REVIEWER_FEEDBACK]
         assert await session.poll_manual_prompt() is None
+
+
+async def test_stop_review_finishing_after_session_stop_leaves_no_feedback(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    """会话停止后才完成的 Stop 审查，不应再往反馈队列里写入反馈。"""
+    worker = _ScriptedWorker(continues_turn_on_stop_block=True, run_until_stopped=True)
+    monkeypatch.setattr(Session, "_create_driver_for_query", lambda self, iteration: worker)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def decide_stop(self: ReviewerService, context: str) -> HookDecision:
+        """等测试放行后才给出判定，模拟耗时较长的审查。"""
+        entered.set()
+        await release.wait()
+        return _BLOCK
+
+    monkeypatch.setattr(ReviewerService, "decide_stop", decide_stop)
+    async with _started_orchestrator(tmp_path) as orchestrator:
+        session = await _start_worker_session(orchestrator, tmp_path, LoopConfig())
+        deadline = time.monotonic() + _RUNTIME_TIMEOUT_SECONDS
+        while session.driver is None:
+            if time.monotonic() >= deadline:
+                raise TimeoutError("worker query did not start")
+            await asyncio.sleep(0.01)
+        # Hook Server 的请求处理任务独立于循环任务，这里照此在单独的任务里发起 Stop 审查
+        review = asyncio.create_task(
+            getattr(orchestrator, "_decide_stop")(
+                session.id, _WORKER_REPORT, block_key="cli-uuid-1"
+            )
+        )
+        await asyncio.wait_for(entered.wait(), _RUNTIME_TIMEOUT_SECONDS)
+
+        await orchestrator.stop_session(session.id)
+        assert session.driver is None
+        release.set()
+        await asyncio.wait_for(review, _RUNTIME_TIMEOUT_SECONDS)
+
+        assert await session.poll_feedback_prompt() is None
