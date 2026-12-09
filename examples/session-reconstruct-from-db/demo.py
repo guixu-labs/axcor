@@ -213,6 +213,7 @@ async def _run_phase1(app, cannbot_db: Path, project_dir: Path):
         {
             "db_path": str(cannbot_db),
             "target_cwd": str(project_dir),
+            "confirm": True,
         },
     )
     recon_sid = imp.get("session_id", "")

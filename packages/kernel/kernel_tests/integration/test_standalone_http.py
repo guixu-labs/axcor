@@ -89,22 +89,26 @@ def _serve(project: Path, port: int, hook_port: int) -> Iterator[subprocess.Pope
                 try:
                     process.wait(timeout=15)
                 except subprocess.TimeoutExpired:
+                    # 只强杀不重新抛出，避免掩盖 yield 体内最初的测试失败。
                     process.kill()
-                    raise
 
 
 def _wait_sse(lines: Iterator[str], event: str, run_id: str | None = None) -> None:
-    """等待命名 SSE 消息，Run 事件按归属筛选。"""
+    """等待命名 SSE 消息，Run 事件按归属筛选；静默超时统一转为断言。"""
     deadline = time.monotonic() + 10
     event_name = ""
-    for line in lines:
-        assert time.monotonic() < deadline, f"未收到 SSE {event}"
-        if line.startswith("event: "):
-            event_name = line.removeprefix("event: ")
-        if not line.startswith("data: ") or event_name != event:
-            continue
-        if run_id is None or json.loads(line.removeprefix("data: ")).get("run_id") == run_id:
-            return
+    try:
+        for line in lines:
+            assert time.monotonic() < deadline, f"未收到 SSE {event}"
+            if line.startswith("event: "):
+                event_name = line.removeprefix("event: ")
+            if not line.startswith("data: ") or event_name != event:
+                continue
+            if run_id is None or json.loads(line.removeprefix("data: ")).get("run_id") == run_id:
+                return
+    except httpx.ReadTimeout:
+        # 流静默（无新行）时读超时先于 deadline 断言触发，转成同一诊断断言。
+        raise AssertionError(f"未收到 SSE {event}（流静默超时）") from None
     raise AssertionError(f"SSE 在 {event} 前断开")
 
 

@@ -576,14 +576,13 @@ def _verify_phase3(facts: _Phase3Facts) -> bool:
         tb.get("ok") is True
         and tb.get("resume_native_session_id")  # seed 预制 session + resume
         and fork is not None
-        and fork_bt
-        == {
-            "origin_session_id": origin_sid,
-            "origin_checkpoint_id": cp3.checkpoint_id,
-            "forked_at": fork_bt["forked_at"],
-            "fork_root": fork_bt["fork_root"],
-            "fork_cwd": fork_bt["fork_cwd"],
-        }
+        # birth_traceback 含 origin_cwd / origin_name 等扩展键，只核对溯源所需子集。
+        and fork_bt is not None
+        and fork_bt.get("origin_session_id") == origin_sid
+        and fork_bt.get("origin_checkpoint_id") == cp3.checkpoint_id
+        and fork_bt.get("forked_at")
+        and fork_bt.get("fork_root")
+        and fork_bt.get("fork_cwd")
         and fork.native_session_id == tb.get("resume_native_session_id")  # sdk id = 预制 session
         and getattr(fork, "_resume_next", False) is True  # 首轮 --resume
         and _is_continue  # 透明续跑信号
