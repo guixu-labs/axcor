@@ -424,7 +424,7 @@ class RunRecord:
 | 树运行时 | `core/workspace/tree_runtime.py`、`recovery.py` | 每 run 一棵树的装配入口；崩溃后按盘上树配置与记录表重建 |
 | 闸门 | `core/workspace/gate.py` | 单作用域写入静止状态机 |
 
-**接线**：graph 驱动纯决策——节点出生先发 `PrepareScopeWorkspace`，建区回执到达才派 session / process（cwd 与 `WORK_DIR`、`WORKSPACE_DIR` 指向节点工作区）；executor 完成发 `CommitScopeTerminal`（落 `terminal` 检查点）后 verifier 才启动；验收通过进 `awaiting_integration`，`IntegrateScope` 回执才落 `passed`。RunCoordinator 是唯一执行者：首个工作区动作到达时惰性建树（`tree_id = run_id`，根作用域 `<run_id>-root`），动作经树执行，结果与失败一律通知回投；驱动的编排状态引用对核心不透明。检查点落账固定「编排状态版本先持久化 → 闸门内文件提交 → 检查点行 → 发布」。
+**接线**：graph 驱动纯决策——节点出生先发 `PrepareScopeWorkspace`，建区回执到达才派 session / process（cwd 与 `WORK_DIR`、`WORKSPACE_DIR` 指向节点工作区，提示词头部的 `$WORK_DIR` 与模板里的 `{{WORK_DIR}}` 取同一值）；executor 完成发 `CommitScopeTerminal`（落 `terminal` 检查点）后 verifier 才启动；验收通过进 `awaiting_integration`，`IntegrateScope` 回执才落 `passed`。RunCoordinator 是唯一执行者：首个工作区动作到达时惰性建树（`tree_id = run_id`，根作用域 `<run_id>-root`），动作经树执行，结果与失败一律通知回投；驱动的编排状态引用对核心不透明。检查点落账固定「编排状态版本先持久化 → 闸门内文件提交 → 检查点行 → 发布」。
 
 **集成与冲突**：节点集成只把 `merge` 路径的 diff 应用到集成线，`writer_local` 路径留在作用域分支与检查点里。冲突判定两档（`conflict_policy`）：`git_merge`（默认）三方合并干净即放行；`strict` 路径集重叠即拒绝。冲突发 run 键事件 `fault.workspace_conflict`；节点声明的 `writes` 在 `claims.enforce` 开启时做建区预检（拒绝发 `workspace.claim_rejected`）；闸门未能静止发 `fault.scope_quiesce_failed`。
 

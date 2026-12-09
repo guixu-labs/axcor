@@ -67,13 +67,15 @@ if TYPE_CHECKING:
 _RUN = RunRecord(run_id="r1", program_ref="/tmp/wf.yaml", format="graph-yaml@1")
 
 
-def build_driver(tmp_path: Path, nodes: list[dict], **cfg: object) -> GraphDriver:
-    """从节点清单构造驱动（yaml 落盘后经翻译器走生产构造路径）。"""
+def build_driver(
+    tmp_path: Path, nodes: list[dict], *, variables: dict[str, str] | None = None, **cfg: object
+) -> GraphDriver:
+    """从节点清单构造驱动（yaml 落盘后经翻译器走生产构造路径）；variables 为外部变量表。"""
     cfg.setdefault("workflow", "wf")
     cfg.setdefault("max_parallel", 2)
     yaml_path = tmp_path / "wf.yaml"
     yaml_path.write_text(yaml.safe_dump({**cfg, "nodes": nodes}), encoding="utf-8")
-    program = translator.translate_program(yaml_path, {}, None)
+    program = translator.translate_program(yaml_path, variables, None)
     state = GraphState(
         graph_id="g1",
         workflow=program.workflow,

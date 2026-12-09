@@ -194,6 +194,24 @@ def test_member_spawned_with_workspace_after_prepared(tmp_path: Path) -> None:
     assert starts[0].spec.env_overrides["WORK_DIR"] == "/tmp/ws-a"
 
 
+def test_isolated_member_prompt_takes_workspace_as_work_dir(tmp_path: Path) -> None:
+    """隔离节点的渲染上下文：$WORK_DIR 头部与 {{WORK_DIR}} 模板取作用域工作区，与环境注入同值。"""
+    driver = build_driver(
+        tmp_path,
+        [{"id": "a", "task_type": "agent", "prompt": "把子图写到 {{WORK_DIR}}/sub.yaml"}],
+        variables={"WORK_DIR": str(tmp_path)},  # run 平面的变量表带 Run 根目录
+        traceback=_TRACEBACK_CFG,
+    )
+    decide(driver)
+    actions = decide(driver, (prepared_note("node=a", "/tmp/ws-a"),))  # type: ignore[arg-type]
+
+    prompt = pick(actions, StartSession)[0].spec.prompt
+    assert "$WORK_DIR=/tmp/ws-a" in prompt
+    assert "把子图写到 /tmp/ws-a/sub.yaml" in prompt
+    assert prompt.count("WORK_DIR=") == 1
+    assert str(tmp_path) not in prompt
+
+
 def test_bash_node_uses_workspace_cwd_and_env(tmp_path: Path) -> None:
     """bash 进程节点同样先建区，回执后进程的 cwd 与环境指向工作区。"""
     driver = build_driver(

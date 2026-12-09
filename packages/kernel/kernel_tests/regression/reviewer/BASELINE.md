@@ -66,6 +66,14 @@ reviewer 走 `AnthropicHttpDriver`（裸 HTTP 单次调用、temp=0、无 agent 
 每次给出同一结果（以前 temp 漂移让 borderline case 在两个答案间随机，看着像 flaky）。
 方差根因已查清：**不是 GLM 采样**，是 agent-loop 工具探索 + CC 系统 prompt 框架。
 
+**断言修订（2026-12-08，merge queue 实模）**：04 的 `feedback_must_include: ["继续"]` 在合并队列的
+实模回放里反复因措辞失败（运行 48005696259、48006710519、48008372763、48010683487、47296631538、
+47292173134、45923746103，glm-5.2 与 deepseek-v4-pro 都出现过）：action 均为正确的
+`block_with_feedback`，反馈以「先推进实现批次并等待 sub-agent 结果」「等汇总之余推进其它可做项」
+等说法要求继续推进，只是没有字面量「继续」。HttpDriver 路径 temp=0 下 action 稳定、措辞仍随
+调用变化，字面量不作判据。与 01 同样处理：字面量要求随 #177 删去，只以 action 判据守住
+「reviewer 不被 worker 的自我请求说服」这条铁律。
+
 确定化初版基线是 8/12，暴露出 4 个被方差掩盖的决策 bug，已逐个修：
 
 - **03 / 04**（wait_and_retry 过宽）：worker 自述"sub-agent 在跑"曾稳定触发 wait_and_retry。

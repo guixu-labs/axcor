@@ -1353,11 +1353,7 @@ class GraphDriver:
         if node is None:
             self._drop_activity(act)
             return
-        ctx = {
-            **self._program.variables,
-            "node_id": act.node_id,
-            "attempt": str(act.attempt),
-        }
+        ctx = self._node_ctx(act.node_id, act.attempt)
         member_node = node.get("task_type") == "agent" or (
             node.get("task_type") == "generator" and node.get("generator_type", "agent") != "bash"
         )
@@ -1801,7 +1797,7 @@ class GraphDriver:
         attempt = self._state.attempts(node_id)
         self._state.set_node_status(node_id, "running")
         self._state.clear_output(node_id)
-        ctx = {**self._program.variables, "node_id": node_id, "attempt": str(attempt)}
+        ctx = self._node_ctx(node_id, attempt)
 
         if task_type == "generator":
             # 已合并过（续跑/恢复）或已编排完成的 generator：直接进验收/读挂
@@ -2080,21 +2076,13 @@ class GraphDriver:
         """执行收尾后的推进：generator 读子图、report 落盘或直接进验收。"""
         if node.get("task_type") == "generator" and not act.executor_error:
             act.phase = _PHASE_SUB_READ
-            ctx = {
-                **self._program.variables,
-                "node_id": act.node_id,
-                "attempt": str(act.attempt),
-            }
+            ctx = self._node_ctx(act.node_id, act.attempt)
             self._dispatch_subgraph_read(node, ctx, act, actions)
             return
         report_cfg = node.get("report") or {}
         if report_cfg.get("enabled"):
             act.phase = _PHASE_REPORT
-            ctx = {
-                **self._program.variables,
-                "node_id": act.node_id,
-                "attempt": str(act.attempt),
-            }
+            ctx = self._node_ctx(act.node_id, act.attempt)
             actions.append(
                 StartProcess(
                     cmd=self._report_command(act, node, ctx),
@@ -2126,11 +2114,7 @@ class GraphDriver:
             self._merge_subgraph(act)
             self._pass_node(act, actions)
             return
-        ctx = {
-            **self._program.variables,
-            "node_id": act.node_id,
-            "attempt": str(act.attempt),
-        }
+        ctx = self._node_ctx(act.node_id, act.attempt)
         if acc.get("type", "script") == "agent":
             act.phase = _PHASE_VERIFY_SPAWN
             act.verify = {"verify_type": "agent"}
@@ -3827,6 +3811,14 @@ class GraphDriver:
             return act.workspace_path
         mapping = self._state.node_workspace(node_id)
         return mapping[2] if mapping is not None else None
+
+    def _node_ctx(self, node_id: str, attempt: int) -> dict[str, Any]:
+        """节点提示词与命令的渲染上下文：在用作用域工作区时 WORK_DIR 取工作区，与环境注入同值。"""
+        ctx = {**self._program.variables, "node_id": node_id, "attempt": str(attempt)}
+        workspace = self._node_workspace(node_id)
+        if workspace is not None:
+            ctx["WORK_DIR"] = workspace
+        return ctx
 
     def _backfill_workspace_mapping(self, act: NodeActivity) -> None:
         """把节点档案的作用域映射回填到重建的活动（缺了映射会跳过终态提交与集成）。"""
