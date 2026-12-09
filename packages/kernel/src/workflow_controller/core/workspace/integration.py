@@ -30,7 +30,6 @@ git 子进程的环境、公共参数与启停取自私有仓模块（``reposito
 from __future__ import annotations
 
 import re
-import subprocess
 import uuid
 from dataclasses import dataclass
 from enum import StrEnum
@@ -130,10 +129,32 @@ class IntegrationCoordinator:
         *,
         conflict_policy: ConflictPolicy = ConflictPolicy.GIT_MERGE,
     ) -> None:
-        """绑定私有仓与冲突档位，并核验 git 版本满足三方合并写法。"""
+        """绑定私有仓与冲突档位；git 版本核验延后到首次 git 调用前（见 require_git_version）。"""
         self._repository = repository
         self._conflict_policy = conflict_policy
-        self._require_merge_tree_capable_git()
+        self._git_version_verified = False
+
+    async def require_git_version(self) -> None:
+        """核验 git 版本满足三方合并写法，每个实例只探测一次；不满足即抛错。
+
+        本协调器的 git 入口在每次调用前经过这里；建树入口另在动盘之前显式
+        调用，旧 git 不至于先留下半建成的树。
+        """
+        if self._git_version_verified:
+            return
+        try:
+            out = (await run_git(["--version"])).decode("utf-8", "replace")
+        except WorkspaceRepositoryError as exc:
+            raise IntegrationCoordinatorError(str(exc)) from exc
+        matched = _VERSION_PATTERN.search(out)
+        if matched is None:
+            raise IntegrationCoordinatorError(f"无法解析 git 版本输出：{out.strip()}")
+        version = (int(matched.group(1)), int(matched.group(2)))
+        if version < MERGE_TREE_MIN_GIT_VERSION:
+            raise IntegrationCoordinatorError(
+                f"git 版本过低，无法使用三方合并写法：{version} < {MERGE_TREE_MIN_GIT_VERSION}"
+            )
+        self._git_version_verified = True
 
     async def integrate_writer(
         self,
@@ -377,26 +398,6 @@ class IntegrationCoordinator:
         """释放作用域工作区：移除工作树与登记元数据，分支保留。"""
         await self._run_repo_git(["worktree", "remove", "--force", str(workspace_path)])
 
-    def _require_merge_tree_capable_git(self) -> None:
-        """版本探测：低于三方合并写法要求的 git 直接拒绝使用。"""
-        try:
-            out = subprocess.run(
-                ["git", "--version"],
-                capture_output=True,
-                text=True,
-                check=True,
-            ).stdout
-        except (OSError, subprocess.CalledProcessError) as exc:
-            raise IntegrationCoordinatorError("git 不可用") from exc
-        matched = _VERSION_PATTERN.search(out)
-        if matched is None:
-            raise IntegrationCoordinatorError(f"无法解析 git 版本输出：{out.strip()}")
-        version = (int(matched.group(1)), int(matched.group(2)))
-        if version < MERGE_TREE_MIN_GIT_VERSION:
-            raise IntegrationCoordinatorError(
-                f"git 版本过低，无法使用三方合并写法：{version} < {MERGE_TREE_MIN_GIT_VERSION}"
-            )
-
     async def _build_restricted_commit(
         self, *, base_commit: str, head: str, merge_pathspecs: Sequence[str], message: str
     ) -> str:
@@ -510,6 +511,7 @@ class IntegrationCoordinator:
         cwd: Path | None = None,
     ) -> asyncio.subprocess.Process:
         """按分离环境约定启动 git 子进程；git 缺失转集成错误。"""
+        await self.require_git_version()
         try:
             return await start_git(
                 args, git_dir=git_dir, work_tree=work_tree, index_file=index_file, cwd=cwd
@@ -528,6 +530,7 @@ class IntegrationCoordinator:
         input_bytes: bytes | None = None,
     ) -> bytes:
         """执行 git 子进程：成功返回 stdout 字节，失败转集成错误。"""
+        await self.require_git_version()
         try:
             return await run_git(
                 args,

@@ -19,11 +19,13 @@
 全部落账完成才收尾。操作号全链路透传并内嵌进提交信息；恢复时按实测头
 四分支判定——未生效可重试或放弃、已写只补账、判据核验通过补记新头、
 其余一律停止并报告分叉，绝不自动回退。git 的读写都在出口模块完成，本
-模块只做记账与判定；操作账为单写者设计（协调器是唯一执行手），不加锁。
+模块只做记账与判定；操作账为单写者设计（协调器是唯一执行手），记账
+不加锁；既有操作账在首次访问时于工作线程加载，加载按实例单飞。
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 from dataclasses import dataclass, replace
@@ -121,10 +123,11 @@ class SagaOplog:
     """三阶段操作日志：JSON 文件持久化，重启后加载继续恢复判定。"""
 
     def __init__(self, tree_dir: Path) -> None:
-        """绑定仓树目录并加载既有操作账；文件缺失视为空记录集。"""
+        """绑定仓树目录；既有操作账延后到首次访问时加载（见 _load_on_demand），构造不读盘。"""
         self._path = Path(tree_dir) / OPLOG_FILENAME
         self._operations: dict[str, SagaOperation] = {}
-        self._load()
+        self._loaded = False
+        self._load_lock = asyncio.Lock()
 
     async def begin(
         self,
@@ -137,6 +140,7 @@ class SagaOplog:
         metadata: Mapping[str, object] | None = None,
     ) -> SagaOperation:
         """登记操作意图：同操作号重复登记幂等，参数不一致按冲突拒绝。"""
+        await self._load_on_demand()
         self._require_text(client_op_id, "client_op_id")
         self._require_text(op_kind, "op_kind")
         self._require_text(expected_old_head, "expected_old_head")
@@ -184,6 +188,7 @@ class SagaOplog:
 
     async def record_new_head(self, client_op_id: str, actual_new_head: str) -> SagaOperation:
         """git 提交成功后立即记实际新头（先于一切落账）；同值重记幂等。"""
+        await self._load_on_demand()
         operation = self._require_operation(client_op_id)
         self._require_text(actual_new_head, "actual_new_head")
         if operation.phase is OperationPhase.GIT_WRITTEN:
@@ -204,6 +209,7 @@ class SagaOplog:
         重复收尾按阶段跳跃拒绝；崩溃后调用方的重放经 begin 幂等取回
         原行，不经此入口。
         """
+        await self._load_on_demand()
         operation = self._require_operation(client_op_id)
         if operation.phase is not OperationPhase.GIT_WRITTEN:
             raise OplogError(f"未记新头不可收尾：{client_op_id}（{operation.phase.value}）")
@@ -217,6 +223,7 @@ class SagaOplog:
 
     async def abandon(self, client_op_id: str) -> SagaOperation:
         """放弃未生效操作：仅意图阶段（实测头仍为预期旧头）可放弃。"""
+        await self._load_on_demand()
         operation = self._require_operation(client_op_id)
         if operation.phase is not OperationPhase.PREPARED:
             raise OplogError(f"已生效操作不可放弃：{client_op_id}（{operation.phase.value}）")
@@ -224,10 +231,12 @@ class SagaOplog:
 
     async def get(self, client_op_id: str) -> SagaOperation | None:
         """查询操作；不存在返回 None。"""
+        await self._load_on_demand()
         return self._operations.get(client_op_id)
 
     async def pending_operations(self) -> list[SagaOperation]:
         """列出未收尾操作（意图或已写阶段），建账序。"""
+        await self._load_on_demand()
         return [
             operation
             for operation in self._operations.values()
@@ -242,6 +251,7 @@ class SagaOplog:
         read_commit: Callable[[str], Awaitable[CommitFacts | None]],
     ) -> RecoveryDecision:
         """按实测头四分支判定恢复动作；判据核验通过时补记新头继续落账。"""
+        await self._load_on_demand()
         operation = self._require_operation(client_op_id)
         self._require_text(current_head, "current_head")
         if operation.phase not in (OperationPhase.PREPARED, OperationPhase.GIT_WRITTEN):
@@ -323,11 +333,21 @@ class SagaOplog:
             os.fsync(file.fileno())
         temp_path.replace(self._path)
 
-    def _load(self) -> None:
-        """加载既有操作账。"""
-        if not self._path.is_file():
+    async def _load_on_demand(self) -> None:
+        """首次访问时在工作线程加载既有操作账，按实例单飞；文件缺失视为空记录集。"""
+        if self._loaded:
             return
+        async with self._load_lock:
+            if not self._loaded:
+                self._operations = await asyncio.to_thread(self._load)
+                self._loaded = True
+
+    def _load(self) -> dict[str, SagaOperation]:
+        """读出既有操作账。"""
+        if not self._path.is_file():
+            return {}
         payload = json.loads(self._path.read_text(encoding="utf-8"))
+        operations: dict[str, SagaOperation] = {}
         for item in payload["operations"]:
             operation = SagaOperation(
                 client_op_id=item["client_op_id"],
@@ -342,7 +362,8 @@ class SagaOplog:
                 created_at=item["created_at"],
                 updated_at=item["updated_at"],
             )
-            self._operations[operation.client_op_id] = operation
+            operations[operation.client_op_id] = operation
+        return operations
 
     @staticmethod
     def _serialize(operation: SagaOperation) -> dict[str, object]:

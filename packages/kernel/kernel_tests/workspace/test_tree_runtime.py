@@ -12,11 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""树运行时装配测试：全新建树清同根旧代记录行。"""
+"""树运行时装配测试：全新建树清同根旧代记录行；git 版本不满足时在动盘前拒绝。"""
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
+
+import pytest
 
 from workflow_controller.core.checkpoints import (
     BarrierQuality,
@@ -25,12 +27,13 @@ from workflow_controller.core.checkpoints import (
     ScopeCheckpoint,
 )
 from workflow_controller.core.runs import RunStore
+from workflow_controller.core.workspace.integration import IntegrationCoordinatorError
 from workflow_controller.core.workspace.scope_ledger import ScopeLedgerStore
 from workflow_controller.core.workspace.scope_tree import ScopeKind, ScopeState, ScopeTree
 from workflow_controller.core.workspace.tree_runtime import WorkspaceTreeRuntime
 from workflow_controller.plugin.workspace import WorkspaceTreeConfig
 
-from ._support import make_user_root
+from ._support import fake_git_version, make_user_root
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -116,3 +119,21 @@ async def test_fresh_tree_clears_stale_rows_of_previous_generation(tmp_path: Pat
         _NEIGHBOUR_ROOT_ID,
         "node-b",
     ]
+
+
+async def test_old_git_rejects_tree_before_anything_is_written(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """git 版本不满足三方合并写法：建树在动盘之前被拒，不留树配置与私有仓。"""
+    fake_git_version(tmp_path / "bin", monkeypatch, version="2.37.9")
+    root = tmp_path / "root"
+    root.mkdir()
+    make_user_root(root)
+    runtime = WorkspaceTreeRuntime(
+        WorkspaceTreeConfig(root_dir=str(root)), "run-1", CheckpointStore(tmp_path / "events.db")
+    )
+
+    with pytest.raises(IntegrationCoordinatorError, match="git 版本过低"):
+        await runtime.initialize()
+
+    assert not runtime.repository.tree_dir.exists()

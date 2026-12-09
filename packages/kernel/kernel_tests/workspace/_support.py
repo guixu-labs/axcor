@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 from dataclasses import replace
@@ -41,6 +42,8 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
     from pathlib import Path
 
+    import pytest
+
     from workflow_controller.core.workspace.actions import (
         ScopeAbandoned,
         ScopeIntegrated,
@@ -62,6 +65,22 @@ def run_git(args: Sequence[str], cwd: Path, *, env: dict[str, str] | None = None
     )
     assert proc.returncode == 0, proc.stderr
     return proc.stdout
+
+
+def fake_git_version(fake_dir: Path, monkeypatch: pytest.MonkeyPatch, version: str) -> Path:
+    """把假 git 放到 PATH 最前：任何子命令都成功并输出同一行版本；返回按序记录所调用子命令的文件。"""
+    fake_dir.mkdir(exist_ok=True)
+    log = fake_dir / "git-calls.log"
+    (fake_dir / "git").write_text(
+        f"#!/bin/sh\n"
+        f'while [ "$1" = "-c" ]; do shift 2; done\n'
+        f'echo "$1" >> "{log}"\n'
+        f'echo "git version {version}"\n',
+        encoding="utf-8",
+    )
+    (fake_dir / "git").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{fake_dir}{os.pathsep}{os.environ['PATH']}")
+    return log
 
 
 def make_user_root(root: Path) -> None:

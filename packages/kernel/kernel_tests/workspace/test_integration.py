@@ -27,6 +27,7 @@ from workflow_controller.core.workspace.integration import (
     ConflictPolicy,
     IntegrationConflict,
     IntegrationCoordinator,
+    IntegrationCoordinatorError,
     IntegrationSuccess,
     WorkspaceTarget,
 )
@@ -36,7 +37,7 @@ from workflow_controller.core.workspace.repository import (
     WorkspaceRepository,
 )
 
-from ._support import make_user_root, run_git
+from ._support import fake_git_version, make_user_root, run_git
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -458,3 +459,33 @@ async def test_git_merge_policy_judges_by_mergeability(tmp_path: Path, pair: _Ev
         assert isinstance(outcome, IntegrationConflict), f"真冲突事件对被误放行：{outcome!r}"
         primary = pair.merge_conflict_path or pair.overlap_path
         assert primary in outcome.conflict_paths
+
+
+async def test_git_below_merge_tree_minimum_is_rejected_before_first_git_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """git 版本低于三方合并写法要求：首次 git 调用即拒绝，不落到任何 git 子命令。"""
+    log = fake_git_version(tmp_path / "bin", monkeypatch, version="2.37.9")
+    coordinator = IntegrationCoordinator(WorkspaceRepository(tmp_path / "root", "run-1"))
+
+    with pytest.raises(IntegrationCoordinatorError, match="git 版本过低"):
+        await coordinator.changed_paths("a", "b", ("*",))
+
+    assert log.read_text(encoding="utf-8").splitlines() == ["--version"]
+
+
+async def test_git_version_is_probed_once_before_first_git_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """版本探测在首次 git 调用前发生，每个协调器只做一次。"""
+    log = fake_git_version(tmp_path / "bin", monkeypatch, version="2.45.0")
+    coordinator = IntegrationCoordinator(WorkspaceRepository(tmp_path / "root", "run-1"))
+
+    assert await coordinator.is_ancestor("a", "b")
+    assert await coordinator.commit_exists("a")
+
+    assert log.read_text(encoding="utf-8").splitlines() == [
+        "--version",
+        "merge-base",
+        "rev-parse",
+    ]

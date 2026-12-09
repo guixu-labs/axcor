@@ -410,12 +410,12 @@ class RunRecord:
 | 协议类型 | `plugin/workspace.py` | 建区 / 终态提交 / 集成 / 废弃 / 集成线回退动作与对应通知（数据类，JSON 可序列化） |
 | 作用域记录 | `core/workspace/scope_tree.py`、`scope_ledger.py` | 作用域树内存记录与 `scopes` 表读写：状态、两层代次、工作区引用、双基线 |
 | 工作区编排 | `core/workspace/manager.py` | worktree 生命周期、物化、闸门内提交、集成、废弃、回收 |
-| 集成协调 | `core/workspace/integration.py` | 串行集成、按路径构造集成树、两档冲突检测、集成线回退与换序重放；git 调用经 `repository.py` 的子进程封装并把失败转成 `IntegrationCoordinatorError` |
+| 集成协调 | `core/workspace/integration.py` | 串行集成、按路径构造集成树、两档冲突检测、集成线回退与换序重放；git 调用经 `repository.py` 的子进程封装并把失败转成 `IntegrationCoordinatorError`，git 版本在首次 git 调用前异步探测（每实例一次） |
 | 私有仓 | `core/workspace/repository.py` | 私有仓布局、基线导入、分支与 worktree 操作；git 子进程公共封装的唯一所在（`start_git` / `run_git`：环境、公共参数、启动与收尾），它与 `integration.py` 是仅有的两个 git 子进程出口 |
 | 路径策略 | `core/workspace/manifest.py`、`claims.py` | 集成策略 × 回滚策略两维清单；claims 登记与相交判定 |
-| 操作日志 | `core/workspace/oplog.py` | 三阶段 saga：意图先行、git 写后记新头、落账收尾；崩溃后三态核对，分叉即停 |
+| 操作日志 | `core/workspace/oplog.py` | 三阶段 saga：意图先行、git 写后记新头、落账收尾；崩溃后三态核对，分叉即停；既有操作账在首次访问时于工作线程加载 |
 | 检查点 | `core/checkpoints.py` | `scope_checkpoints` 表读写（`scope_start` / `terminal`） |
-| 树运行时 | `core/workspace/tree_runtime.py`、`recovery.py` | 每 run 一棵树的装配入口；崩溃后按盘上树配置与记录表重建 |
+| 树运行时 | `core/workspace/tree_runtime.py`、`recovery.py` | 每 run 一棵树的装配入口（构造只装配对象、不做 I/O，`initialize()` 先探测 git 版本）；崩溃后按盘上树配置与记录表重建 |
 | 闸门 | `core/workspace/gate.py` | 单作用域写入静止状态机 |
 
 **接线**：graph 驱动纯决策——节点出生先发 `PrepareScopeWorkspace`，建区回执到达才派 session / process（cwd 与 `WORK_DIR`、`WORKSPACE_DIR` 指向节点工作区）；executor 完成发 `CommitScopeTerminal`（落 `terminal` 检查点）后 verifier 才启动；验收通过进 `awaiting_integration`，`IntegrateScope` 回执才落 `passed`。RunCoordinator 是唯一执行者：首个工作区动作到达时惰性建树（`tree_id = run_id`，根作用域 `<run_id>-root`），动作经树执行，结果与失败一律通知回投；驱动的编排状态引用对核心不透明。检查点落账固定「编排状态版本先持久化 → 闸门内文件提交 → 检查点行 → 发布」。

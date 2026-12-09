@@ -161,7 +161,9 @@ class WorkspaceTreeRuntime:
     ) -> None:
         """按配置装配私有仓、清单、协调器、管理器与记录。
 
-        冲突档位词面校验失败即抛错（转失败通知），不静默取默认。
+        构造只装配对象、不做 I/O：git 版本在 initialize() 开头探测，操作账
+        在首次访问时加载。冲突档位词面校验失败即抛错（转失败通知），不
+        静默取默认。
         """
         repository = WorkspaceRepository(Path(config.root_dir), tree_id=tree_id)
         self.repository = repository
@@ -195,7 +197,11 @@ class WorkspaceTreeRuntime:
         self.ledger.close()
 
     async def initialize(self) -> None:
-        """建立根作用域并持久化树配置；私有仓已存在时先核对配置一致再深度恢复。"""
+        """建立根作用域并持久化树配置；私有仓已存在时先核对配置一致再深度恢复。
+
+        git 版本探测先于任何落盘：旧 git 不得留下半建成的树。
+        """
+        await self.integration.require_git_version()
         if self.repository.repo_dir.exists():
             # 恢复路径的配置须与建树时落盘值一致：动作携带的新配置
             # 不得静默改用另一份清单解释既有私有仓与集成线
