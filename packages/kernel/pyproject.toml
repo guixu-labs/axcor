@@ -18,7 +18,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "workflow-controller-kernel"
-version = "1.0.1"
+version = "1.1.0"
 description = "Workflow Controller 内核：headless runner、Run 记账、事件账本、预算与门禁强制、插件 SDK"
 requires-python = ">=3.12"
 license = "MIT"
