@@ -73,6 +73,9 @@ _SCOPE_KEY_SAFE_CHARS = frozenset(string.ascii_letters + string.digits + "_-")
 # 每次 checkout 传入的路径数上限，避免超长命令行
 _CHECKOUT_PATH_CHUNK = 200
 
+# 基线含 gitlink 时错误里最多点名的路径数
+_GITLINK_REPORT_LIMIT = 10
+
 # 私有仓统一提交身份（经环境变量注入，不落任何全局配置）
 _GIT_IDENTITY_ENV = {
     "GIT_AUTHOR_NAME": "workflow-controller-workspace",
@@ -130,6 +133,17 @@ class WorkspaceRepositoryError(RuntimeError):
     def __init__(self, message: str, *, returncode: int | None = None) -> None:
         super().__init__(message)
         self.returncode = returncode
+
+
+def _gitlink_rejection(gitlinks: Sequence[str]) -> str:
+    """基线含 gitlink 时的拒绝理由：点名路径，并说明可行的处置。"""
+    listed = ", ".join(gitlinks[:_GITLINK_REPORT_LIMIT])
+    if len(gitlinks) > _GITLINK_REPORT_LIMIT:
+        listed += f" …（共 {len(gitlinks)} 处）"
+    return (
+        "基线含嵌套 git 仓或子模块（gitlink），其内容在作用域工作区里只是空目录，"
+        f"拒绝建树：{listed}。请移除嵌套仓的 .git、将其移出根目录，或不开启工作区隔离"
+    )
 
 
 async def start_git(
@@ -238,7 +252,7 @@ class WorkspaceRepository:
         return f"{_SCOPE_BRANCH_PREFIX}{_escape_scope_key(scope_key)}"
 
     async def import_baseline(self, *, writer_local_pathspecs: Sequence[str]) -> RootRefs:
-        """导入基线并建立根双引用；私有仓已存在或 git 缺席时拒绝。"""
+        """导入基线并建立根双引用；私有仓已存在、git 缺失或基线含 gitlink 时拒绝。"""
         if shutil.which("git") is None:
             raise WorkspaceRepositoryError("git 不可用")
         if self.repo_dir.exists():
@@ -248,6 +262,11 @@ class WorkspaceRepository:
         self.repo_dir.mkdir(parents=True)
         await self._init_bare_repo()
         await self._add_root_worktree_state()
+        gitlinks = await self._list_gitlinks()
+        if gitlinks:
+            # 校验失败不留半成品私有仓：同 run 的重试须再次走到本检查，而不是落到恢复路径
+            await asyncio.to_thread(shutil.rmtree, self.repo_dir, ignore_errors=True)
+            raise WorkspaceRepositoryError(_gitlink_rejection(gitlinks))
         staging_dir = await asyncio.to_thread(self._stage_inner_git_mirror)
         try:
             if staging_dir is not None:
@@ -358,6 +377,15 @@ class WorkspaceRepository:
         shutil.rmtree(staging_dir, ignore_errors=True)
         shutil.copytree(user_git_dir, staging_dir / INNER_GIT_RESERVED_PATH, symlinks=True)
         return staging_dir
+
+    async def _list_gitlinks(self) -> list[str]:
+        """索引里成为 gitlink 的路径（嵌套 git 仓 / 子模块在基线里只是空目录引用）。"""
+        out = await self._run_repo_git(
+            ["ls-files", "--stage", "-z"], work_tree=self.root_dir, cwd=self.root_dir
+        )
+        return [
+            record.partition("\t")[2] for record in out.split("\0") if record.startswith("160000 ")
+        ]
 
     async def _add_staged_mirror(self, staging_dir: Path) -> None:
         """独立趟把保留路径镜像加进索引（不受主趟排除约束）。"""

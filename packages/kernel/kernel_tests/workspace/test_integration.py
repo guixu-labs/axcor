@@ -139,15 +139,9 @@ async def test_disjoint_paths_from_parallel_writers_both_integrated(tmp_path: Pa
 
 
 async def test_commit_pending_state_with_only_untracked_nested_repo_files(tmp_path: Path) -> None:
-    """嵌套仓未跟踪文件保持原样，外层仅在索引有差异时提交。"""
+    """运行期新出现的嵌套仓落为 gitlink；此后其未跟踪文件保持原样，外层仅在索引有差异时提交。"""
     root = tmp_path / "root"
     root.mkdir()
-    nested = root / "nested"
-    nested.mkdir()
-    run_git(["init", "--quiet"], nested)
-    (nested / "source.txt").write_text("nested baseline\n", encoding="utf-8")
-    run_git(["add", "source.txt"], nested)
-    run_git(["commit", "--quiet", "-m", "nested baseline"], nested)
     repository = WorkspaceRepository(root, "run-1")
     manifest = WorkspaceManifest()
     refs = await repository.import_baseline(
@@ -157,6 +151,18 @@ async def test_commit_pending_state_with_only_untracked_nested_repo_files(tmp_pa
     target = WorkspaceTarget(path=root, separated_env=True)
     excludes = manifest.git_line_commit_exclude_specs()
 
+    # 基线拒绝嵌套仓；运行期在根检出里新出现的嵌套仓经一次状态提交落为 gitlink
+    nested = root / "nested"
+    nested.mkdir()
+    run_git(["init", "--quiet"], nested)
+    (nested / "source.txt").write_text("nested baseline\n", encoding="utf-8")
+    run_git(["add", "source.txt"], nested)
+    run_git(["commit", "--quiet", "-m", "nested baseline"], nested)
+    linked_head = await coordinator.commit_pending_state(
+        target, exclude_pathspecs=excludes, message="nested repo appears"
+    )
+    assert linked_head != refs.integration_head
+
     # 嵌套仓里的未跟踪文件让外层 status 报脏，暂存却什么都不产生
     scratch = nested / "scratch.txt"
     scratch.write_text("keep this file\n", encoding="utf-8")
@@ -165,15 +171,15 @@ async def test_commit_pending_state_with_only_untracked_nested_repo_files(tmp_pa
     head = await coordinator.commit_pending_state(
         target, exclude_pathspecs=excludes, message="only nested dirt"
     )
-    assert head == refs.integration_head
+    assert head == linked_head
     assert scratch.read_text(encoding="utf-8") == "keep this file\n"
 
     (root / "result.txt").write_text("new result\n", encoding="utf-8")
     head = await coordinator.commit_pending_state(
         target, exclude_pathspecs=excludes, message="real change"
     )
-    assert head != refs.integration_head
-    assert await coordinator.changed_paths(refs.integration_head, head, ()) == ["result.txt"]
+    assert head != linked_head
+    assert await coordinator.changed_paths(linked_head, head, ()) == ["result.txt"]
 
 
 async def test_git_merge_policy_auto_merges_disjoint_hunks_of_same_file(tmp_path: Path) -> None:

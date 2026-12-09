@@ -281,6 +281,35 @@ async def test_import_baseline_twice_fails_fast(tmp_path: Path) -> None:
         await repository.import_baseline(writer_local_pathspecs=[])
 
 
+async def test_import_baseline_rejects_nested_git_repository(tmp_path: Path) -> None:
+    """嵌套 git 仓在基线里只能是 gitlink（作用域工作区里是空目录）：导入即拒绝、不留私有仓，移除后可重试。"""
+    root = tmp_path / "root"
+    root.mkdir()
+    _make_user_workspace(root)
+    nested = root / "vendor" / "lib"
+    nested.mkdir(parents=True)
+    _run_git(["init", "--quiet"], nested)
+    _run_git(["config", "user.email", "user@example.com"], nested)
+    _run_git(["config", "user.name", "nested"], nested)
+    (nested / "lib.txt").write_text("lib\n", encoding="utf-8")
+    _run_git(["add", "."], nested)
+    _run_git(["commit", "--quiet", "--message", "nested"], nested)
+    repository = WorkspaceRepository(root, "run-1")
+
+    with pytest.raises(WorkspaceRepositoryError, match="vendor/lib"):
+        await repository.import_baseline(writer_local_pathspecs=WRITER_LOCAL_PATHSPECS)
+
+    assert not repository.repo_dir.exists()
+
+    shutil.rmtree(nested / ".git")
+    refs = await repository.import_baseline(writer_local_pathspecs=WRITER_LOCAL_PATHSPECS)
+
+    seed_paths = _run_git(
+        ["ls-tree", "-r", "--name-only", refs.seed_checkpoint], repository.repo_dir
+    ).splitlines()
+    assert "vendor/lib/lib.txt" in seed_paths
+
+
 async def test_resolve_ref_missing_returns_none_but_corruption_raises(
     tmp_path: Path,
 ) -> None:
