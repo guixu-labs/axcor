@@ -106,6 +106,12 @@ def is_nl_question(text: str, markers: Sequence[str] | None = None) -> bool:
     return bool(stripped and stripped[-1] in "?？")
 
 
+def _stop_feedback_needs_queue(session: Session) -> bool:
+    """驱动不在当前这一轮内响应 Stop 的 block 时，反馈才需要写入反馈队列供下一轮使用。"""
+    driver = session.driver
+    return driver is None or not driver.continues_turn_on_stop_block
+
+
 class ReviewerHost(Protocol):
     """Narrow live seam the reviewer interceptor reads from its host
     (the orchestrator). All members are read at call time so runtime
@@ -557,7 +563,11 @@ class ReviewerInterceptor:
         self._host.bump_stop_block_count(block_key)
 
         session_obj = self._host.get_session(mig_session_id)
-        if session_obj is not None and decision.feedback:
+        if (
+            session_obj is not None
+            and decision.feedback
+            and _stop_feedback_needs_queue(session_obj)
+        ):
             await session_obj.inject_feedback(decision.feedback)
             logger.info(
                 "stop_hook: injected reviewer feedback for %s (len=%d)",
@@ -604,7 +614,11 @@ class ReviewerInterceptor:
         if decision.action == "block_with_feedback":
             self._host.bump_stop_block_count(block_key)
             session_obj = self._host.get_session(mig_session_id)
-            if session_obj is not None and decision.feedback:
+            if (
+                session_obj is not None
+                and decision.feedback
+                and _stop_feedback_needs_queue(session_obj)
+            ):
                 await session_obj.inject_feedback(decision.feedback)
             return {"decision": "block", "reason": decision.feedback}
         return None

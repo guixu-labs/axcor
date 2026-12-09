@@ -122,6 +122,7 @@ async def test_regular_review_runs_without_in_flight() -> None:
 
 async def test_question_feedback_does_not_release_manual_prompt_wait() -> None:
     interceptor, host, _ = _stop_interceptor(in_flight=False)
+    host.get_session.return_value.driver.continues_turn_on_stop_block = False
     host.get_session.return_value.inject_feedback = AsyncMock()
     host.get_session.return_value.inject_prompt = AsyncMock()
     host.reviewer_for.return_value.decide_nl_question = AsyncMock(

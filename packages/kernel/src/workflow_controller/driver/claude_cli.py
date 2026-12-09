@@ -80,6 +80,7 @@ class ClaudeCLIDriver(CLIDriverBase):
     """Runs Claude via the `claude` CLI binary (subprocess)."""
 
     evaluation_default_model = "claude-sonnet-4-6"
+    continues_turn_on_stop_block = True
 
     def __init__(
         self,

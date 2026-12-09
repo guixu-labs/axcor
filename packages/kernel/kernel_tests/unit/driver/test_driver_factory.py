@@ -135,3 +135,14 @@ def test_provider_probe_ignored_for_other_runtimes():
     ]:
         d = factory.create_driver(runtime, for_provider_probe=True)
         assert isinstance(d, driver_cls)
+
+
+@pytest.mark.parametrize(
+    ("runtime", "continues"),
+    [("claude_sdk", True), ("claude_cli", True), ("codex_cli", True), ("opencode", False)],
+)
+def test_driver_declares_whether_worker_continues_after_stop_block(
+    runtime: str, continues: bool
+) -> None:
+    """验证驱动如实声明 worker 是否在 Stop 被 block 后于当前轮内继续。"""
+    assert factory.create_driver(runtime).continues_turn_on_stop_block is continues

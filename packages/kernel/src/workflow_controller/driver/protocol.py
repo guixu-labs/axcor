@@ -64,6 +64,10 @@ class Driver(ABC):
     evaluation_default_model: str = ""
     provider_env_builder = DEFAULT_PROVIDER_ENV_BUILDER
 
+    #: Stop 判 block 时 worker 是否在当前这一轮内继续。丢弃 Stop 返回值的运行时保持 False，
+    #: reviewer 的反馈改由下一轮 prompt 送达。
+    continues_turn_on_stop_block: bool = False
+
     _supports_subscription_binding = False
 
     def __init__(self, *, permission_mode: str = "bypassPermissions") -> None:
