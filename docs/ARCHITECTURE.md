@@ -286,7 +286,7 @@ sequenceDiagram
     L->>L: 返回 run()，重新检查循环状态
 ```
 
-人工停等只由用户输入队列唤醒。框架反馈进入独立队列，供下一轮组装提示词时消费。人工停等和轮内重试也可被引擎停止或认证切换打断。Reviewer 进入重试等待时，由 `schedule_retry()` 同步设置 `WAITING_RETRY` 状态与 `loop_hold`。阶段产物校验和审查见[阶段门禁设计](specs/stage-gating.md)。
+人工停等只由用户输入队列唤醒。框架反馈进入独立队列，供下一轮组装提示词时消费。人工停等和轮内重试也可被引擎停止或认证切换打断。Reviewer 进入重试等待时，由 `schedule_retry()` 同步设置 `WAITING_RETRY` 状态与 `loop_hold`（两者同置同清）：loop 的等待分支按 `loop_hold` 进入 600 秒可中断退避，`SubagentTracker` 按 `state` 在处理中任务归零时精确唤醒，窗口结束自动唤醒回 `RUNNING`。阶段产物校验和审查见[阶段门禁设计](specs/stage-gating.md)。
 
 ### 暂停、恢复与停止
 
@@ -346,6 +346,10 @@ sequenceDiagram
     end
 ```
 
+恢复保留 Session 的当前轮次：循环引擎为恢复后发出的查询分配下一轮编号，第 3 轮暂停后从第 4 轮继续，首轮开始前暂停则从第 1 轮发送初始提示。
+
+> **终态映射**：`LoopStatus`（`COMPLETED` / `MAX_ITERATIONS` / `BLOCKED` / `ERROR` / `MANUAL_STOP`）映射到 `SessionState` 时，**`MAX_ITERATIONS` 也坍缩为 `COMPLETED`** —— 真实终止原因看 `final_loop_status` 字段（SessionInfo 已暴露）。
+
 ### OpenCode 文件归因失败收尾
 
 独立 OpenCode 文件归因插件在 `tool.execute.before` 建立同步 capture 窗口，并同时订阅
@@ -375,7 +379,7 @@ sequenceDiagram
 
   调用链：worker 结束时触发 Stop（Claude SDK 走进程内回调；Claude CLI 与 Codex CLI 经 Hook Server 的 `/hooks/stop`，Codex 先由本地命令转发）→ `_decide_stop` 发出 `stop_requested` → `ReviewerInterceptor._on_stop` 取得 reviewer 的 `block_with_feedback` 判定 → 反馈作为 block 原因返回给驱动。reviewer 给出判定时读取 `Session.driver` 上的该属性：为假时经 `inject_feedback()` 把反馈写入反馈队列，由下一轮 prompt 送达；为真时不再写入，因为 worker 在当前这一轮已经收到。这项读取只发生在每次 Stop 判定期间，此时 `Session.driver` 是本轮查询安装的驱动；启动和恢复阶段不做这项检查。
 
-  反馈队列的写入方中，与 Stop 反馈有关的是 reviewer（仅上述为假的情形），其余写入方见「人工与反馈输入分离」；读取方是每轮开始时的 `poll_feedback_prompt`。需要覆盖的转换：同一轮内连续 block 后放行（反馈队列里不留下 reviewer 反馈，之后不带用户输入恢复会话时不会重放旧反馈）；运行时丢弃 Stop 结果后进入下一轮（反馈恰好送达一次且不残留）；长跑结束后发送用户消息（用户消息照常送达）。回归用例见 `packages/kernel/kernel_tests/unit/run_plane/test_manual_message_after_reviewer_block.py`。
+  反馈队列的写入方中，与 Stop 反馈有关的是 reviewer（仅上述为假的情形），其余写入方与读取方（每轮开始时的 `poll_feedback_prompt`）见[一轮结束后决定下一步](#一轮结束后决定下一步)的人工停等与反馈队列说明。需要覆盖的转换：同一轮内连续 block 后放行（反馈队列里不留下 reviewer 反馈，之后不带用户输入恢复会话时不会重放旧反馈）；运行时丢弃 Stop 结果后进入下一轮（反馈恰好送达一次且不残留）；长跑结束后发送用户消息（用户消息照常送达）。回归用例见 `packages/kernel/kernel_tests/unit/run_plane/test_manual_message_after_reviewer_block.py`。
 - **恢复与超时**：崩溃遗留的 running 会话恢复成 idle/user_pause，保留 SDK 会话身份供 Run 驱动复用；Graph 成员显式 `timeout <= 0` 表示不挂超时定时器，未配置则沿用 7200 秒默认值。复用成员时由 GraphDriver 在 RestartSession 动作中提交当前模型配置，RunHost 在续跑前应用。若恢复时发现成员已自然结束，GraphDriver 请求 Run 平面回放该成员的持久结局，再据此推进执行或验收，不重建验收 session。通用 resume 状态机测试不得触发 OpenCode 宿主 DB 兜底，应预置 SDK/native session ID 或显式隔离恢复入口；OpenCode 恢复启发式由专用测试守护。
 - **上下文管理**：插件以通用能力声明是否管理上下文窗口；Orchestrator 将布尔策略交给 driver，OpenCode driver 据此配置自动 compaction，核心不依赖插件名称。事件读连接按次关闭，SSE 的共享快照限定在单个 Web 应用实例内，事件回放与最近活动通过 SQL LIMIT 限量读取。
 

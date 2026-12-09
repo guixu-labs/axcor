@@ -116,7 +116,7 @@ reviewer 的内部机制（裸 HTTP / 固定请求形状 / 与 runtime 解耦）
 
 通用轮次判定顺序见[一轮结束后决定下一步](../ARCHITECTURE.md#一轮结束后决定下一步)。
 
-阶段门禁返回 `block` 后，本轮跳过 evaluator，反馈进入下一轮提示。阶段全部通过时，Orchestrator 消费 `stages_complete` 并调用 `mark_reviewer_let_exit()`，由循环完成收尾。阶段完成由门禁的结构检查和 Reviewer 的语义审查共同判定。
+阶段门禁返回 `block` 后，本轮跳过 evaluator，反馈进入下一轮提示。阶段全部通过时，auto 模式下 Orchestrator 消费 `stages_complete` 并调用 `mark_loop_let_exit()`（转发到引擎的 `mark_reviewer_let_exit()`），由循环完成收尾；manual 模式下完成判定权归人，不自动 mark。阶段完成由门禁的结构检查和 Reviewer 的语义审查共同判定。
 
 ## 4. `staged_pipeline` 门禁执行器 plugin
 
@@ -160,7 +160,7 @@ stages 非空时，算 `k = completed_prefix(stages, cwd)`，按阶段状态决�
 
 | 情况 | 动作 |
 |---|---|
-| **全过**（k==总） | 置 `session.stages_complete = True`、返回 `pass` → orchestrator boundary 闭包看到信号，`mark_reviewer_let_exit` → loop COMPLETED（auto/manual 均如此——结构门禁是客观的，无需人工判断，不等 manual prompt）。确定性完成，不依赖 evaluator 配置（避免 PassThrough 下 k==总 死循环）。 |
+| **全过**（k==总） | 置 `session.stages_complete = True`、返回 `pass` → orchestrator boundary 闭包看到信号，auto 模式下 `mark_loop_let_exit` → loop COMPLETED（manual 模式完成判定权归人，不 mark）。确定性完成，不依赖 evaluator 配置（避免 PassThrough 下 k==总 死循环）。 |
 | **跳步**（`detect_jump`：后置阶段产物已落盘而前置门禁未过） | `block` + 回注「先完成 `{current}`，你跳到了 `{later}`」。 |
 | **一个阶段都没过**（k==0） | `block` + 回注「先做 stage 0（产出 `{artifact}`），做完停下汇报」。 |
 | **某阶段刚完成、还没全过**（0<k<总） | 把 `{done: stages[k-1], next: stages[k], done_index: k-1}` 写到 `session.pending_stage_review`、**返回 `pass`**（defer）→ orchestrator 的 `_run_stage_review_at_boundary` 跑 per-stage reviewer 语义评判：approve → `block` 回注「做下一阶段」、reject → `block` 回注「重做该阶段」。见 §4.4。 |
