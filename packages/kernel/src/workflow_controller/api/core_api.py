@@ -155,6 +155,8 @@ async def boot(
     try:
         # 先恢复会话归属，再装配并恢复 Run。会话列表为空时，归属恢复不修改持久化记录。
         await orch.affiliation.recover_at_boot(orch.pool)
+        # 启动前清理进程环境残留的 git 定位变量，避免节点内层 git 误指向外部仓
+        RunCoordinator.purge_git_locator_env()
         # 驱动工厂聚合一次冻结注入：工厂集在插件装载后不可变，重名注册在此 raise
         coordinator = RunCoordinator(
             orchestrator=orch,

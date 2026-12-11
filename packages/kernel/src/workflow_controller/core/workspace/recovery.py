@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 from workflow_controller.core.checkpoints import CheckpointTrigger
+from workflow_controller.core.workspace.inner_git import INNER_BASELINE_REF, INNER_LINE_REF
 from workflow_controller.core.workspace.oplog import (
     OperationPhase,
     RecoveryAction,
@@ -101,8 +102,13 @@ async def rebuild_workspace_tree(
     checkpoints: CheckpointStore,
     oplog: SagaOplog,
     ledger: ScopeLedgerStore,
+    inner_git: bool = False,
 ) -> WorkspaceRecoveryReport:
-    """从记录表重建作用域记录，对操作日志与盘上事实核对；对不上账抛错（分叉即停）。"""
+    """从记录表重建作用域记录，对操作日志与盘上事实核对；对不上账抛错（分叉即停）。
+
+    inner_git 为真（内层 git 托管的树）时另核对：基线与内层线的快照在册、
+    活动作用域的外层索引在盘；已废弃作用域的工作区移除前先保住内层快照。
+    """
     report = WorkspaceRecoveryReport()
     head = await repository.resolve_ref(ROOT_INTEGRATION_REF)
     seed = await repository.resolve_ref(ROOT_SEED_REF)
@@ -110,6 +116,8 @@ async def rebuild_workspace_tree(
         raise WorkspaceRecoveryError(
             f"私有仓根双引用缺失（head={head}，seed={seed}），无法恢复工作区树"
         )
+    if inner_git:
+        await _verify_inner_snapshots(repository)
     rows = await ledger.list_for_tree()
     if not any(row.scope_kind is ScopeKind.ROOT for row in rows):
         raise WorkspaceRecoveryError(
@@ -141,11 +149,22 @@ async def rebuild_workspace_tree(
             continue
         path, branch = _workspace_location(record)
         if record.state in _LIVE_STATES:
-            await _verify_live_workspace(repository, record, path, branch)
+            await _verify_live_workspace(repository, record, path, branch, inner_git=inner_git)
         elif record.state in _RECLAIMED_STATES and path is not None and path.exists():
-            await integration.release_worktree(path)
+            if inner_git:
+                await manager.remove_workspace(record)
+            else:
+                await integration.release_worktree(path)
     await _restore_runtime_registries(manager, checkpoints, ledger.root_scope_id, settled, report)
     return report
+
+
+async def _verify_inner_snapshots(repository: WorkspaceRepository) -> None:
+    """内层 git 托管的恢复前提：基线快照与内层线快照都在，缺失即分叉。"""
+    if await repository.resolve_ref(INNER_BASELINE_REF) is None:
+        raise WorkspaceRecoveryError("内层 git 基线快照缺失：建树未完成或私有仓损坏，拒绝恢复")
+    if await repository.resolve_ref(INNER_LINE_REF) is None:
+        raise WorkspaceRecoveryError("内层线快照缺失：外层与内层对不上账，拒绝恢复")
 
 
 async def _verify_live_workspace(
@@ -153,12 +172,21 @@ async def _verify_live_workspace(
     record: ScopeRecord,
     path: Path | None,
     branch: str,
+    *,
+    inner_git: bool,
 ) -> None:
-    """活动与待集成作用域的盘上核验：工作区目录与分支必须在，不在即作用域损坏。"""
+    """活动与待集成作用域的盘上核验：工作区目录与分支必须在，不在即作用域损坏。
+
+    内层 git 托管下还要求外层作用域索引在盘（工作区自己的仓由节点自建，可以没有）。
+    """
     if path is None or not path.exists():
         where = path if path is not None else "记录行没有工作区引用"
         raise WorkspaceRecoveryError(
             f"作用域损坏：{record.scope_id}（{record.state.value}）的工作区目录不在盘上：{where}"
+        )
+    if inner_git and not repository.scope_index_file_for(path).is_file():
+        raise WorkspaceRecoveryError(
+            f"作用域损坏：{record.scope_id}（{record.state.value}）的外层作用域索引不在盘上：{path}"
         )
     if branch and await repository.resolve_ref(f"refs/heads/{branch}") is None:
         raise WorkspaceRecoveryError(
@@ -260,9 +288,13 @@ async def _reconcile_oplog(
             await oplog.abandon(operation.client_op_id)
             report.abandoned_op_ids.append(operation.client_op_id)
         elif decision.action is RecoveryAction.COMPLETE_LEDGER:
-            await _complete_ledger(manager, operation)
-            await oplog.commit(operation.client_op_id)
-            report.completed_op_ids.append(operation.client_op_id)
+            # 判据核验会给操作行补记新头：补账须按补记后的行，不能用核对前的快照
+            settled = await oplog.get(operation.client_op_id)
+            if settled is None:
+                raise WorkspaceRecoveryError(f"操作 {operation.client_op_id} 在核对后失踪")
+            await _complete_ledger(manager, settled)
+            await oplog.commit(settled.client_op_id)
+            report.completed_op_ids.append(settled.client_op_id)
         else:
             raise WorkspaceRecoveryError(
                 f"操作 {operation.client_op_id}（{operation.op_kind}）与引用 {ref} 对不上账："

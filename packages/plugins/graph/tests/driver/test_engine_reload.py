@@ -174,6 +174,25 @@ def test_reload_rejects_workspace_config_change_after_workspace_actions(
     assert prepares[0].config.conflict_policy == "git_merge"
 
 
+def test_reload_rejects_inner_git_change_after_workspace_actions(tmp_path: Path) -> None:
+    """已发过工作区动作的 run：新定义改动 inner_git 即拒绝（内层仓形态随树固定）。"""
+    driver = build_driver(tmp_path, [_bash("a", "echo old")], traceback={"enabled": True})
+    assert pick(decide(driver), PrepareScopeWorkspace)
+    _pause(driver)
+    program = _translate(
+        tmp_path,
+        "wf-new.yaml",
+        [_bash("a", "echo new")],
+        traceback={"enabled": True, "workspace": {"inner_git": "checkpointed"}},
+    )
+
+    with pytest.raises(ValueError, match="inner_git"):
+        driver.handle_op("reload_definition", _payload(program))
+
+    driver.on_control(ControlNotification(kind=ControlKind.RESUMED))
+    assert pick(decide(driver), PrepareScopeWorkspace)[0].config.inner_git == "off"
+
+
 def test_reload_takes_workspace_config_change_before_workspace_actions(
     tmp_path: Path,
 ) -> None:

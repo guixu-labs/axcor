@@ -12,7 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""树运行时装配测试：全新建树清同根旧代记录行；git 版本不满足时在动盘前拒绝。"""
+"""树运行时装配测试：全新建树清同根旧代记录行；git 版本不满足时在动盘前拒绝。
+
+内层 git 托管档另测：词面校验、前置校验先于落盘、托管目录的 .gitignore 与根检查点行。
+"""
 
 from __future__ import annotations
 
@@ -28,12 +31,13 @@ from workflow_controller.core.checkpoints import (
 )
 from workflow_controller.core.runs import RunStore
 from workflow_controller.core.workspace.integration import IntegrationCoordinatorError
+from workflow_controller.core.workspace.repository import WorkspaceRepositoryError
 from workflow_controller.core.workspace.scope_ledger import ScopeLedgerStore
 from workflow_controller.core.workspace.scope_tree import ScopeKind, ScopeState, ScopeTree
 from workflow_controller.core.workspace.tree_runtime import WorkspaceTreeRuntime
 from workflow_controller.plugin.workspace import WorkspaceTreeConfig
 
-from ._support import fake_git_version, make_user_root
+from ._support import fake_git_version, make_user_git_root, make_user_root, node_git
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -137,3 +141,80 @@ async def test_old_git_rejects_tree_before_anything_is_written(
         await runtime.initialize()
 
     assert not runtime.repository.tree_dir.exists()
+
+
+def _managed_config(root: Path) -> WorkspaceTreeConfig:
+    """内层 git 托管的树配置。"""
+    return WorkspaceTreeConfig(root_dir=str(root), inner_git="checkpointed")
+
+
+def test_invalid_inner_git_mode_fails_fast_at_construction(tmp_path: Path) -> None:
+    """inner_git 词面非法：树运行时构造即失败，不静默取默认。"""
+    root = tmp_path / "root"
+    root.mkdir()
+    make_user_root(root)
+
+    with pytest.raises(ValueError, match="inner_git"):
+        WorkspaceTreeRuntime(
+            WorkspaceTreeConfig(root_dir=str(root), inner_git="sometimes"),
+            "run-1",
+            CheckpointStore(tmp_path / "events.db"),
+        )
+
+
+@pytest.mark.parametrize(
+    ("shape", "reason"),
+    [("git-file", "linked worktree"), ("tracked-managed-path", "已跟踪")],
+)
+async def test_managed_tree_precheck_fails_before_anything_is_written(
+    tmp_path: Path, shape: str, reason: str
+) -> None:
+    """内层 git 托管的前置校验不满足：建树在动盘之前被拒，不留树配置与私有仓。"""
+    root = tmp_path / "root"
+    root.mkdir()
+    if shape == "git-file":
+        (root / ".git").write_text("gitdir: /somewhere\n", encoding="utf-8")
+    else:
+        make_user_git_root(root)
+        (root / ".workflow-controller").mkdir()
+        (root / ".workflow-controller" / "x.txt").write_text("hi\n", encoding="utf-8")
+        node_git(["add", "-f", ".workflow-controller/x.txt"], root)
+        node_git(["commit", "-qm", "track managed path"], root)
+    runtime = WorkspaceTreeRuntime(
+        _managed_config(root), "run-1", CheckpointStore(tmp_path / "events.db")
+    )
+
+    with pytest.raises(WorkspaceRepositoryError, match=reason):
+        await runtime.initialize()
+
+    assert not runtime.repository.tree_dir.exists()
+
+
+async def test_managed_tree_ignores_managed_dir_for_user_and_records_root_checkpoint(
+    tmp_path: Path,
+) -> None:
+    """内层 git 托管建树：托管目录对用户的 git add -A 不可见，根 scope_start 行带内层基线快照。"""
+    db_path = tmp_path / "events.db"
+    await RunStore(db_path).list_runs()
+    checkpoints = CheckpointStore(db_path)
+    root = tmp_path / "root"
+    root.mkdir()
+    make_user_git_root(root)
+    runtime = WorkspaceTreeRuntime(_managed_config(root), "run-1", checkpoints)
+
+    await runtime.initialize()
+
+    assert runtime.inner_git
+    assert (root / ".workflow-controller" / ".gitignore").read_text(encoding="utf-8") == "*\n"
+    node_git(["add", "-A"], root)  # 用户在根目录整目录暂存
+    assert node_git(["ls-files", ".workflow-controller"], root) == ""
+    assert "?? .workflow-controller/" not in node_git(["status", "--porcelain"], root)
+    [root_row] = [
+        row
+        for row in await checkpoints.list_for_tree(_ROOT_SCOPE_ID)
+        if row.scope_id == _ROOT_SCOPE_ID
+    ]
+    assert root_row.trigger is CheckpointTrigger.SCOPE_START
+    assert len(root_row.inner_git_commit or "") == 40
+    assert root_row.integration_commit == await runtime.manager.current_integration_head()
+    checkpoints.close()

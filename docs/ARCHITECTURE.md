@@ -584,7 +584,7 @@ class RunRecord:
 
 > graph 插件的可选能力，由工作流 yaml 顶层 `traceback.enabled` 开启；关闭时 run 平面与 graph 插件的行为不变。
 
-**模型**：开启后每个可能写文件的节点（agent 成员与 bash 节点同径）拥有独立 git worktree，全部住在一棵写者作用域树里——集成根（集成线，根检出就是 `$WORK_DIR`）→ 节点主写者作用域（executor 与 verifier 共用）。核心只认识作用域；节点、验收、回滚代与 DAG 语义留在 graph 插件，两者经 SDK 的动作 / 通知协议交互。
+**模型**：开启后每个可能写文件的节点（agent 成员与 bash 节点同径）拥有独立 git worktree，全部住在一棵写者作用域树里——集成根（集成线，根检出就是 `$WORK_DIR`）→ 节点主写者作用域（executor 与 verifier 共用）。核心只认识作用域；节点、验收、回滚代与 DAG 语义留在 graph 插件，两者经 SDK 的动作 / 通知协议交互。工作流 yaml 的 `traceback.workspace.inner_git: checkpointed` 另开内层 git 托管：节点用工作区自己的 `.git`，检查点、集成、回滚与运行结束发布同时覆盖文件状态与内层 git 状态；默认 `off`，行为同前。
 
 **分工**：
 
@@ -592,12 +592,13 @@ class RunRecord:
 |---|---|---|
 | 协议类型 | `plugin/workspace.py` | 建区 / 终态提交 / 集成 / 废弃 / 集成线回退动作与对应通知（数据类，JSON 可序列化） |
 | 作用域记录 | `core/workspace/scope_tree.py`、`scope_ledger.py` | 作用域树内存记录与 `scopes` 表读写：状态、两层代次、工作区引用、双基线 |
-| 工作区编排 | `core/workspace/manager.py` | worktree 生命周期、物化、闸门内提交、集成、废弃、回收 |
-| 集成协调 | `core/workspace/integration.py` | 串行集成、按路径构造集成树、两档冲突检测、集成线回退与换序重放；git 调用经 `repository.py` 的子进程封装并把失败转成 `IntegrationCoordinatorError`，git 版本在首次 git 调用前异步探测（每实例一次） |
-| 私有仓 | `core/workspace/repository.py` | 私有仓布局、基线导入（索引出现 gitlink 即拒绝并移除私有仓）、分支与 worktree 操作；git 子进程公共封装的唯一所在（`start_git` / `run_git`：环境、公共参数、启动与收尾），它与 `integration.py` 是仅有的两个 git 子进程出口 |
+| 工作区编排 | `core/workspace/manager.py` | worktree 生命周期、物化、闸门内提交、集成、废弃、回收；内层 git 托管下的内层快照、单写者接管的集成、回滚备份与运行结束发布 |
+| 集成协调 | `core/workspace/integration.py` | 串行集成、按路径构造集成树、两档冲突检测、集成线回退与换序重放；内层 git 托管下集成拆成只读计划与发布两步；git 调用经 `repository.py` 的子进程封装并把失败转成 `IntegrationCoordinatorError`，git 版本在首次 git 调用前异步探测（每实例一次） |
+| 私有仓 | `core/workspace/repository.py` | 私有仓布局、基线导入（索引出现 gitlink 即拒绝并移除私有仓）、分支与 worktree 操作；内层 git 的 git 操作（基线导入打包、快照捕获与恢复、增量打包、向用户仓发布）；git 子进程公共封装的唯一所在（`start_git` / `run_git`：环境、公共参数、启动与收尾），它与 `integration.py` 是仅有的两个 git 子进程出口 |
+| 内层 git 数据 | `core/workspace/inner_git.py` | 内层快照的数据形态（manifest 编解码）与内层引用命名——纯数据，不起 git 子进程 |
 | 路径策略 | `core/workspace/manifest.py`、`claims.py` | 集成策略 × 回滚策略两维清单；claims 登记与相交判定 |
 | 操作日志 | `core/workspace/oplog.py` | 三阶段 saga：意图先行、git 写后记新头、落账收尾；崩溃后三态核对，分叉即停；既有操作账在首次访问时于工作线程加载 |
-| 检查点 | `core/checkpoints.py` | `scope_checkpoints` 表读写（`scope_start` / `terminal`） |
+| 检查点 | `core/checkpoints.py` | `scope_checkpoints` 表读写（`scope_start` / `terminal` / `integration`；`inner_git_commit` 列登记内层快照） |
 | 树运行时 | `core/workspace/tree_runtime.py`、`recovery.py` | 每 run 一棵树的装配入口（构造只装配对象、不做 I/O，`initialize()` 先探测 git 版本）；崩溃后按盘上树配置与记录表重建 |
 | 闸门 | `core/workspace/gate.py` | 单作用域写入静止状态机 |
 
@@ -605,11 +606,13 @@ class RunRecord:
 
 **集成与冲突**：节点集成只把 `merge` 路径的 diff 应用到集成线，`writer_local` 路径留在作用域分支与检查点里。冲突判定两档（`conflict_policy`）：`git_merge`（默认）三方合并干净即放行；`strict` 路径集重叠即拒绝。冲突发 run 键事件 `fault.workspace_conflict`；节点声明的 `writes` 在 `claims.enforce` 开启时做建区预检（拒绝发 `workspace.claim_rejected`）；闸门未能静止发 `fault.scope_quiesce_failed`。
 
+**内层 git 托管**：开启后节点目录是普通目录，里面只有工作区自己的 `.git`（没有则不建），外层经 `GIT_DIR` / `GIT_WORK_TREE` / `GIT_INDEX_FILE` 分离环境管理同一目录的文件，两条线互不可见。基线有仓时把用户仓可达对象打包进私有仓并落基线内层快照；每个检查点从节点内层仓捕获内层快照（HEAD、引用、暂存区，增量对象同步打包进私有仓）。集成分计划与发布两步：文件冲突与内层冲突都在引用移动之前判定，外层线头与内层线头在同一事务里移动。内层集成按单写者规则：写者改了内层 git 且其建区时的状态等于当前内层线，内层线就直接指向写者的终态快照，不构造内层提交；写者没改则内层线不动；并行写者都改了则拒绝后到者。未合并回滚在移除工作区前为尚无快照的代次补一次捕获，作用域的内层快照引用永不删除，即回滚备份；已合并回滚对外层与内层两条线同步回退，改了内层 git 的保留者按原集成序接管内层线。Run 以 `completed` 收尾时把内层线发布到用户仓：用户仓的 HEAD 与分支、标签须是基线、本 Run 上次发布或目标三者之一，否则置 `pending`。内核启动时清掉进程环境里的 git 定位变量（`GIT_DIR` 等），节点进程只经自己工作区的 `.git` 定位仓库。
+
 **回滚**：三类节点回滚链都是异步 op（`rollback_node`、`rollback_nodes`；应答通道只登记并返回 operation_id）——未合并 = 废弃目标作用域及后代、在当前集成头重建；已合并 = `RetractIntegrationLine` 回退集成线 + 保留者换序重放 + root epoch+1；批量 = 单 operation 整体推进。链在 Run 暂停期照常推进并完成，失败时 Run 保持暂停。`reload_definition` 只在暂停态受理，重读工作流定义并保留节点状态与产物；工作区树建立后配置随树固定，改动了工作区配置的重载被拒绝。回执字段（实际重置集、逐目标还原方式等）供外部控制方核对。
 
-**接口面**：CoreAPI（`api/run_api.py`）提供作用域 / 检查点 / 操作查询、回滚受理与定义重载方法；内核 HTTP 已有 `POST /api/v1/runs/{id}/driver/op` 与 `GET /api/v1/runs/{id}/events`，专用路由由控制台发行包装配。run 键事件（`node_history`、`nodes_rollback`、`definition_reloaded` 与工作区故障事件）写入 `run_events`，不进 session 事件总线。
+**接口面**：CoreAPI（`api/run_api.py`）提供作用域 / 检查点 / 操作查询、回滚受理与定义重载方法；内核 HTTP 已有 `POST /api/v1/runs/{id}/driver/op` 与 `GET /api/v1/runs/{id}/events`，专用路由由控制台发行包装配。run 键事件（`node_history`、`nodes_rollback`、`definition_reloaded`、`workspace.inner_git_publish`、`workspace.inner_git_rollback` 与工作区故障事件）写入 `run_events`，不进 session 事件总线。
 
-**边界**：只到节点级——子代理级回滚、派发屏障、独立对话的工作区模式不在本仓，独立对话的快照与对话恢复继续由 `agent_traceback` 插件提供。隔离是协作式保证，不是安全沙箱。
+**边界**：只到节点级——子代理级回滚、派发屏障、独立对话的工作区模式不在本仓，独立对话的快照与对话恢复继续由 `agent_traceback` 插件提供。隔离是协作式保证，不是安全沙箱。内层 git 托管不支持根 `.git` 是文件或浅克隆（显式拒绝）；reflog、stash、进行中的 merge / rebase 状态不跨检查点；并行写者都改了内层 git 时后到者的集成被拒。
 
 ## Event Store
 

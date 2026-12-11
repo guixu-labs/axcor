@@ -140,6 +140,7 @@ def _workspace_tree_config(
     return WorkspaceTreeConfig(
         root_dir=str(work_dir),
         conflict_policy=str(workspace_cfg.get("conflict_policy", "git_merge")),
+        inner_git=str(workspace_cfg.get("inner_git", "off")),
         retain_after_merge=bool(workspace_cfg.get("retain_after_merge", False)),
         claims_enforce=bool(claims_cfg.get("enforce", False)),
         merge=tuple(str(p) for p in manifest_cfg.get("merge") or ()),
@@ -1410,7 +1411,12 @@ class GraphDriver:
         if act is None or act.phase != _PHASE_INTEGRATION:
             return
         paths = ", ".join(note.conflict_paths)
-        reason = f"集成冲突: {paths}" if paths else "集成冲突"
+        if paths:
+            reason = f"集成冲突: {paths}"
+        elif note.conflict_kind != "files":
+            reason = f"集成冲突 ({note.conflict_kind}): 并行节点都改了工作区自己的 git"
+        else:
+            reason = "集成冲突"
         acc = (self._dag_node(act.node_id) or {}).get("acceptance") or {}
         self._apply_verify_failure(
             act, acc, self._verify_extra_fields(act, reason), reason, actions
@@ -2422,8 +2428,8 @@ class GraphDriver:
         if self._workspace_seq > 0 and new_workspace_config != self._workspace_config:
             raise ValueError(
                 "新定义改动了工作区配置，而本 run 的工作区树已按建树时的配置建立，拒绝重载"
-                "（traceback 总开关、conflict_policy、retain_after_merge、claims.enforce 与 "
-                "manifest 随 run 固定；要换配置请新建 run）"
+                "（traceback 总开关、conflict_policy、inner_git、retain_after_merge、"
+                "claims.enforce 与 manifest 随 run 固定；要换配置请新建 run）"
             )
         agents_dir_before = self._program.agents_dir
         yaml_path = args.get("yaml_path")

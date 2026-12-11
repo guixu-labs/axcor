@@ -35,6 +35,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import TYPE_CHECKING
 
+from workflow_controller.core.workspace.inner_git import CONFLICT_FILES
 from workflow_controller.core.workspace.oplog import CommitFacts, operation_marker
 from workflow_controller.core.workspace.repository import (
     ROOT_INTEGRATION_REF,
@@ -56,6 +57,7 @@ __all__ = [
     "IntegrationConflict",
     "IntegrationCoordinator",
     "IntegrationCoordinatorError",
+    "IntegrationPlan",
     "IntegrationSuccess",
     "ReplayStep",
     "WorkspaceTarget",
@@ -84,16 +86,19 @@ class ConflictPolicy(StrEnum):
 
 @dataclass(frozen=True)
 class WorkspaceTarget:
-    """一个可提交的 git 工作区定位：根检出或作用域工作区。"""
+    """一个可提交的 git 工作区定位：根检出、作用域工作区，或内层 git 托管下的普通目录工作区。"""
 
     path: Path
-    # 根检出无 .git 指针，须经分离环境变量定位私有仓
+    # 根检出与普通目录工作区没有 .git 指针，须经分离环境变量定位私有仓
     separated_env: bool
+    # 普通目录工作区的分离环境定位：外层独立索引与作用域分支（worktree 形态与根检出为 None）
+    index_file: Path | None = None
+    head_ref: str | None = None
 
 
 @dataclass(frozen=True)
 class IntegrationConflict:
-    """一次集成冲突的完整 payload：路径与双方身份、双侧提交与共同基准。"""
+    """一次集成冲突的完整 payload：冲突种类与路径、双方身份、双侧提交与共同基准。"""
 
     conflict_paths: tuple[str, ...]
     writer_scope_id: str
@@ -101,6 +106,8 @@ class IntegrationConflict:
     base_commit: str
     writer_head: str
     parent_head: str
+    # files 为文件冲突；inner_git 为并行写者都改了内层 git（此时没有冲突路径）
+    conflict_kind: str = CONFLICT_FILES
 
 
 @dataclass(frozen=True)
@@ -118,6 +125,16 @@ class ReplayStep:
     scope_id: str
     base_commit: str
     head_commit: str
+
+
+@dataclass(frozen=True)
+class IntegrationPlan:
+    """一次集成的只读计划：外层集成树与写者进入父树的路径清单，引用尚未移动。"""
+
+    parent_head: str
+    # None 表示写者没有 merge 路径变更：空集成，外层集成线不动
+    merged_tree: str | None
+    integrated_paths: tuple[str, ...]
 
 
 class IntegrationCoordinator:
@@ -174,9 +191,42 @@ class IntegrationCoordinator:
         集成树；相交时严格档判冲突、可合并档走三方合并。写者无 merge
         路径变更时为空集成，父线不动。
         """
+        plan = await self.plan_writer_integration(
+            writer_scope_id=writer_scope_id,
+            parent_scope_id=parent_scope_id,
+            base_commit=base_commit,
+            writer_head=writer_head,
+            parent_head=parent_head,
+            merge_pathspecs=merge_pathspecs,
+        )
+        if isinstance(plan, IntegrationConflict):
+            return plan
+        if plan.merged_tree is None:
+            return IntegrationSuccess(new_head=plan.parent_head, integrated_paths=())
+        new_head = await self._advance_target_to_tree(
+            parent_target, plan.merged_tree, commit_message
+        )
+        return IntegrationSuccess(new_head=new_head, integrated_paths=plan.integrated_paths)
+
+    async def plan_writer_integration(
+        self,
+        *,
+        writer_scope_id: str,
+        parent_scope_id: str,
+        base_commit: str,
+        writer_head: str,
+        parent_head: str,
+        merge_pathspecs: Sequence[str],
+    ) -> IntegrationPlan | IntegrationConflict:
+        """集成的只读计划：两档判定并构造集成树，不动任何引用。
+
+        文件冲突返回冲突 payload；写者无 merge 路径变更时 merged_tree 为 None
+        （空集成）。内层 git 托管下调用方在同一闸门内先定内层线，再把两条线
+        的引用一并发布。
+        """
         writer_paths = await self.changed_paths(base_commit, writer_head, merge_pathspecs)
         if not writer_paths:
-            return IntegrationSuccess(new_head=parent_head, integrated_paths=())
+            return IntegrationPlan(parent_head=parent_head, merged_tree=None, integrated_paths=())
         parent_paths = await self.changed_paths(base_commit, parent_head, merge_pathspecs)
         overlap = sorted(set(writer_paths) & set(parent_paths))
         if overlap and self._conflict_policy is ConflictPolicy.STRICT:
@@ -209,8 +259,11 @@ class IntegrationCoordinator:
                 writer_head,
                 parent_head,
             )
-        new_head = await self._advance_target_to_tree(parent_target, merged_tree, commit_message)
-        return IntegrationSuccess(new_head=new_head, integrated_paths=tuple(writer_paths))
+        return IntegrationPlan(
+            parent_head=parent_head,
+            merged_tree=merged_tree,
+            integrated_paths=tuple(writer_paths),
+        )
 
     def _conflict(
         self,
@@ -378,25 +431,58 @@ class IntegrationCoordinator:
         排除规格须为 git 就绪形态（带魔法前缀）；清单外的内容全部视
         为该工作区的真实写入并落账，无未提交变更或暂存后索引无差异时
         不产生空提交（status 可因嵌套仓内部的未跟踪文件报脏）。根检出
-        另固定排除用户仓与托管目录。
+        另固定排除用户仓与托管目录。普通目录工作区（内层 git 托管）没有
+        HEAD 指针可依，落提交走 write-tree → commit-tree → update-ref。
         """
         restriction = [".", *exclude_pathspecs]
         if target.separated_env:
             restriction = [".", *_ROOT_RESERVED_EXCLUDES, *exclude_pathspecs]
         status = await self._run_target_git(target, ["status", "--porcelain", "--", *restriction])
         if not status.strip():
-            return (await self._run_target_git(target, ["rev-parse", "HEAD"])).strip()
+            return await self.target_head(target)
         await self._run_target_git(target, ["add", "-A", "--force", "--", *restriction])
         staged = await self._run_target_git(
             target, ["diff", "--cached", "--name-only", "--ignore-submodules=none", "-z"]
         )
         if staged:
+            await self._commit_target(target, message)
+        return await self.target_head(target)
+
+    async def target_head(self, target: WorkspaceTarget) -> str:
+        """目标工作区的当前提交：普通目录工作区取其作用域分支，其余取 HEAD。"""
+        return (
+            await self._run_target_git(target, ["rev-parse", target.head_ref or "HEAD"])
+        ).strip()
+
+    async def _commit_target(self, target: WorkspaceTarget, message: str) -> None:
+        """把目标工作区已暂存的状态落成提交。"""
+        if target.head_ref is None:
             await self._run_target_git(target, ["commit", "--quiet", "--message", message])
-        return (await self._run_target_git(target, ["rev-parse", "HEAD"])).strip()
+            return
+        tree = (await self._run_target_git(target, ["write-tree"])).strip()
+        old_head = await self.target_head(target)
+        commit = (
+            await self._run_repo_git(["commit-tree", tree, "-p", old_head, "-m", message])
+        ).strip()
+        await self._run_repo_git(["update-ref", target.head_ref, commit, old_head])
 
     async def release_worktree(self, workspace_path: Path) -> None:
         """释放作用域工作区：移除工作树与登记元数据，分支保留。"""
         await self._run_repo_git(["worktree", "remove", "--force", str(workspace_path)])
+
+    async def build_commit(self, *, tree: str, parents: Sequence[str], message: str) -> str:
+        """只构造一个提交对象（不动引用），供内层 git 托管的两阶段发布。"""
+        return (
+            await self._run_repo_git(
+                [
+                    "commit-tree",
+                    tree,
+                    *(arg for parent in parents for arg in ("-p", parent)),
+                    "-m",
+                    message,
+                ]
+            )
+        ).strip()
 
     async def _build_restricted_commit(
         self, *, base_commit: str, head: str, merge_pathspecs: Sequence[str], message: str
@@ -488,11 +574,12 @@ class IntegrationCoordinator:
         return await self._run_git(args, git_dir=self._repository.repo_dir, index_file=index_file)
 
     async def _run_target_git(self, target: WorkspaceTarget, args: Sequence[str]) -> str:
-        """目标工作区级 git 调用：根检出走分离环境，工作区走 .git 指针。"""
+        """目标工作区级 git 调用：根检出与普通目录工作区走分离环境，worktree 形态走 .git 指针。"""
         raw = await self._run_git(
             args,
             git_dir=self._repository.repo_dir if target.separated_env else None,
             work_tree=target.path if target.separated_env else None,
+            index_file=target.index_file,
             cwd=None if target.separated_env else target.path,
         )
         return raw.decode("utf-8", "surrogateescape")

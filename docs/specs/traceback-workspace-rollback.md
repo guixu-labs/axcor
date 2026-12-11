@@ -4,7 +4,7 @@ title: "工作区隔离与节点回滚技术规格（git worktree 写者作用�
 status: Implemented
 owner: "chenyangwang"
 created: 2026-11-23
-updated: 2026-12-09
+updated: 2026-12-10
 related_adrs:
   - docs/adr/0001-worktree-scope-tree-unified-rollback.md
 ---
@@ -19,6 +19,7 @@ related_adrs:
 
 - 适用对象是 Graph Run（`graph-yaml@1` 驱动）。开启后，每个可能写文件的节点拥有独立 worktree，节点验收通过并集成成功才算通过。文件隔离、检查点、集成与回滚由内核提供；节点、验收、代次与 DAG 语义留在 graph 插件。
 - 回滚只到节点级：未合并节点回滚、已合并节点回滚（集成线回退加换序重放）、批量节点回滚，以及不动文件的当前定义重载。
+- 内层 git 托管（`traceback.workspace.inner_git: checkpointed`，§3.2）把工作区自己的 git 仓纳入同一套协议：节点在工作区里看到并操作自己的 `.git`，检查点、集成、回滚与运行结束发布同时覆盖文件状态与内层 git 状态。默认关闭。
 - 以下能力不在本仓：子代理级回滚与派发屏障；watchdog 的节点累计超时规则（节点超时由外部适配器从 Run 事件流自算，§12.1）；独立对话的工作区模式——独立对话的快照与对话恢复继续由 `agent_traceback` 插件提供，插件保留。
 - 节点内的子代理不单独隔离：其写入落在节点作用域工作区，随节点一同废弃或集成。
 
@@ -33,13 +34,16 @@ related_adrs:
 | 回滚代（gen） | graph 插件为节点维护的回滚代次；一次回滚令目标进入新代 |
 | 写入闸门（write gate） | 单作用域内的局部写入静止协议（§2.2） |
 | 检查点（checkpoint） | 可回滚恢复点：作用域文件态引用加编排状态引用 |
+| 外层 git / 内层 git | 外层是 traceback 为隔离与回滚建立的私有仓及其集成线、作用域分支；内层是工作区自己的 `.git`，节点直接操作的那个仓 |
+| 内层快照 / 内层线 | 内层 git 在某一时刻的 HEAD、全部引用与暂存区在外层私有仓里落成的一个提交；内层线是当前集成线头对应的内层快照，随集成推进、随回退回退（§8.4） |
 
 ### 1.3 硬性约束
 
 - 回滚请求幂等：客户端操作号加预期代次校验；重复请求返回原结果，旧请求拒绝。
 - 未开启 traceback 或无有效检查点时明确拒绝文件回滚。
 - 无法建立安全隔离时显式失败（fail-fast），不自动降级。
-- git 子进程只出现在 `core/workspace/repository.py` 与 `core/workspace/integration.py`，由 `tests/architecture/` 的门禁强制；核心不 import 具体插件，插件经 SDK 端口使用核心能力。git 子进程的公共封装（环境、公共参数、启动与收尾）只有 `repository.py` 里的一份（§3），`integration.py` 引用它。
+- 内层 git 托管可关闭：`inner_git: off`（默认）时节点是外层 worktree、内层 git 只作为保留路径下的基线归档存在；两档共用同一套作用域、闸门、集成线与回滚协议，关闭时既有行为逐项不变。
+- git 子进程只出现在 `core/workspace/repository.py` 与 `core/workspace/integration.py`，由 `tests/architecture/` 的门禁强制；内层 git 的数据形态与引用命名住 `core/workspace/inner_git.py`，不起 git 子进程。核心不 import 具体插件，插件经 SDK 端口使用核心能力。git 子进程的公共封装（环境、公共参数、启动与收尾）只有 `repository.py` 里的一份（§3），`integration.py` 引用它。
 - 工作区核心（`core/workspace/`）与检查点记录（`core/checkpoints.py`）只由 RunCoordinator 使用，内核其余模块不得 import；由 `tests/architecture/` 的门禁强制。
 - 不用 `getattr` 等字符串形态访问受保护成员。
 
@@ -99,7 +103,7 @@ stateDiagram-v2
 
 **层②失败**：排空超时或失败时操作不执行，发 `fault.scope_quiesce_failed`，动作失败回执按该节点的执行失败路径处理；不允许在可能仍有写入的工作区上提交或合并。这是单作用域的局部静止，不依赖停掉整个 Run。
 
-## 3. 私有仓与工作区布局
+### 3.1 默认档（worktree）
 
 普通 worktree 需在根目录放 `.git` 指针，与保留用户 `.git` 冲突；Git 也不能把 `.git` 当普通内容导入。规则：
 
@@ -107,12 +111,12 @@ stateDiagram-v2
 |---|---|
 | 私有仓 | `<root>/.workflow-controller/scopes/<run_id>/repo.git`：独立对象库与 refs；`core.hooksPath` 置空；禁用换行归一并置空 text / filter 属性，保证基线逐字节一致 |
 | 根检出 | 不用 worktree：以 `GIT_DIR=<repo.git> GIT_WORK_TREE=<根目录>` 分离环境操作，根目录不出现任何内核 git 元数据。分离环境共用私有仓的索引，索引状态与根检出绑定——根检出操作（状态复核、检出重置）必须落在同一路径，落到别处会覆盖索引现场 |
-| 节点作用域工作区 | 标准 `git worktree add`（`.git` 指针在托管目录树内） |
-| 基线提交 | 全量导入工作树实际状态：脏文件、未跟踪文件、用户内部 git 状态（`.git` 复制到保留路径 `.workflow-controller-inner-git/`，独立一趟、不受 ignore 约束）；排除私有仓与工作区目录自身。主趟导入后索引里出现 gitlink（嵌套 git 仓 / 子模块；导入带 `--force`，被 ignore 的嵌套仓同样命中）即拒绝建树并移除本次创建的私有仓，同 Run 可重试——gitlink 在作用域工作区里只是空目录，其内容无法表达 |
-| 用户仓 | 完全不被修改（分支、HEAD、index、stash、hooks） |
+| 节点作用域工作区 | 标准 `git worktree add`（`.git` 指针在托管目录树内）；`inner_git: checkpointed` 时改为普通目录，里面只放工作区自己的 `.git`（§3.2） |
+| 基线提交 | 全量导入工作树实际状态：脏文件、未跟踪文件、用户内部 git 状态（`.git` 复制到保留路径 `.workflow-controller-inner-git/`，独立一趟、不受 ignore 约束）；排除私有仓与工作区目录自身。主趟导入后索引里出现 gitlink（嵌套 git 仓 / 子模块；导入带 `--force`，被 ignore 的嵌套仓同样命中）即拒绝建树并移除本次创建的私有仓，同 Run 可重试——gitlink 在作用域工作区里只是空目录，其内容无法表达。`inner_git: checkpointed` 时文件基线不再带保留路径镜像，内层状态改由内层基线导入单独落成内层快照（§3.2） |
+| 用户仓 | 运行期间不被修改（分支、HEAD、index、stash、hooks）；`inner_git: checkpointed` 时只有 Run 成功结束的发布步写回（§8.5） |
 | 核心表 schema | 经 RunStore 统一迁移管理，不各建表 |
 
-托管作用域 worktree 与根检出保留托管 `.git` 指针，原项目 git 状态只作为保留路径下的基线内容存在（把保留路径直接改名回 `.git` 会摧毁托管指针，不可用）。
+默认档下托管作用域 worktree 与根检出保留托管 `.git` 指针，原项目 git 状态只作为保留路径下的基线内容存在（把保留路径直接改名回 `.git` 会摧毁托管指针，不可用）；要让节点用上原项目的 git，开启内层 git 托管（§3.2），它去掉的正是这枚托管指针。
 
 **git 子进程封装**只有一份，住 `repository.py`，`integration.py` 引用它；门禁的出口清单仍是这两个模块。
 
@@ -138,7 +142,53 @@ $WORK_DIR/
 
 Git 分支名中的作用域键保留字母、数字、`_`、`-`，其余字符按 UTF-8 字节编码为 `%XX`。工作区目录使用同一字节映射，但将转义标记写作 `~XX`，避免 CLI 把目录名当作 URL 转义。作用域记录、检查点行与编排引用保存原始键。
 
-开启隔离且节点已建区时，节点的执行会话 cwd 指向其作用域工作区，环境注入 `WORKSPACE_DIR`，`WORK_DIR` 同样指向该工作区；未开启时 cwd 与 `WORK_DIR` 都是 Run 的 `$WORK_DIR`。
+开启隔离且节点已建区时，节点的执行会话 cwd 指向其作用域工作区，环境注入 `WORKSPACE_DIR`，`WORK_DIR` 同样指向该工作区；未开启时 cwd 与 `WORK_DIR` 都是 Run 的 `$WORK_DIR`。内核启动时清掉进程环境里继承来的 git 定位变量（`GIT_DIR`、`GIT_WORK_TREE`、`GIT_INDEX_FILE`、`GIT_OBJECT_DIRECTORY`、`GIT_ALTERNATE_OBJECT_DIRECTORIES`、`GIT_NAMESPACE`、`GIT_COMMON_DIR` 及同类的 prefix / graft / shallow / quarantine 路径变量）：内核常从 git hook 里被拉起，这些变量会让节点进程里的 git 定位到别的仓库。`GIT_AUTHOR_*`、`GIT_COMMITTER_*` 等身份变量与 `GIT_CONFIG*` 配置注入变量原样保留；内核自己发起的 git 子进程同样剥掉这组变量。
+
+### 3.2 内层 git 托管（`inner_git: checkpointed`）
+
+开启后节点工作区不再是外层私有仓的 worktree，而是一个普通目录，里面只有工作区自己的 `.git`；外层私有仓经分离环境管理同一目录的文件：`GIT_DIR=<repo.git>`、`GIT_WORK_TREE=<节点工作区>`、`GIT_INDEX_FILE=<indexes/<工作区目录名>.index>`。外层不会把内层 `.git` 纳入文件快照，内层也看不到外层——外层的一切都住在其上层 `.workflow-controller/scopes/<run_id>/`，位于内层工作树根之外。内层仓不写 `.gitignore` 去忽略 `.workflow-controller`（那会污染用户仓文件，还会掩盖项目内合法的同名路径）；需要忽略的是根目录用户仓：托管目录里的 `.workflow-controller/.gitignore` 写 `*`，用户在根目录 `git add -A` 不会把私有仓带进自己的提交。
+
+```text
+<WORK_DIR>/.workflow-controller/scopes/<run_id>/
+├── repo.git/                                   # 外层私有仓：文件线 + 内层快照的对象与引用
+│   ├── refs/heads/integration/line             # 外层文件集成线（不变）
+│   ├── refs/heads/scope/<键>                    # 外层作用域分支（不变）
+│   ├── refs/inner-git/baseline                 # 基线内层快照
+│   ├── refs/inner-git/line/head                # 内层线：当前集成线头对应的内层快照
+│   ├── refs/inner-git/published                # 本 Run 最近一次发布到用户仓的快照
+│   └── refs/inner-git/scopes/<转义作用域键>/<代次>/{base,head}
+│                                               # 建区时据以恢复的快照、该代次最新的内层快照
+├── indexes/<工作区目录名>.index                 # 外层作用域独立索引
+└── workspaces/<转义作用域键>/
+    ├── .git/                                   # 工作区自己的仓（没有则不建）
+    └── ...                                     # 工作区文件
+```
+
+内层快照是外层私有仓里的一个提交，树里只有保留路径下两项：
+
+```text
+.workflow-controller-inner-git/
+├── manifest.json        # HEAD（符号目标或分离的提交）、全部引用及 peeled 对象
+└── index                # 原始 index 二进制：精确保留暂存状态
+```
+
+对象不在这棵树里：基线有仓时建树把用户仓的可达对象打包进外层；节点的新提交写在自己的 `objects/` 下，检查点时以 `git pack-objects --local` 只把节点局部对象增量打包进外层。节点内层仓经 `objects/info/alternates` 只读共享外层对象库。快照提交的父集合取 HEAD 与各引用解析到的提交；外层私有仓禁用自动 gc、不设回收器，被撤销的提交始终可找回。工作区没有 git 仓时快照的 manifest 全空、没有 `index`。
+
+建区时内层仓的来源是 `refs/inner-git/line/head`。恢复顺序：`git init`、写 alternates、自用户根 `.git` 复制 `config`、`hooks/`、`info/`、置 `gc.auto=0` 与 `maintenance.auto=false`（节点提交不拉起后台 gc，它与快照捕获、工作区删除并发）、恢复全部引用与 HEAD、写回暂存区、刷新 stat 缓存。线上快照是「没有仓」时不建仓：工作流自己 `git init` 的那一步与不开隔离时一致。用户的 config 与 hooks 不进快照；节点的 reflog、stash、进行中的 merge / rebase 状态不跨检查点。
+
+开启时的前置校验在 `WorkspaceTreeRuntime.initialize()` 入口、任何落盘之前完成，任一不满足显式拒绝建树：
+
+| 检查 | 失败行为 |
+|---|---|
+| git 版本满足现有要求；`inner_git` 词面合法 | 显式拒绝 |
+| 根 `.git` 是目录或不存在 | 通过 |
+| 根 `.git` 是文件（linked worktree / 子模块） | 显式拒绝，点名本期不支持 |
+| 根 `.git` 是目录但不是有效的非裸仓，或设了 `core.worktree` | 显式拒绝 |
+| 根 `.git` 是浅克隆（有 `shallow`）：借出的对象在边界处不完整 | 显式拒绝 |
+| 用户仓已跟踪 `.workflow-controller/**` | 显式拒绝，避免托管目录与用户跟踪路径混淆 |
+| 基线主趟出现 gitlink（#179/#86） | 保持现有 fail-fast |
+
+基线导入或内层基线导入任一步失败在根作用域记录落表之前，清理本次创建的私有仓与树目录，同 Run 可重试。
 
 ## 4. 路径策略：集成策略 × 回滚策略
 
@@ -204,7 +254,7 @@ stateDiagram-v2
 4. 所有工作区 / 集成 / 回滚操作由 RunCoordinator 串行执行，先过闸门。
 5. `AbandonScope` 对已 `released`（工作树已移除）的作用域只做记录废弃加 scope epoch+1，重建走 `Preparing` 重新检出——验收失败回滚的目标必已集成、默认已释放（§9），这条迁移是常态路径而非边角。
 6. 节点重试（验收失败重试、回滚重排、暂停后重跑）起步时，先废弃节点档案里残留的旧作用域（预期代次取档案值），废弃回执清掉映射后再建新区。
-7. 集成成功默认释放节点工作区（`retain_after_merge: true` 时保留）；释放失败只告警，不回滚集成结果。
+7. 集成成功默认释放节点工作区（`retain_after_merge: true` 时保留）；释放失败只告警，不回滚集成结果。内层 git 托管下释放即移除普通目录，内层历史已随终态快照留在外层。
 
 ## 6. 检查点
 
@@ -212,14 +262,17 @@ stateDiagram-v2
 |---|---|---|
 | `scope_start` | 节点作用域建立时（父闸门确认静止后） | 基线 commit（首层 = `scope_base_commit`）+ 已持久化的编排状态版本引用 |
 | `terminal` | executor 完成、verifier 启动前（闸门内） | 终态 commit + 编排状态版本引用 |
+| `integration` | 内层 git 托管下每次集成、集成线回退的引用发布之后 | 外层线头 + 该时刻的内层线快照（§8.4） |
 
-**持久化顺序（反了文件与编排状态会错位）**：① 编排层状态版本先持久化（graph：PersistDriverState）→ ② 核心（闸门内）提交文件态 commit → ③ 检查点行记录①② → ④ 发布（此时才可用于回滚）。
+**持久化顺序（反了文件与编排状态会错位）**：① 编排层状态版本先持久化（graph：PersistDriverState）→ ② 核心（闸门内）提交文件态 commit → ③ 检查点行记录①② → ④ 发布（此时才可用于回滚）。内层 git 托管下第②步之后、第③步之前先捕获内层快照，顺序为：编排快照 → 外层文件提交 → 内层快照 → 检查点行 → 回执。外层提交成功而内层快照失败时没有检查点行，重试对外层已干净的工作树取当前头、内层快照重做。
 
 检查点标识为 `{scope_id}:{trigger}:e{epoch}`，同一标识重放按幂等覆盖（崩溃补账安全）。编排状态引用取驱动状态快照历史的行号，形如 `driver-snapshot:<序号>`；核心只存不解析。`before_child` 触发与 `late_barrier` 质量枚举在表结构中保留，main 不产生（属子代理级回滚与派发屏障，§1.1）。
 
+内层 git 托管开启时，检查点行在文件提交之外以 `inner_git_commit` 列登记内层快照提交，托管下该列必填：`scope_start` 指向建区时内层仓据以恢复的快照，`terminal` 指向终态时刻从节点内层仓捕获的快照；`integration` 行以根作用域名义落账，标识为 `<根作用域标识>:integration:<外层线头>`，同一外层线头上的后续集成按幂等覆盖，`status` 为 `retracted` 的行对应集成线回退产生的新线头。根作用域在建树时额外落一条 `scope_start` 行，绑定文件基线、初始集成头与基线内层快照。关闭托管时这些行与列值都不产生，保持现状。内层状态的操作事实源是私有仓里的引用（§3.2），表行供查询面使用。
+
 ## 7. 数据模型
 
-核心新建 `scope_checkpoints` 表（schema 经 RunStore 统一迁移管理），与 `agent_traceback` 插件的旧 `checkpoints` 表同库并存：旧表由插件按旧列集读写，核心新表不与之混用（新列多为 NOT NULL 无默认值，并入旧表会让插件的旧形态写入失败）；存量库里的旧表原样留存，统一迁移不触碰。
+核心新建 `scope_checkpoints` 表（schema 经 RunStore 统一迁移管理，`inner_git_commit` 列为 schema v7 新增，旧库经统一迁移补列），与 `agent_traceback` 插件的旧 `checkpoints` 表同库并存：旧表由插件按旧列集读写，核心新表不与之混用（新列多为 NOT NULL 无默认值，并入旧表会让插件的旧形态写入失败）；存量库里的旧表原样留存，统一迁移不触碰。
 
 ```sql
 CREATE TABLE IF NOT EXISTS scope_checkpoints (
@@ -229,13 +282,15 @@ CREATE TABLE IF NOT EXISTS scope_checkpoints (
     parent_scope_id  TEXT,
     scope_epoch      INTEGER NOT NULL,
     root_epoch       INTEGER NOT NULL,
-    trigger          TEXT NOT NULL,       -- scope_start | before_child | terminal
+    trigger          TEXT NOT NULL,       -- scope_start | before_child | terminal | integration
     barrier_quality  TEXT NOT NULL,       -- precise | late_barrier
     workspace_branch TEXT,
     workspace_commit TEXT,
     integration_commit TEXT,              -- 建点时父作用域头
                                           --   （首层 scope_start = integration_base_commit；
                                           --     已合并回滚的根 reset 目标）
+    inner_git_commit TEXT,                -- 内层 git 快照提交（§3.2、§8.4）；
+                                           --   inner_git: checkpointed 下必填，off 档与旧数据为 NULL
     dispatch_anchor  TEXT,                -- JSON：派发定位六元组（表结构预留，main 不写入）
     child_session_map TEXT,               -- JSON：scope_id -> native_child_session_id（同上）
     claims           TEXT,                -- JSON: 声明写路径 glob（§8.3）
@@ -337,6 +392,50 @@ nodes:
 
 声明与实际不符不阻塞——§8.1 判定是最终防线，`file_provenance` 事后核对记审计事件。不声明 `writes` 的节点只受 §8.1 判定约束。出生声明随 `scope_start` 检查点行的 claims 列落账；集成、冲突、废弃与回收时释放登记。
 
+### 8.4 内层 git 集成（`inner_git: checkpointed`）
+
+内层 git 托管下集成分计划与发布两步，内层冲突在外层引用移动之前判定：
+
+```text
+阶段 1：计划（只读判定 + 对象构造，不动引用）
+  外层计划 = IntegrationCoordinator.plan_writer_integration(...)
+    → 文件 diff / merge-tree / 冲突判定，得集成树；文件冲突 → 拒绝（conflict_kind=files），零改动
+    → 写者无 merge 路径变更时外层线不动（空集成）
+  内层线 = 单写者规则（见下表）；并行写者都改了内层 git → 拒绝（conflict_kind=inner_git），零改动
+
+阶段 2：发布
+  oplog.begin（metadata 记内层线的旧快照与新快照）
+  → 单事务 update-ref：外层 integration/line 与内层 line/head 同批移动，崩溃不留单边
+  → record_new_head → 根检出同步（外层线不动时跳过）→ integration 检查点行
+  → 作用域转 integrated / claims 释放 → oplog.commit
+```
+
+**单写者规则**。记 B 为写者建区时的内层状态（`scopes/<键>/<代次>/base`），W 为写者终态的内层状态（`scopes/<键>/<代次>/head`），L 为当前内层线的状态（`line/head`）；「状态」指 HEAD 与 `refs/heads/*`、`refs/tags/*` 的指向：
+
+| 条件 | 结果 |
+|---|---|
+| W 等于 B | 写者没改内层 git，内层线不动 |
+| W 不等于 B，B 等于 L | 内层线指向写者的终态快照 |
+| W 不等于 B，B 不等于 L | 并行写者都改了内层 git，拒绝集成，两条线零改动 |
+
+内层线不构造任何提交：下游节点拿到的是写者留下的仓——HEAD、分支、标签、暂存区原样，未提交的改动仍是未提交的改动，与不开隔离时下游所见一致。写者没改内层 git 而改了文件时，它的文件照常并入外层线，下游以内层线的暂存区看到这些改动，状态是未提交。
+
+`conflict_policy` 只影响文件判定；内层冲突不随 `git_merge` 放宽。拒绝通知与 `fault.workspace_conflict` 事件携带 `conflict_kind`（`files` / `inner_git`），内层冲突没有冲突路径；节点按验收失败路径处理，重试的新 attempt 自当前线重建后适用第二行规则。
+
+### 8.5 运行结束发布
+
+运行期间用户仓零修改，用户仓只在发布这一刻被写。自动发布只在 Run 以 `completed` 收尾时尝试一次，入口收敛在 `RunCoordinator.finish_run`（驱动的 `FinishRun` 与终态序列的 `completed` 落账都经它）。
+
+发布条件：用户仓当前的内层状态（HEAD 与 `refs/heads/*`、`refs/tags/*`）等于基线内层快照、本 Run 上次发布的快照（`refs/inner-git/published`）或目标快照三者之一。三者都是合法起点：发布之后回滚节点重跑的 Run 再次发布时，用户仓停在上次发布的状态上。运行期间用户在根目录提交、切分支即视为漂移。线上快照是「没有仓」时发布跳过（`status=skipped`），不在用户目录初始化仓库。
+
+发布步骤与建区恢复是同一套：根目录没有 `.git` 就 `git init` → 以基线快照的 HEAD 与各引用为排除基准，把目标快照的 HEAD 与各引用可达的对象经 `index-pack` 导入用户仓（只传新对象）→ 按目标快照恢复引用与 HEAD → 写回暂存区并刷新 stat 缓存 → `refs/inner-git/published` 指向目标快照 → 发 `workspace.inner_git_publish` 事件。发布不进操作日志：重复发布时用户仓状态已是目标，各步无副作用。
+
+| 情况 | 行为 |
+|---|---|
+| 用户仓状态不是三个合法起点之一 | 不写用户仓；发布状态 `pending`，发事件，Run 照常完成 |
+| 对象导入或引用更新失败 | 发布状态 `failed`，Run 落 `failed`（错误串以 `inner_git_publish_failed:` 起头）并保留托管结果与错误 |
+| Run `failed` / `stopped` | 不发布；内层线留在私有仓的引用上 |
+
 ## 9. 节点回滚
 
 | 回滚类型 | 核心动作 | 编排层附加动作 |
@@ -381,6 +480,7 @@ sequenceDiagram
 5. **通用 `plan_restore(target, reason, expected_gen)`**：既有 `plan_rollback` 的前提是 `failed_node` 为 `failed` 且 gen 匹配（服务验收失败自动回滚）；手动回滚、超时后 stopped 节点都不满足——`plan_restore` 承担全部回滚计划计算（reset 集、新代、回滚边、预算），既有 `plan_rollback` 成为其调用方之一；`expected_gen` 不匹配返回 None。`plan_restore` 必须保留动态子图特例（§9.1.1）。
 6. **暂停期推进**：节点回滚链（未合并、已合并、批量）不依赖 resume——Run 暂停时协调器在暂停轮跑「维护 decide」：登记态请求照常发出废弃 / 回退动作，工作区回执照常落账；维护 decide 只消费回滚链回执（`ScopeAbandoned`、`IntegrationLineRetracted`、`WorkspaceActionFailed`），成员事件与不属于回滚链的回执仍滞留到 resume 后处理，也不调度、不复位成员、不评估终局。维护 decide 只在驱动确认暂停语境后运行（PAUSED 控制已送达，或重启恢复时按持久化状态恢复），置档与控制送达之间的窗口里驱动会按运行态调度。Run 保持暂停直到外部 resume，任一步失败时 Run 仍是暂停态、操作置 failed 留因，不会出现「只回滚了一半的 Run 在跑」。图状态在暂停期落账后保持 paused（有失败节点保持 failed）。**链未落账的显式未合并目标不被调度**：链的废弃动作进行中目标若被调度（他者把它重排为 pending），重试路径的欠账清理会抢先废弃同一作用域、链自己的废弃按代次失败；目标须等切片落账（映射已清）后再由常规调度起步。
 7. **完成判据分两态**：运行中完成 = 目标新工作区就绪（或编排终态化）；暂停态完成 = 编排落账完成（旧写入已停止、旧作用域已废弃或集成线已回退、失效任务已重置到新代、旧 session 绑定已解除、状态已持久化），新工作区在 resume 后节点起步时自当前集成头建立。回执以 `rebuild` 字段区分：`ready`（新工作区已就绪）、`deferred`（暂停态完成，工作区待 resume 后建立，建立后回写为 `ready`）、`terminalized`（目标被编排终态化，无新工作区）。两态下「succeeded」都表示回滚本身已完成，外部据此刻决定 resume。
+8. **内层 git 一并回到建区时刻**（内层 git 托管）：移除工作区前，该代次还没有内层快照且工作区里有仓时先捕获一次。`refs/inner-git/scopes/<转义作用域键>/<代次>/head` 永不删除，就是回滚备份引用，被撤销的提交可据此找回；`workspace.inner_git_rollback` 事件给出引用。新工作区的内层仓自当前内层线恢复：`git log` 不含被撤销的提交。
 
 ### 9.1.1 动态子图（generator）目标的回滚特例
 
@@ -419,6 +519,8 @@ PREPARED(expected_root_head, expected_root_epoch)
 ```
 
 旧 root epoch 的完成回执、集成请求、回滚请求一律拒绝（换序省的是重跑，不是代次纪律）。各路径策略按 §4 恢复（checkpointed 随检查点、rebuildable 留空且不重跑脚本、shared_* 与 external 不在恢复范围）。
+
+**内层 git 托管下回退是双线的**：回退点的内层快照取自回退点所属目标的建区快照（即其 `scope_start` 检查点行的 `inner_git_commit`），保留者按原集成序逐个套用 §8.4 的单写者规则——写者没改内层 git 则跳过，改了且建区状态等于当前线则接管；任一保留者改了内层 git 而建区状态不等于当前线时拒绝整个回退（零改动，点名保留者）。外层新线与内层线算定后记新头，把两条线的引用放进同一个 `update-ref` 事务，随后根检出同步、`integration` 检查点行（`status=retracted`）、失效作用域废弃（移除工作区前按 §9.1 第 8 条补捕获）。外层线不动时内层线也不动。
 
 **空集成作用域**（验收通过但未改动 merge 路径文件、集成线上没有集成提交）不阻塞回退，也不引入多余线动作：作为回退目标时无集成提交可撤——不参与回退点与谱系基准、免线位置与区间校验，直接进失效集废弃重建；目标集全部为空集成时回退点即当前集成头，线与根检出不动，root epoch 不推进（根代次只随线动：线不动时活动写者基线仍属当前代次，其集成照常受理，不因旧代次被拒）。作为保留者时线上无成果可重放，原样保留。保留者重放集为「最晚一条集成提交严格晚于回退点」的作用域——回退点之前的集成原样在线，不重放、不重复落提交；同作用域多次集成、回退点落在两次集成之间时按最晚一条判定（最早一条已不代表线上现状，撤下的是后一条）。空集成判定须以作用域分支对建区基线在集成路径上确无变更核对：分支仍带集成路径变更而线上无集成提交时显式拒绝，不静默按空集成跳过（提交信息前缀解析错位时真实改动不得留在线上）。
 
@@ -534,7 +636,7 @@ pending →（decide 推进，全量复核映射/代次/root epoch，任一目�
 - **允许的变化**：新增节点（初始为 pending）；修改既有节点的定义。
 - **拒绝的变化**：新定义删除或改名既有主图节点——既有状态无处安放，不静默丢弃；新定义改动了工作区配置而本 Run 已发过工作区动作（见下条）。
 - **子图**：运行期合并的子图节点不在新程序 DAG 里，按工厂预案原样合回。
-- **工作区配置**：尚未发过工作区动作时（工作区树未建立）随新定义重算，树按首个建区动作携带的新配置建立。已发过工作区动作（建区、废弃、回退、终态提交、集成任一）后配置随树固定——私有仓、集成线与作用域记录都按建树时的清单解释；新定义改动了 `traceback` 总开关、`conflict_policy`、`retain_after_merge`、`claims.enforce` 或 `manifest` 任一项即拒绝重载，不让变更静默不生效（调用方会以为清单已修而实际没有）。要换配置须新建 Run。
+- **工作区配置**：尚未发过工作区动作时（工作区树未建立）随新定义重算，树按首个建区动作携带的新配置建立。已发过工作区动作（建区、废弃、回退、终态提交、集成任一）后配置随树固定——私有仓、集成线与作用域记录都按建树时的清单解释；新定义改动了 `traceback` 总开关、`conflict_policy`、`inner_git`、`retain_after_merge`、`claims.enforce` 或 `manifest` 任一项即拒绝重载，不让变更静默不生效（调用方会以为清单已修而实际没有）。要换配置须新建 Run。
 - 应答携带 `reloaded`、`workflow`、`added_nodes`、`node_count`，并发 `definition_reloaded` 事件。
 
 **与回滚是两步**：`reload_run_definition` 同步返回换装结果，回滚异步。两步之间没有整体原子性，失败语义如下——换装被拒：Run 保持原定义与暂停态，零改动，重载可重试；换装成功、回滚受理被拒（如代次不符、目标无在册作用域）：Run 暂停中新定义已生效、节点未动，换装没有单独的撤销手段，调用方可修正参数重发回滚，或把源文件改回再重载一次；两步都受理、回滚执行失败：见 §12.1。两步都在 Run 暂停期内发生，任何失败都不会让 Run 带着半个现场运行；合并为单 op 的接口形态待与外部控制方约定后另定。
@@ -561,6 +663,15 @@ PREPARED(expected_old_head)          # 意图落盘：精确旧头、两层 epoc
 
 各操作的步骤链与恢复要点：建区（有意图无作用域记录 → 清理半成品——工作树与本次创建的分支，旧代次分支保留）；检查点（等于 new head → 补行；未记 new head → 判据核验；否则检查点不存在）；集成（同三态判据）；集成线回退（须同时精确匹配 root head 与 epoch 且目标通过 §9.2 校验才补账；补账先把根检出幂等重同步到已生效新头——引用推进与检出同步是两步，停在中间态时不重同步会让下一次根侧状态提交把旧线内容当未提交变化落回线上）。操作号 = `client_op_id`，全链路透传。
 
+内层 git 托管下集成与集成线回退移动两条线的引用，放进同一个 `update-ref` 事务；操作日志不另记内层头，只在 metadata 里记内层线的旧快照与新快照：
+
+| 操作 | 顺序 | 崩溃恢复 |
+|---|---|---|
+| 集成 | 引用事务 → 记新头 → 根检出同步、`integration` 检查点行 → 落账 | 事务未落：两条线都在旧头，意图放弃、同号可重试；事务已落、新头未记：按上表的提交判据核验补记新头；之后只补账（根检出同步与 `integration` 行按操作日志里的快照落定） |
+| 集成线回退 | 记新头 → 引用事务 → 根检出同步、`integration` 检查点行、根代次、失效作用域废弃 → 落账 | 新头已记而事务未落：补账用同一个发布函数把两条线移到已记新头——已是目标值的引用跳过，各引用仍取旧值才移动，出现第三方值即停止并报告分叉；其余同现有的补账路径 |
+
+发布不进操作日志：它的各步在用户仓状态已是目标时无副作用（规则见 §8.5）。
+
 **重建触发**：树配置随全新建树落盘到树目录（先于私有仓根引用）。树不在内存时，不携带配置的工作区动作（废弃、回退）、产物读取与作用域查询按盘上配置重建；run 已无运行时（终态）或盘上没有树配置（未开启工作区隔离）时不重建，按各自语义结束。建树按运行时互斥：建树窗口里并发到场的重建者等待后直接取到已登记的树，只建一次。
 
 **构造与检查时机**：树运行时的构造函数只装配对象，不起子进程、不读盘；两处检查落在首次用到的时候。
@@ -574,6 +685,8 @@ PREPARED(expected_old_head)          # 意图落盘：精确旧头、两层 epoc
 - 版本探测每个协调器实例至多成功一次（未探测 → 已满足）；git 缺失、版本过低或输出无法解析时每次都抛 `IntegrationCoordinatorError`、不置位，环境修复后重试即重新探测。探测中被取消不置位，此时尚无任何落盘。
 - 操作账的读写入口共七个，都先确保已加载：`begin`、`record_new_head`、`commit`、`abandon`、`resolve`（读行并写行）、`get`、`pending_operations`（只读）。加载按实例单飞一次（未加载 → 已加载）；加载中被取消不置位，下次访问重新加载。记账落盘（`_persist`）仍是事件循环上的同步整账重写（§15）。
 
+内层 git 托管的检查时机：全新建树的前置校验见 §3.2；恢复时核对基线内层快照与内层线快照在册；建区前核对内层线快照在册；集成前核对外层文件计划与单写者规则；回退前核对回退点与各保留者的建区、终态快照在册并套用单写者规则；发布前核对用户仓状态是合法起点。
+
 **作用域记录核对**（工作区树运行时不在位时的重建）：
 
 1. **读表**：从 `scopes` 表读出该树的全部行（§7）装入作用域记录——状态、两层代次、工作区引用、双基线与属主取自行，根代次取自根行；闸门状态归 `running`。装载校验恰好一个根、父子引用闭合且全部行自根可达——环或根外游离行会让遍历静默漏行甚至挂死，显式失败、不装载。
@@ -582,13 +695,13 @@ PREPARED(expected_old_head)          # 意图落盘：精确旧头、两层 epoc
    | 操作 | 记录变更 |
    |---|---|
    | 建区 | 只做操作收尾，不补行：半成品作用域不进作用域记录，由编排层重发建区 |
-   | 集成 | 该作用域转 `integrated` |
-   | 集成线回退 | 根检出幂等重同步到已生效新头，根代次 +1（线未动则不推进），失效作用域各自废弃换代 |
+   | 集成 | 该作用域转 `integrated`；内层 git 托管下另补根检出同步与 `integration` 检查点行 |
+   | 集成线回退 | 根检出幂等重同步到已生效新头，根代次 +1（线未动则不推进），失效作用域各自废弃换代；内层 git 托管下先用同一个发布函数把两条线移到已记新头，并补 `integration` 检查点行 |
 
    意图未生效的操作直接放弃，行不动。补账幂等：行已是后果形态时跳过。
-3. **对盘上事实**：`active` 与 `awaiting_integration` 的作用域，工作区目录与分支必须在，不在即作用域损坏，显式失败、不做推断回落；`integrated`、`released`、`discarded`、`conflicted` 的行，工作区在不在盘都不改状态，其中 `released` 与 `discarded` 的行若工作区仍在盘（记录已落表、工作区移除未完成的崩溃窗口），按记录移除工作区、分支保留。
+3. **对盘上事实**：`active` 与 `awaiting_integration` 的作用域，工作区目录与分支必须在，不在即作用域损坏，显式失败、不做推断回落；内层 git 托管下还要求作用域索引在盘。`integrated`、`released`、`discarded`、`conflicted` 的行，工作区在不在盘都不改状态，其中 `released` 与 `discarded` 的行若工作区仍在盘（记录已落表、工作区移除未完成的崩溃窗口），按记录移除工作区、分支保留；内层 git 托管下移除前同样先补捕获该代次的内层快照。
 
-表里没有该树的根行而盘上有树配置，按建树未完成显式失败，报错说明原因；不迁移、不推断。检查点行不在此重建，仍由检查点记录承载：claims 从检查点行的声明列重新登记。
+表里没有该树的根行而盘上有树配置，按建树未完成显式失败，报错说明原因；不迁移、不推断。检查点行不在此重建，仍由检查点记录承载：claims 从检查点行的声明列重新登记。内层 git 托管的树另核对基线内层快照与内层线快照都在，缺失即报告分叉、拒绝恢复。
 
 ## 12. 与外部修复闭环的衔接
 
@@ -637,6 +750,8 @@ traceback:
   enabled: true                  # 总开关：不开则无检查点、回滚请求明确拒绝
   mode: workspace                # 仅支持 workspace；其他值等同未开启
   workspace:
+    inner_git: off               # off（默认）：节点是外层 worktree，内层 git 只留基线归档
+                                 # | checkpointed：节点用工作区自己的 .git，检查点/集成/回滚/发布带内层 git 状态（§3.2）
     retain_after_merge: false    # 集成后默认释放节点工作区；true 保留
     conflict_policy: git_merge   # git_merge（默认）：三方合并干净即放行、真冲突报错
                                  # | strict：路径集重叠即 fault.workspace_conflict
@@ -653,6 +768,8 @@ traceback:
 ```
 
 节点级：`writes: [glob...]`（§8.3）。
+
+`inner_git` 与 `conflict_policy`、`retain_after_merge`、`claims.enforce`、`manifest` 一样属于建树时固定的配置（§10）；非法词面在树运行时构造时 fail-fast，不静默取默认；旧 `tree-config.json` 缺该键时按 `off` 读回。不使用 `history_import: readonly` 这个旧名：它只是未实现的死配置（#80），且只表达「看历史」，不覆盖提交、检查点、回滚与发布。
 
 无法安全建区一律 fail-fast 拒绝，不设降级档。
 
@@ -673,6 +790,8 @@ graph 驱动与内核之间经 SDK（`plugin/workspace.py`）的动作与通知�
 | （检查点由核心在生命周期点自动打） | `scope_start` / `terminal` | 随建区与终态提交的通知一并到达 |
 
 动作用法：未合并回滚（§9.1）= `AbandonScope` →（编排层持久化失效计划）`RestoreCommitted` → `PrepareScopeWorkspace`；已合并回滚（§9.2）= `RetractIntegrationLine` + 逐失效作用域 `AbandonScope`；批量回滚（§9.3）= `RetractIntegrationLine` + 逐目标 `AbandonScope`，单 operation 整体推进。任何动作失败都以 `WorkspaceActionFailed(action, client_op_id, error)` 回投，不静默降级。
+
+内层 git 托管扩展现有通知、不新增动作：`ScopeIntegrationRejected` 增加 `conflict_kind`（默认 `files`，旧调用方无感），取值 `inner_git` 时冲突路径为空，编排层不解析，只透传给事件。
 
 ### 14.2 驱动 op 与 CoreAPI
 
@@ -703,9 +822,11 @@ graph 驱动与内核之间经 SDK（`plugin/workspace.py`）的动作与通知�
 | `node_rollback` / `nodes_rollback` | 回滚链落账 | 实际重置集、被丢弃的子图、逐目标还原方式、新代与新根代次 |
 | `definition_reloaded` | 定义重载成功 | 工作流名、新增节点 |
 | `graph_paused` / `graph_resumed` / `graph_failed` 等 `graph_*` 与 `node_state` | 图与节点状态变化 | 供适配器自算超时与观察进度 |
-| `fault.workspace_conflict` | 集成冲突 | `scope_id`、`parent_scope_id`、`conflict_paths`、`base_commit`、`writer_head`、`parent_head` |
+| `fault.workspace_conflict` | 集成冲突 | `scope_id`、`parent_scope_id`、`conflict_paths`、`conflict_kind`、`base_commit`、`writer_head`、`parent_head` |
 | `fault.scope_quiesce_failed` | 闸门未能静止 | `action`、`error` |
 | `workspace.claim_rejected` | claims 强制档拒绝建区 | `scope_key`、`claims`、`conflicts` |
+| `workspace.inner_git_publish` | Run 以 `completed` 收尾的发布之后 | `run_id`、`status`（`published` / `pending` / `failed` / `skipped`）、`reason` |
+| `workspace.inner_git_rollback` | 作用域因回滚被废弃且留有内层快照 | `scope_id`、`scope_epoch`、`backup_ref`（该代次内层快照的引用名） |
 
 ## 15. 边界与已知限制
 
@@ -730,14 +851,29 @@ graph 驱动与内核之间经 SDK（`plugin/workspace.py`）的动作与通知�
 | 17 | 工作区配置不随重载变更 | 已发过工作区动作的 Run 上，改动了总开关、manifest、冲突档位或 claims 档位的重载被拒绝（§10）；要换配置须新建 Run |
 | 18 | 操作日志整账重写 | 每次状态迁移把全部操作 JSON 同步重写一遍且不清理（§11）：单个 run 可接受，长 run 线性变慢 |
 | 19 | `rebuildable` 重建未实现 | 声明只产生留空与排除效果：建区不从 seed 物化、不进检查点提交与集成线；重建脚本与验收从不调用，回滚后同样留空。需要产物在位的路径暂按 `checkpointed` 纳入或移出工作目录 |
+| 20 | 内层 git 托管默认关闭 | `inner_git: off` 保持 worktree 形态：节点看不到原项目历史，`git commit` 落在外层作用域分支。要节点用上原项目 git 须显式开启 `checkpointed`（§3.2） |
+| 21 | 根 `.git` 是文件 | linked worktree / 子模块形态在内层 git 托管下显式拒绝建树（§3.2）；`off` 档不镜像内层状态，行为同前 |
+| 22 | shallow、LFS、partial clone、`extensions.worktreeConfig`、`core.splitIndex` | shallow 显式拒绝建树（§3.2）；其余形态不做专门处理也不拒绝：LFS 对象与 promisor 缺失对象不随基线打包，节点用到时按自己的 config 取回 |
+| 23 | 非根作用域下建区 | 内层 git 托管本期只支持集成根下的节点作用域，父作用域不是根的建区请求显式拒绝（子代理级作用域不在落地范围，ADR-0001 D20） |
+| 24 | reflog、stash、进行中的 merge / rebase | 不跨检查点：内层快照只含 HEAD、引用与暂存区。`refs/stash`、remotes、notes 等引用随快照保存，并在写者接管内层线时带到下游，但它们的变化本身不触发接管 |
+| 25 | 运行期在节点内新建嵌套仓 / 子模块 / linked worktree | 两档一致，沿用第 11 条：按 gitlink 落账，不做专门处理。节点把工作区根目录改成 linked worktree / 子模块形态时终态捕获失败 |
+| 26 | 节点 `commit --amend` / `reset` 丢失的中间提交 | 只保证检查点时刻的状态；检查点之间未被打快照且无引用的提交不承诺找回 |
+| 27 | 同一节点内并发 git 命令 | 不串行化；`index.lock` 等锁冲突按 git 原生报错落为该命令失败，不自动清锁 |
+| 28 | 只暂存未提交的改动 | 暂存状态随接管内层线的写者传给下游；没改 HEAD 与分支、标签的写者不触发接管，它新暂存的内容在下游显示为未暂存修改（文件仍在） |
+| 29 | 节点进程环境 | 节点显式 `git --git-dir=<外层 repo.git>` 或 `git -C <WORK_DIR>` 操作外层 / 根仓属协作式隔离之外的越界，按现有失败路径或 `file_provenance` 审计处理 |
+| 30 | 大对象库基线导入 | 内层基线导入按可达对象打包，耗时与历史规模成正比，松散对象很多的仓明显慢于已打包的仓（ADR-0001 的量化记录） |
+| 31 | 并行写者都改了内层 git | 后到者的集成按 `inner_git` 冲突拒绝（§8.4），不自动合并两条历史；节点重试自当前线重建后可通过 |
+| 32 | 已提交进不进集成线路径的内层改动 | writer_local 等路径上的内层提交不随集成线传播，下游以建区时物化的文件为准，`git status` 把它显示为已修改 |
+| 33 | 发布之后回滚 | 已合并回退只回退根目录文件与私有仓里的内层线，用户仓要到 Run 再次以 `completed` 收尾发布时才更新 |
 
 ## 16. 测试层次
 
 | 层 | 内容 | 位置 |
 |---|---|---|
 | 单元 | 作用域记录、闸门、两档冲突判定（strict 全事件对、git_merge 可合并性）、按路径集成树、四组合路径策略、claims、两层 epoch 幂等、操作日志崩溃恢复、集成线回退、树运行时 | `packages/kernel/kernel_tests/workspace/`、`packages/kernel/kernel_tests/checkpoints/` |
-| 执行桥 | 真实 git 的建区 / 终态 / 集成 / 废弃 / 回退、检查点落账、树不在内存时重建、故障事件 | `packages/kernel/kernel_tests/unit/run_plane/test_workspace_bridge.py` |
-| 引擎与 run 平面 | 未合并 / 已合并 / 批量回滚链、暂停期推进、换序重放冲突、定义重载、崩溃恢复、修复闭环协议端到端 | `packages/plugins/graph/tests/`（`driver/`、`test_rollback_run_plane.py`、`test_batch_rollback_run_plane.py`、`test_reload_run_plane.py`、`test_rsi_repair_loop_e2e.py`） |
+| 单元：内层 git | 快照 manifest、前置校验、快照仓储（`test_inner_git.py`）；节点用原项目 git、单写者接管、并行写者拒绝、两类回滚、发布（`test_inner_git_orchestration.py`）；引用事务前后的崩溃恢复（`test_inner_git_recovery.py`）；托管档的树运行时装配（`test_tree_runtime.py`） | `packages/kernel/kernel_tests/workspace/` |
+| 执行桥 | 真实 git 的建区 / 终态 / 集成 / 废弃 / 回退、检查点落账、树不在内存时重建、故障事件（`test_workspace_bridge.py`）；带内层快照的检查点行、冲突类型透传、回滚备份事件、运行结束发布（`test_inner_git_bridge.py`） | `packages/kernel/kernel_tests/unit/run_plane/` |
+| 引擎与 run 平面 | 未合并 / 已合并 / 批量回滚链、暂停期推进、换序重放冲突、定义重载、崩溃恢复、修复闭环协议端到端；工作流自建仓、分支 / 标签 / 合并、发布到用户仓与两类回滚的内层一致性（`test_inner_git_run_plane.py`） | `packages/plugins/graph/tests/`（`driver/`、`test_rollback_run_plane.py`、`test_batch_rollback_run_plane.py`、`test_reload_run_plane.py`、`test_rsi_repair_loop_e2e.py`） |
 | 架构门禁 | 受保护成员访问、git 子进程出口、core 不 import 插件、工作区与检查点核心只经 RunCoordinator | `tests/architecture/` |
 | 冒烟 | claude_sdk 节点级冒烟（真实模型 3 例 + 离线 3 例） | `packages/kernel/kernel_tests/regression/traceback_live/` |
 
@@ -777,3 +913,13 @@ graph 驱动与内核之间经 SDK（`plugin/workspace.py`）的动作与通知�
 32. **修复闭环协议**：以暂停调用为序列起点——暂停 → 导出 → 重载（模拟修复）→ 异步回滚 → 轮询至完成后 resume → 下游继续 → 整图完成；回执可核对，旧代次检查点请求被拒。
 33. **重载不改工作区配置**：已发过工作区动作的 Run 上，改动了总开关或 manifest 的重载被拒绝，Run 保持原定义与暂停态；尚未发过工作区动作时新配置随首个建区动作生效。
 34. **嵌套仓拒绝建树**：根目录含嵌套 git 仓 / 子模块时基线导入显式失败并点名 gitlink 路径，不留私有仓；移除嵌套仓的 `.git` 后可直接重试建树。
+35. **内层 git 关闭时行为不变**：`inner_git: off` 全量既有用例通过，节点仍为外层 worktree、内层 git 只留基线归档。
+36. **节点可用原项目 git**：`checkpointed` 下节点工作区 `git log` 见原项目历史，`git show` / `git blame` 任一原项目提交可用，`git status` 与用户仓基线一致——未跟踪的仍未跟踪、忽略的仍忽略。
+37. **工作流自建仓**：基线没有 `.git` 时节点工作区里也没有 `.git`，节点自己 `git init -b main` 与提交照常成功，`rev-parse --show-toplevel` 是节点工作区；下游节点见建仓节点的分支与提交，未提交的文件仍是未提交。
+38. **单写者接管**：节点 `git commit` 保留原作者、信息、时间；下游节点的 HEAD、分支、标签与写者留下的仓一致，历史里没有内核造的提交。
+39. **并行写者拒绝**：两个并行节点都改了内层 git 时后到者的集成以 `conflict_kind=inner_git` 拒绝，外层线头与内层线零变化；只改文件不改内层 git 的并行节点照常集成。
+40. **未合并回滚的内层一致性**：目标工作区 `git log` 不含被撤销的提交，被撤销的提交在该代次的内层快照引用下可找回，`workspace.inner_git_rollback` 事件给出引用。
+41. **已合并回滚的双线回退**：外层线头与内层线同时回退；改了内层 git 的保留者按原集成序接管内层线，原提交对象 ID 不变；保留者依赖被回滚节点的提交时整个回退被拒。
+42. **运行结束发布**：`completed` 的 Run 把内层线发布到用户仓，根目录的 HEAD、分支、标签与最后一个节点留下的仓一致；运行期间用户在根目录提交或切分支时发布 `pending`、不覆盖；发布后回滚重跑的 Run 再次发布照常成功；`stopped` / `failed` 不发布。
+43. **托管目录不进用户提交**：`.workflow-controller/.gitignore` 使根目录 `git add -A` 不带入托管目录；用户仓已跟踪该路径时建树被拒。
+44. **两条线的引用同批移动**：集成在引用事务之后崩溃（新头已记或未记）重启后补账收尾（作用域转已集成、根检出同步、`integration` 检查点行）；集成线回退在引用事务之前崩溃时补账把两条线移到已记新头；引用出现第三方值即停止并报告分叉。

@@ -89,7 +89,11 @@ from workflow_controller.core.workspace.claims import (
     WORKSPACE_CLAIM_REJECTED_EVENT,
     ClaimRejectedError,
 )
+from workflow_controller.core.workspace.inner_git import PUBLISH_FAILED
 from workflow_controller.core.workspace.manager import RetractTarget, ScopeQuiesceFailedError
+from workflow_controller.core.workspace.repository import (
+    purge_git_locator_env as _purge_git_locator_env,
+)
 from workflow_controller.core.workspace.tree_runtime import WorkspaceTreeRuntime, load_tree_config
 from workflow_controller.plugin.run_driver import (
     START_LIKE_ACTIONS,
@@ -146,7 +150,7 @@ from workflow_controller.watchdog.fault import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping
+    from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 
     from workflow_controller.core.orchestrator import Orchestrator, SessionFacts
     from workflow_controller.core.runs import RunRecord, RunStore, SessionRunAffiliationRecord
@@ -846,15 +850,20 @@ def _node_id_of_context(context: str | None) -> str | None:
 
 
 def _workspace_conflict_payload(conflict: IntegrationConflict) -> dict[str, Any]:
-    """集成冲突的 run 键事件 payload：路径、双方身份、双侧提交与共同基准。"""
+    """集成冲突的 run 键事件 payload：路径、冲突种类、双方身份、双侧提交与共同基准。"""
     return {
         "scope_id": conflict.writer_scope_id,
         "parent_scope_id": conflict.parent_scope_id,
         "conflict_paths": list(conflict.conflict_paths),
+        "conflict_kind": conflict.conflict_kind,
         "base_commit": conflict.base_commit,
         "writer_head": conflict.writer_head,
         "parent_head": conflict.parent_head,
     }
+
+
+WORKSPACE_INNER_GIT_ROLLBACK_EVENT = "workspace.inner_git_rollback"
+WORKSPACE_INNER_GIT_PUBLISH_EVENT = "workspace.inner_git_publish"
 
 
 class RunCoordinator:
@@ -864,6 +873,11 @@ class RunCoordinator:
     所属 run 的任务内、经有界线程池与超时守护执行；API 协程经通知 FIFO
     与应答通道交互，不直调驱动。
     """
+
+    @staticmethod
+    def purge_git_locator_env() -> tuple[str, ...]:
+        """清理进程环境里残留的 git 定位变量，供启动阶段调用。"""
+        return _purge_git_locator_env()
 
     def __init__(
         self,
@@ -1546,9 +1560,49 @@ class RunCoordinator:
         """档位落账 + 派生缓存同步。"""
         await self._apply_pause_state(run_id, rt, status, pause_reason)
 
-    async def finish_run(self, run_id: str, finish_status: str) -> RunRecord:
-        """run 落终态并返回记录行。"""
-        return (await self._run_store.finish(run_id, finish_status)).record
+    async def finish_run(
+        self, run_id: str, finish_status: str, *, error: str | None = None
+    ) -> RunRecord:
+        """run 落终态并返回记录行。
+
+        驱动的 FinishRun 与终态序列的落账都经此：已终态不覆账；completed 且开启
+        内层 git 托管时先发布内层线，发布失败落 failed，用户仓被改动则照常完成。
+        """
+        existing = await self._run_store.get(run_id)
+        if existing.status in TERMINAL_STATUSES:
+            return existing
+        if finish_status == RunStatus.COMPLETED.value:
+            failure = await self._publish_inner_git(run_id)
+            if failure is not None:
+                return (
+                    await self._run_store.finish(run_id, RunStatus.FAILED.value, error=failure)
+                ).record
+        return (await self._run_store.finish(run_id, finish_status, error=error)).record
+
+    async def _publish_inner_git(self, run_id: str) -> str | None:
+        """completed 落账前的内层线发布，返回让 Run 落 failed 的错误串（None 表示照常完成）。"""
+        try:
+            tree = await self._ensure_workspace_tree_if_running(run_id)
+            status = await tree.publish_inner_git() if tree is not None and tree.inner_git else None
+        except Exception as exc:
+            failure = f"inner_git_publish_failed: {type(exc).__name__}: {exc}"
+            logger.warning("run %s 内层 git 发布失败：%s", run_id, failure, exc_info=True)
+            await self._emit_publish_event(run_id, status=PUBLISH_FAILED, reason=failure)
+            return failure
+        if status is not None:
+            await self._emit_publish_event(run_id, status=status, reason="run_completed")
+        return None
+
+    async def _emit_publish_event(self, run_id: str, *, status: str, reason: str) -> None:
+        """发布事件尽力落库，不中断终态收尾。"""
+        try:
+            await self._host.emit_run_event(
+                run_id, WORKSPACE_INNER_GIT_PUBLISH_EVENT, {"status": status, "reason": reason}
+            )
+        except Exception:
+            logger.warning(
+                "run %s 事件 %s 落库失败", run_id, WORKSPACE_INNER_GIT_PUBLISH_EVENT, exc_info=True
+            )
 
     async def sequence_run_terminal(
         self, run_id: str, *, finish_status: str | None, drain_timeout: float
@@ -2464,6 +2518,7 @@ class RunCoordinator:
                 integration_commit=prepared.integration_base_commit,
                 orchestration_state_ref=orchestration_ref,
                 claims=claims,
+                inner_git_commit=prepared.inner_snapshot,
             )
         except Exception as e:
             await self._reply_workspace_failure(rt, action, error=e)
@@ -2539,6 +2594,27 @@ class RunCoordinator:
         except Exception:
             logger.warning("run %s 事件 %s 落库失败", rt.run_id, event_type, exc_info=True)
 
+    async def _emit_inner_git_rollback_events(
+        self,
+        rt: RunRuntime,
+        tree: WorkspaceTreeRuntime,
+        abandoned: Sequence[tuple[str, int]],
+        *,
+        context: str | None,
+    ) -> None:
+        """被废弃的作用域留有内层快照时各落一条事件，带出备份引用（被撤销的提交可据此找回）。"""
+        if not tree.inner_git:
+            return
+        for scope_id, new_epoch in abandoned:
+            backup_ref = tree.inner_scope_ref(scope_id, new_epoch - 1)
+            if await tree.repository.resolve_ref(backup_ref) is not None:
+                await self._emit_run_event_best_effort(
+                    rt,
+                    WORKSPACE_INNER_GIT_ROLLBACK_EVENT,
+                    {"scope_id": scope_id, "scope_epoch": new_epoch - 1, "backup_ref": backup_ref},
+                    context=context,
+                )
+
     async def _execute_workspace_terminal(
         self, rt: RunRuntime, action: CommitScopeTerminal
     ) -> None:
@@ -2572,6 +2648,11 @@ class RunCoordinator:
                 workspace_commit=commit,
                 integration_commit=integration_head,
                 orchestration_state_ref=orchestration_ref,
+                inner_git_commit=(
+                    await tree.inner_snapshot_of(scope.scope_id, scope.scope_epoch)
+                    if tree.inner_git
+                    else None
+                ),
             )
         except Exception as e:
             await self._reply_workspace_failure(rt, action, error=e)
@@ -2648,6 +2729,7 @@ class RunCoordinator:
                 base_commit=conflict.base_commit,
                 writer_head=conflict.writer_head,
                 parent_head=conflict.parent_head,
+                conflict_kind=conflict.conflict_kind,
                 context=action.context,
             ),
         )
@@ -2688,6 +2770,12 @@ class RunCoordinator:
         except Exception as e:
             await self._reply_workspace_failure(rt, action, error=e)
             return
+        await self._emit_inner_git_rollback_events(
+            rt,
+            tree,
+            [(abandoned.scope_id, abandoned.new_scope_epoch), *abandoned.abandoned_descendants],
+            context=action.context,
+        )
         self._notify(
             rt.run_id,
             ScopeAbandoned(
@@ -2749,6 +2837,9 @@ class RunCoordinator:
         except Exception as e:
             await self._reply_workspace_failure(rt, action, error=e)
             return
+        await self._emit_inner_git_rollback_events(
+            rt, tree, result.invalidated, context=action.context
+        )
         self._notify(
             rt.run_id,
             IntegrationLineRetracted(
@@ -2835,9 +2926,9 @@ class RunCoordinator:
         await self._terminal.sequence(
             rt.run_id, finish_status=None, drain_timeout=STOP_DRAIN_TIMEOUT_S
         )
-        # 已终态（竞态落败，如扫掠期间 stop 先落账）不覆账
+        # 已终态（竞态落败，如扫掠期间 stop 先落账）不覆账；completed 路径先发布内层线
         with contextlib.suppress(Exception):
-            await self._run_store.finish(rt.run_id, action.outcome.value, error=action.summary)
+            await self.finish_run(rt.run_id, action.outcome.value, error=action.summary)
 
     async def _persist_snapshot(self, rt: RunRuntime) -> None:
         """边界快照：动作批后/控制后/收尾前；最新 + 追加历史两落点。"""

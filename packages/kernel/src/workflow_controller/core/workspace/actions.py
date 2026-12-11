@@ -96,6 +96,7 @@ class ScopeWorkspacePrepared:
     base_commit: str  # 工作区基线提交（含物化产物），文件恢复起点
     integration_base_commit: str  # 建区时的父集成头
     workspace_path: str  # 工作区目录路径
+    inner_snapshot: str | None = None  # 内层 git 托管下内层仓据以恢复的快照提交
 
 
 @dataclass(frozen=True)

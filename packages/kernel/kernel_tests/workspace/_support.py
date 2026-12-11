@@ -94,6 +94,44 @@ def make_user_root(root: Path) -> None:
     (root / "op" / "build" / "artifact.bin").write_bytes(b"\x00\x01artifact")
 
 
+def node_git(args: Sequence[str], cwd: Path, *, check: bool = True) -> str:
+    """模拟节点在自己的工作区里执行 git：带提交身份、禁自动 gc，失败即断言（check 为假时放行）。"""
+    env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "node-agent",
+        "GIT_AUTHOR_EMAIL": "node-agent@local",
+        "GIT_COMMITTER_NAME": "node-agent",
+        "GIT_COMMITTER_EMAIL": "node-agent@local",
+        "GIT_TERMINAL_PROMPT": "0",
+    }
+    proc = subprocess.run(
+        [_GIT, "-c", "gc.auto=0", "-c", "commit.gpgsign=false", *args],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        check=False,
+        env=env,
+    )
+    assert check is False or proc.returncode == 0, proc.stderr
+    return proc.stdout
+
+
+def make_user_git_root(root: Path) -> None:
+    """内层 git 托管的用户现场：带历史的用户仓、分支、注释标签、未跟踪 / 被忽略文件与已跟踪的日志。"""
+    make_user_root(root)
+    node_git(["init", "-q", "-b", "main"], root)
+    (root / ".gitignore").write_text("op/\n*.log\n", encoding="utf-8")
+    node_git(["add", "-A"], root)
+    node_git(["commit", "-qm", "c1: design"], root)
+    node_git(["checkout", "-q", "-b", "feature"], root)
+    node_git(["checkout", "-q", "main"], root)
+    node_git(["tag", "-a", "v1", "-m", "release 1"], root)
+    # 已跟踪、路径又属于 writer_local 的文件（run.log 命中默认的 writer_local 路径规格）
+    node_git(["add", "-f", "run.log"], root)
+    node_git(["commit", "-qm", "c2: track run.log"], root)
+    (root / "notes.md").write_text("untracked\n", encoding="utf-8")
+
+
 def at_rest(record: ScopeRecord) -> ScopeRecord:
     """闸门迁移不落表，行里的闸门状态只是最近一次其它字段落表时的值：比较时按稳态（运行）看。"""
     return replace(record, gate_state=ScopeGateState.RUNNING)
@@ -108,11 +146,20 @@ def build_workspace(
     claims_enforce: bool = False,
     scope_tree: ScopeTree | None = None,
     drain_background_writers: BackgroundDrainHook | None = None,
+    inner_git: bool = False,
+    fresh_root: bool = False,
 ) -> tuple[Path, WorkspaceRepository, WorkspaceManager]:
-    """装配根目录、私有仓与工作区管理器，不初始化根作用域；记录缺省只在内存维护。"""
+    """装配根目录、私有仓与工作区管理器，不初始化根作用域；记录缺省只在内存维护。
+
+    inner_git 为真时用户现场是带历史的 git 仓；fresh_root 为真时现场是没有 .git
+    的全新目录（内层 git 托管下仓由工作流自己建）。
+    """
     root = tmp_path / "root"
     root.mkdir()
-    make_user_root(root)
+    if inner_git and not fresh_root:
+        make_user_git_root(root)
+    else:
+        make_user_root(root)
     repository = WorkspaceRepository(root, tree_id)
     manager = WorkspaceManager(
         repository=repository,
@@ -122,6 +169,7 @@ def build_workspace(
         integration_coordinator=IntegrationCoordinator(repository, conflict_policy=conflict_policy),
         drain_background_writers=drain_background_writers,
         claims_enforce=claims_enforce,
+        inner_git=inner_git,
     )
     return root, repository, manager
 

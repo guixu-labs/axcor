@@ -517,7 +517,7 @@ run 平面的事件不走 session 事件总线，写守护进程级单库里的 
 | `projection_updated` | 驱动投影有变更 | 通知消费方重新读取 `GET /api/v1/runs/{id}/state` |
 | `node_rollback` / `nodes_rollback` | 回滚链落账 | 实际重置集 `reset`、`discarded`、`restored`、`new_gen`、`new_root_epoch`、`reason`；批量事件另带 `targets`、`merged_from`、`line_retracted_to`、`preserved` |
 | `definition_reloaded` | 暂停态重载工作流定义成功 | `workflow`、`added_nodes`、`yaml_path` |
-| `fault.workspace_conflict` | 节点集成冲突 | `scope_id`、`parent_scope_id`、`conflict_paths`、`base_commit`、`writer_head`、`parent_head` |
+| `fault.workspace_conflict` | 节点集成冲突 | `scope_id`、`parent_scope_id`、`conflict_paths`、`conflict_kind`（`files` / `inner_git`）、`base_commit`、`writer_head`、`parent_head` |
 | `fault.scope_quiesce_failed` | 工作区闸门未能静止、操作未执行 | `action`、`error` |
 | `workspace.claim_rejected` | `claims.enforce` 开启时节点建区被拒 | `scope_key`、`claims`、`conflicts[{holder_scope_id, claims}]` |
 

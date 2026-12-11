@@ -18,7 +18,8 @@ scope_checkpoints 表住项目库 events.db，建表归 run 记录库的统一�
 本模块只提供读写面、不自行建表。每行绑定「文件态提交引用 + 可选对话恢复
 定位点 + 不透明编排状态引用」；文件提交引用必须先于行存在（record 入口强制
 workspace_commit 必填）。遗留插件在同一库内维护自己的旧检查点表，以旧列集
-继续读写，与本表互不相扰。
+继续读写，与本表互不相扰。内层 git 托管下另以 inner_git_commit 登记内层快照，
+integration 触发行把外层线头映射到该时刻的根内层快照。
 """
 
 from __future__ import annotations
@@ -49,11 +50,12 @@ if TYPE_CHECKING:
 
 
 class CheckpointTrigger(StrEnum):
-    """检查点触发时机：作用域建立 / 派发屏障内 / 会话终态。"""
+    """检查点触发时机：作用域建立 / 派发屏障内 / 会话终态 / 内层 git 集成点。"""
 
     SCOPE_START = "scope_start"
     BEFORE_CHILD = "before_child"
     TERMINAL = "terminal"
+    INTEGRATION = "integration"
 
 
 class BarrierQuality(StrEnum):
@@ -91,6 +93,7 @@ class ScopeCheckpoint:
     parent_scope_id: str | None = None
     workspace_branch: str | None = None
     integration_commit: str | None = None
+    inner_git_commit: str | None = None
     dispatch_anchor: DispatchAnchor | None = None
     child_session_map: dict[str, str] | None = None
     claims: tuple[str, ...] = ()
@@ -113,6 +116,7 @@ SCOPE_CHECKPOINTS_DDL = """
         workspace_branch TEXT,
         workspace_commit TEXT,
         integration_commit TEXT,
+        inner_git_commit TEXT,
         dispatch_anchor TEXT,
         child_session_map TEXT,
         claims TEXT,
@@ -133,7 +137,8 @@ IDX_SCOPE_CHECKPOINTS_SCOPE_DDL = """
 _CHECKPOINT_COLUMNS = (
     "checkpoint_id, scope_id, scope_kind, parent_scope_id, scope_epoch, root_epoch, "
     "trigger, barrier_quality, workspace_branch, workspace_commit, integration_commit, "
-    "dispatch_anchor, child_session_map, claims, orchestration_state_ref, created_at, "
+    "inner_git_commit, dispatch_anchor, child_session_map, claims, orchestration_state_ref, "
+    "created_at, "
     "file_count, byte_size, status"
 )
 
@@ -155,6 +160,7 @@ def _row_to_checkpoint(row: sqlite3.Row) -> ScopeCheckpoint:
         workspace_branch=row["workspace_branch"],
         workspace_commit=row["workspace_commit"] or "",
         integration_commit=row["integration_commit"],
+        inner_git_commit=row["inner_git_commit"],
         dispatch_anchor=DispatchAnchor(**json.loads(anchor_raw)) if anchor_raw else None,
         child_session_map=dict(json.loads(child_map_raw)) if child_map_raw else None,
         claims=tuple(json.loads(claims_raw)) if claims_raw else (),
@@ -267,6 +273,7 @@ class CheckpointStore:
             checkpoint.workspace_branch,
             checkpoint.workspace_commit,
             checkpoint.integration_commit,
+            checkpoint.inner_git_commit,
             (
                 json.dumps(asdict(checkpoint.dispatch_anchor))
                 if checkpoint.dispatch_anchor is not None
@@ -443,6 +450,7 @@ def checkpoint_to_dict(checkpoint: ScopeCheckpoint) -> dict[str, Any]:
         "workspace_commit": checkpoint.workspace_commit,
         "workspace_branch": checkpoint.workspace_branch,
         "integration_commit": checkpoint.integration_commit,
+        "inner_git_commit": checkpoint.inner_git_commit,
         "dispatch_anchor": asdict(checkpoint.dispatch_anchor)
         if checkpoint.dispatch_anchor is not None
         else None,

@@ -374,6 +374,48 @@ def test_integration_rejected_fails_node(tmp_path: Path) -> None:
     assert "out.txt" in reason
 
 
+def test_workspace_config_carries_inner_git_mode(tmp_path: Path) -> None:
+    """traceback.workspace.inner_git 进建区配置；未声明即 off。"""
+    nodes = [{"id": "a", "task_type": "bash", "command": "true"}]
+    driver = build_driver(
+        tmp_path, nodes, traceback={"enabled": True, "workspace": {"inner_git": "checkpointed"}}
+    )
+    assert pick(decide(driver), PrepareScopeWorkspace)[0].config.inner_git == "checkpointed"
+
+    off = build_driver(tmp_path, nodes, traceback={"enabled": True})
+    assert pick(decide(off), PrepareScopeWorkspace)[0].config.inner_git == "off"
+
+
+def test_inner_conflict_rejection_names_conflict_kind(tmp_path: Path) -> None:
+    """内层 git 冲突没有冲突路径：失败原因点名冲突种类。"""
+    driver = build_driver(tmp_path, [_verify_bash_node()], traceback=_TRACEBACK_CFG)
+    decide(driver)
+    decide(driver, (prepared_note("node=a"),))  # type: ignore[arg-type]
+    decide(driver, (proc_exit("node=a", 0),))
+    decide(driver, (terminal_note("node=a"),))  # type: ignore[arg-type]
+    decide(driver, (proc_exit("node=a/verify", 0),))
+
+    decide(
+        driver,
+        (
+            ScopeIntegrationRejected(
+                scope_id="a-w1",
+                parent_scope_id="run-1-root",
+                conflict_paths=(),
+                base_commit="b" * 40,
+                writer_head="w" * 40,
+                parent_head="p" * 40,
+                conflict_kind="inner_git",
+                context="node=a",
+            ),
+        ),
+    )
+
+    assert driver.state.status("a") == "failed"
+    reason = driver.state.snapshot()["nodes"]["a"].get("failure_reason") or ""
+    assert "集成冲突 (inner_git)" in reason
+
+
 def test_retry_abandons_stale_scope_before_rebuild(tmp_path: Path) -> None:
     """验收失败重试先废弃旧作用域再建新：回执到达前不建区、档案随之清理。"""
     driver = build_driver(
