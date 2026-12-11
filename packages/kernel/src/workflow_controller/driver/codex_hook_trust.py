@@ -91,7 +91,7 @@ async def check_codex_hook_trust(
             "id": 0,
             "method": "initialize",
             "params": {
-                "clientInfo": {"name": "axcor", "version": "1"},
+                "clientInfo": {"name": "workflow-controller", "version": "1"},
                 "capabilities": {"experimentalApi": True},
             },
         },
@@ -131,7 +131,7 @@ async def _send_app_server_request(
 
 
 def _expected_hooks() -> dict[str, str]:
-    """Identify the command declared for every axcor-managed Codex hook."""
+    """Identify the command declared for every managed Codex hook."""
     return {
         event[0].lower() + event[1:]: hook["command"]
         for event, groups in CodexHookConfigWriter.build_config()["hooks"].items()

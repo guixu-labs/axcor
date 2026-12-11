@@ -643,7 +643,7 @@ class SessionAPI:
             native_session_id = row["native_session_id"]
             config = json.loads(row["config_json"] or "{}")
             if not isinstance(config, dict):
-                raise ValueError("Invalid stored Axcor session configuration")
+                raise ValueError("Invalid stored session configuration")
             name = config.get("name") or row["name"]
         else:
             native_session_id = session.native_session_id
@@ -667,7 +667,7 @@ class SessionAPI:
         }
 
     def locate_transcript_source(self, session_id: str) -> dict[str, Any]:
-        """按 Axcor 会话 ID 返回已有转录文件的定位结果。
+        """按会话 ID 返回已有转录文件的定位结果。
 
         业务失败（会话不存在、原生 ID 未登记、存储配置损坏、文件缺失）返回 ok:false。
         SQLite 锁忙等基础设施故障由 HTTP 层返回 500。
@@ -675,10 +675,10 @@ class SessionAPI:
         try:
             context = self.transcript_context(session_id)
             if context is None:
-                return {"ok": False, "error": "Axcor session not found"}
+                return {"ok": False, "error": "Session not found"}
             native_id = context["native_session_id"]
             if not native_id:
-                return {"ok": False, "error": "Axcor session has no native session ID"}
+                return {"ok": False, "error": "Session has no native session ID"}
             runtime = context["runtime"] or self.effective_runtime(session_id)
             cwd = context["cwd"]
             env_overrides = context["env_overrides"]

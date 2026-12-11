@@ -25,7 +25,7 @@
 
 ## 前置
 
-- 安装 Axcor 和 graph 插件，运行 `workflow-controller serve`（默认端口 18600），再连接支持 graph 面板的前端。
+- 安装 workflow-controller 和 graph 插件，运行 `workflow-controller serve`（默认端口 18600），再连接支持 graph 面板的前端。
 - graph plugin 默认启用；若曾关闭，Settings 里重新打开。
 - agent 节点走 `opencode` runtime，需配好全局 opencode provider
   （`~/.config/opencode/opencode.json`）。

@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""通过真实监听端口验证独立 Axcor 后端。"""
+"""通过真实监听端口验证独立 HTTP 后端。"""
 
 from __future__ import annotations
 

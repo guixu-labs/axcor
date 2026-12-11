@@ -139,10 +139,10 @@ class TranscriptSourceFailure(BaseModel):
     response_model=TranscriptSourceSuccess | TranscriptSourceFailure,
 )
 async def get_transcript_source(
-    session_id: Annotated[str, Path(description="Axcor 会话 ID。")],
+    session_id: Annotated[str, Path(description="会话 ID。")],
     request: Request,
 ) -> dict[str, Any]:
-    """按 Axcor 会话 ID 查询服务端转录源。"""
+    """按会话 ID 查询服务端转录源。"""
     return await asyncio.to_thread(
         get_core_api(request).session.locate_transcript_source, session_id
     )
