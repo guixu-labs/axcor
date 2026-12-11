@@ -427,11 +427,22 @@ async def test_wait_close_terminal_state_releases_child(tmp_path, state):
 
 
 @pytest.mark.asyncio
-async def test_monitor_rejects_wrong_parent_and_finds_delayed_rollout(tmp_path):
+async def test_monitor_rejects_wrong_parent_and_finds_delayed_rollout(tmp_path, monkeypatch):
     progress: list[dict[str, Any]] = []
+    find_count = 0
 
     async def on_progress(_session_id: str, data: dict[str, Any]) -> None:
         progress.append(data)
+
+    actual_find_rollout_file = codex_store.find_rollout_file
+
+    def record_find_rollout_file(codex_home: Path, child_thread_id: str) -> Path | None:
+        """记录查找次数，供测试等待错误父线程被拒绝后重试。"""
+        nonlocal find_count
+        find_count += 1
+        return actual_find_rollout_file(codex_home, child_thread_id)
+
+    monkeypatch.setattr(codex_store, "find_rollout_file", record_find_rollout_file)
 
     hooks = DriverHooks(session_id="sid", on_subagent_progress=on_progress)
     write_rollout(
@@ -447,12 +458,13 @@ async def test_monitor_rejects_wrong_parent_and_finds_delayed_rollout(tmp_path):
             },
         ),
     )
+    # 发现窗口留出 CI 线程调度余量，避免延迟创建的 rollout 被误判为缺失。
     monitor = SubagentProgressMonitor(
         hooks=hooks,
         session_id="sid",
         codex_home=tmp_path,
         poll_interval=0.01,
-        discovery_timeout=0.2,
+        discovery_timeout=1.0,
     )
     await monitor.handle_fact({"kind": "parent_started", "parent_id": PARENT_ID})
     await monitor.handle_fact(
@@ -464,7 +476,9 @@ async def test_monitor_rejects_wrong_parent_and_finds_delayed_rollout(tmp_path):
         }
     )
     await monitor.notify_subagent_started(CHILD_ID)
-    await asyncio.sleep(0.05)
+    # 正确实现会拒绝并再次查找；误接受时会停止查找或直接产生错误进度。
+    await wait_until(lambda: find_count >= 2 or bool(progress), timeout=1.0)
+    assert find_count >= 2
     assert progress == []
 
     write_rollout(
@@ -480,8 +494,11 @@ async def test_monitor_rejects_wrong_parent_and_finds_delayed_rollout(tmp_path):
             },
         ),
     )
-    await asyncio.sleep(0.15)
-    assert progress and progress[-1]["messages"] == [{"type": "text", "text": "对"}]
+    expected_messages = [{"type": "text", "text": "对"}]
+    await wait_until(
+        lambda: [item["messages"] for item in progress] == [expected_messages],
+        timeout=1.0,
+    )
     await monitor.finish()
 
 
