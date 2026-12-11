@@ -1,0 +1,30 @@
+# 情形二专用世界：未合并的祖先与它的 DAG 后代
+# mid 的验收默认失败；测试在控制目录放下 mid.pass 之后的那一轮才通过。
+# leaf 用 run_on_failure 在 mid 失败后起步，停在闸门，于是「祖先与后代都未合并」。
+workflow: unmerged-descendant
+description: 情形二专用——未合并的祖先与它的 DAG 后代
+max_parallel: 4
+work_dir: .
+traceback:
+  enabled: true
+nodes:
+  - id: seed
+    task_type: bash
+    command: echo seed > seed.txt
+    acceptance: &pass {enabled: true, type: script, script: "true"}
+
+  - id: mid          # 验收默认失败；测试放下 mid.pass 之后的那一轮才通过
+    task_type: bash
+    command: "echo mid > mid.txt; exec {{CTRL}}/hold mid"
+    depends_on: [seed]
+    acceptance:
+      enabled: true
+      type: script
+      script: "test -e {{CTRL}}/mid.pass"
+
+  - id: leaf         # mid 失败后仍起步（run_on_failure），停在闸门
+    task_type: bash
+    command: "echo leaf > leaf.txt; exec {{CTRL}}/hold leaf"
+    depends_on: [mid]
+    run_on_failure: true
+    acceptance: *pass

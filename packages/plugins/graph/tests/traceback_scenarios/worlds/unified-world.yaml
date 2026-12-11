@@ -1,0 +1,65 @@
+# 统一示例世界：traceback 回滚语义长测试的公共 DAG
+# CTRL 是测试经 run 参数注入的放行闸门目录，不写在 YAML 里。
+# 写者节点先写自己的产物，再停在闸门：exec {{CTRL}}/hold <节点>
+# exec 让闸门脚本顶替 bash，直接成为宿主管理的子进程：被杀后由 asyncio 及时回收，
+# 各平台行为一致（否则 macOS 的 bash 3.2 会另外 fork 一个子 shell 跑脚本）。
+# 何时放行由场景脚本决定，所以「节点建区时集成线走到哪」完全确定。
+workflow: unified-world
+description: U 是公共上游；A、B 两条支线在 E 汇合；F、G 并行，G 晚启动
+max_parallel: 8            # 大于同时运行的节点数，排除排队干扰
+work_dir: .
+traceback:
+  enabled: true
+nodes:
+  - id: U
+    task_type: bash
+    command: echo u > u.txt
+    acceptance: &pass {enabled: true, type: script, script: "true"}
+
+  - id: A
+    task_type: bash
+    command: "echo a > a.txt; exec {{CTRL}}/hold A"
+    depends_on: [U]
+    acceptance: *pass
+
+  - id: B
+    task_type: bash
+    command: "echo b > b.txt; exec {{CTRL}}/hold B"
+    depends_on: [U]
+    acceptance: *pass
+
+  - id: F
+    task_type: bash
+    command: "echo f > f.txt; exec {{CTRL}}/hold F"
+    depends_on: [U]
+    acceptance: *pass
+
+  # 晚启动闸门：不改文件（空集成，线上不留提交），只为把 G 的建区推迟到测试放行之后
+  - id: late
+    task_type: bash
+    command: "exec {{CTRL}}/hold late"
+    depends_on: [U]
+
+  - id: G
+    task_type: bash
+    command: "echo g > g.txt; exec {{CTRL}}/hold G"
+    depends_on: [U, late]
+    acceptance: *pass
+
+  - id: C
+    task_type: bash
+    command: "echo c > c.txt; exec {{CTRL}}/hold C"
+    depends_on: [A]
+    acceptance: *pass
+
+  - id: D
+    task_type: bash
+    command: "echo d > d.txt; exec {{CTRL}}/hold D"
+    depends_on: [B]
+    acceptance: *pass
+
+  - id: E
+    task_type: bash
+    command: "echo e > e.txt; exec {{CTRL}}/hold E"
+    depends_on: [C, D]
+    acceptance: *pass

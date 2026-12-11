@@ -984,3 +984,46 @@ def test_stale_mapping_at_advance_fails_operation_zero_change(tmp_path: Path) ->
     assert "映射已变化" in (op["error"] or "")
     assert driver.state.gen("a") == 0
     assert driver.state.status("a") == "running"
+
+
+@pytest.mark.xfail(
+    strict=True,
+    raises=AssertionError,
+    reason="缺口④：建区回执晚于回退回执到达的节点漏出 reset 集",
+)
+def test_node_whose_prepare_receipt_arrives_after_the_retraction_is_reset(
+    tmp_path: Path,
+) -> None:
+    """缺口④：建区回执晚于回退回执到达的节点，应随核心的失效清单一起被重置。
+
+    a 集成后 c 发出建区动作：核心已建区（基线含 a 的集成提交），驱动还没收到
+    建区回执，档案里没有 c 的工作区映射。此时回滚 a，回退回执的失效清单里有
+    c-w1，谱系失效计划却只认得出 a——c 保持 running、第 0 代。世界级难以确定
+    性地造出这个窗口，所以在驱动层用合成回执固定这个时序。
+    """
+    driver = build_driver(
+        tmp_path,
+        [_bash_node("a"), _bash_node("b"), _bash_node("c", depends_on=["a"])],
+        traceback=_TRACEBACK_CFG,
+        max_parallel=8,
+    )
+    decide(driver)  # a、b 建区
+    decide(driver, (_prepared("a"), _prepared("b")))  # type: ignore[arg-type]
+    _drive_passed(driver, "a")  # a 集成；c 就绪并发出建区动作，回执未到
+    _drive_passed(driver, "b")
+    assert driver.state.status("c") == "running"
+    assert driver.state.node_workspace("c") is None  # 建区窗口：核心已建区，驱动尚无映射
+
+    driver.handle_op(
+        "rollback_nodes",
+        {
+            "targets": [{"node_id": "a", "expected_epoch": 1}],
+            "client_op_id": "co-1",
+            "expected_root_epoch": 1,
+        },
+    )
+    decide(driver)  # 发回退动作
+    decide(driver, (_retracted_note((("a-w1", 2), ("c-w1", 2)), ("b-w1",)),))  # 核心废弃了 a 与 c
+
+    assert _op_view(driver)["reset"] == ["a", "c"]
+    assert (driver.state.status("c"), driver.state.gen("c")) == ("pending", 1)
