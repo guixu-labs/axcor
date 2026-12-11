@@ -101,10 +101,12 @@ class RetractTarget:
 
 @dataclass(frozen=True)
 class _RetractionPlan:
-    """一次集成线回退的失效集与保留者重放序。"""
+    """一次集成线回退的失效集、保留者重放序与随线写者。"""
 
     invalidated: list[ScopeRecord]
     preserved: list[ReplayStep]
+    # 基线谱系不含目标集成提交的活动写者：工作区照旧，随线进新根代次
+    carried: list[ScopeRecord]
 
 
 class WorkspaceManagerError(RuntimeError):
@@ -366,11 +368,12 @@ class WorkspaceManager:
         校验），任一不满足即拒绝——根头、根工作树、根代次与记录零变化；
         根检出干净在闸门排空后复核，受理后到达的写入不被 reset 丢弃、
         同样须先经集成落账。失效集 = 目标集 ∪ 基线谱系含任一目标集成提交
-        的写者（含基于失效基线的活动写者）；保留者中最晚一条集成提交晚于
-        回退点的按原集成序重放（preserved 只列被重放者，空集成与回退点之
-        前的保留者不在内）；重放链先在对象库内构造、记新头后再推进引用与
-        根检出（落点取根记录的检出引用），根代次只随线动、失效作用域废
-        弃随后落账、操作日志落定。
+        的写者（含基于失效基线的活动写者）；基线谱系不含目标集成提交的活动
+        写者不重跑，随线带进新根代次、集成照常受理；保留者中最晚一条集成提
+        交晚于回退点的按原集成序重放（preserved 只列被重放者，空集成与回退
+        点之前的保留者不重放、不在其中）；重放链先在对象库内构造、记新头后
+        再推进引用与根检出（落点取根记录的检出引用），根代次只随线动、失效
+        作用域废弃随后落账、操作日志落定。
         """
         root_id = self._tree.root_scope_id
         if root_id is None:
@@ -440,6 +443,7 @@ class WorkspaceManager:
                     "target_commit": retract_commit,
                     "invalidated": [item.scope_id for item in plan.invalidated],
                     "preserved": [step.scope_id for step in plan.preserved],
+                    "carried": [item.scope_id for item in plan.carried],
                 },
             )
             try:
@@ -462,6 +466,8 @@ class WorkspaceManager:
                 new_root_epoch = await self._tree.advance_root_epoch(
                     expected_root_epoch=expected_root_epoch
                 )
+                # 基线仍有效的活动写者随线进新根代次：基线在回退后的线上依旧有效
+                await self._tree.carry_to_current_root_epoch(item.scope_id for item in plan.carried)
             else:
                 new_root_epoch = expected_root_epoch
             abandoned: list[tuple[str, int]] = []
@@ -483,6 +489,7 @@ class WorkspaceManager:
                     "target_commit": retract_commit,
                     "invalidated": abandoned,
                     "preserved": list(result.preserved),
+                    "carried": [item.scope_id for item in plan.carried],
                 },
             )
         return result
@@ -576,12 +583,14 @@ class WorkspaceManager:
         跑；不含则保留，重放判据取其最晚一条集成提交（同目标多次集成、
         回退点居中时最早一条不代表线上现状）——最晚集成提交严格晚于回
         退点的按原集成序重放，其余（回退点之前的集成、线上无集成提交的
-        空集成）原样保留不重放；基于失效基线的活动写者一并废弃。
+        空集成）原样保留不重放；活动写者同理按谱系分流——基于失效基线的
+        随失效集废弃，基线仍有效的随线进新根代次。
         """
         root_id = self._tree.root_scope_id or ""
         target_set = set(target_scope_ids)
         invalidated: list[ScopeRecord] = []
         preserved: list[ReplayStep] = []
+        carried: list[ScopeRecord] = []
         order = {scope_id: index for index, (scope_id, _commit) in enumerate(order_pairs)}
         integration_commits: dict[str, str] = {}
         for scope_id, commit in order_pairs:
@@ -610,13 +619,17 @@ class WorkspaceManager:
                         await self._verify_empty_integration(record)
                     elif not await self._coordinator.is_ancestor(integration, retract_commit):
                         preserved.append(await self._replay_step(record))
-            elif record.state in (ScopeState.ACTIVE, ScopeState.AWAITING_INTEGRATION) and consumed:
-                invalidated.append(record)
+            elif record.state in (ScopeState.ACTIVE, ScopeState.AWAITING_INTEGRATION):
+                if consumed:
+                    invalidated.append(record)
+                else:
+                    carried.append(record)
         target_records = [await self._require_scope(scope_id) for scope_id in target_scope_ids]
         preserved.sort(key=lambda step: order[step.scope_id])
         return _RetractionPlan(
             invalidated=[*target_records, *invalidated],
             preserved=preserved,
+            carried=carried,
         )
 
     async def _consumed_by_any_target(self, pivots: Iterable[str], base_commit: str) -> bool:
@@ -805,14 +818,14 @@ class WorkspaceManager:
         await self._tree.set_state(scope_id, ScopeState.INTEGRATED)
 
     async def complete_retraction_ledger(self, operation: SagaOperation) -> None:
-        """集成线回退的崩溃补账：根检出重同步、根代次推进与失效废弃按已生效事实补齐。
+        """集成线回退的崩溃补账：根检出重同步、根代次推进、随线写者换代与失效废弃按已生效事实补齐。
 
         只在引用推进确认后调用（操作处于已写阶段）；各步幂等——根代
-        次已推进到目标值或失效作用域已废弃时跳过，收尾结果按操作账
-        重建。引用推进与根检出同步是两步，崩溃可能停在「引用已新、
-        检出仍旧」的中间态：补账先把检出幂等重同步到已生效新头再补
-        账，否则下一次根侧状态提交会把旧线内容当未提交变化落回线上，
-        静默撤销回退。
+        次已推进到目标值、活动写者已在当前代次或失效作用域已废弃时跳
+        过，收尾结果按操作账重建。引用推进与根检出同步是两步，崩溃可
+        能停在「引用已新、检出仍旧」的中间态：补账先把检出幂等重同步到
+        已生效新头再补账，否则下一次根侧状态提交会把旧线内容当未提交变
+        化落回线上，静默撤销回退。
         """
         if operation.op_kind != "retract_integration_line":
             raise WorkspaceManagerError(f"非集成线回退操作：{operation.client_op_id}")
@@ -834,6 +847,14 @@ class WorkspaceManager:
                 raise WorkspaceManagerError(
                     f"根代次与回退操作对不上账：{operation.client_op_id}（current={current}）"
                 )
+        # 基线仍有效的活动写者随线进新根代次：失效清单之外的活动主写者（线未动时根代次
+        # 未推进，无事可做）
+        invalidated = {str(scope_id) for scope_id in operation.metadata.get("invalidated", ())}
+        await self._tree.carry_to_current_root_epoch(
+            record.scope_id
+            for record in await self._inflight_writers()
+            if record.scope_id not in invalidated
+        )
         # 收尾结果须列全失效集：编排层按回执里的作用域清单落失效账，重放时读的就是它
         abandoned: list[tuple[str, int]] = []
         for scope_id in operation.metadata.get("invalidated", ()):
@@ -854,8 +875,20 @@ class WorkspaceManager:
                 "target_commit": operation.metadata.get("target_commit"),
                 "invalidated": abandoned,
                 "preserved": list(operation.metadata.get("preserved", ())),
+                "carried": list(operation.metadata.get("carried", ())),
             },
         )
+
+    async def _inflight_writers(self) -> list[ScopeRecord]:
+        """集成线根下的活动主写者（活动 / 待集成）。"""
+        root_id = self._tree.root_scope_id
+        return [
+            record
+            for record in await self._tree.list_all_scopes()
+            if record.parent_scope_id == root_id
+            and record.scope_kind is ScopeKind.MAIN_WRITER
+            and record.state in (ScopeState.ACTIVE, ScopeState.AWAITING_INTEGRATION)
+        ]
 
     async def list_scopes(self) -> list[ScopeRecord]:
         """全部作用域记录行（根起深度优先）。"""

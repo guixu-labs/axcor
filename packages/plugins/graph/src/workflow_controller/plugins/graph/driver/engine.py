@@ -22,6 +22,8 @@
 重排、保留者不重跑）、批量链（rollback_nodes 单 operation 多目标：先集
 成线回退落谱系失效计划，再逐目标废弃落计划切片，回执即落账），op 只
 登记操作账并立即返回 operation_id，每一步都由 decide 驱动、回执接力。
+运行态回滚先停后废：被替换节点的 bash 进程在废弃动作派发前结束（已合并
+链的失效集到回退回执才确定，在其落账时结束）。
 当前定义换装走 reload_definition op：工厂侧翻译成 payload、暂停态下纯
 换装，节点状态与运行档案原样保留。
 """
@@ -159,6 +161,12 @@ def _node_writes(node: Mapping[str, Any]) -> tuple[str, ...]:
     return tuple(str(item) for item in writes if str(item))
 
 
+def _scope_node_id(scope_id: str) -> str:
+    """作用域键 → 所属节点：键由本驱动拼成「节点-w序号」，取末段序号之前的部分；不是这个形态返回空串。"""
+    owner, sep, _seq = scope_id.rpartition("-w")
+    return owner if sep else ""
+
+
 # 运行配置项键集：构造入参与驱动快照 options 共用，防两处键漂移
 RUNNER_OPTION_KEYS = (
     "runtime",
@@ -234,6 +242,13 @@ _OP_RETRACTING = "retracting"
 _OP_SUCCEEDED = "succeeded"
 _OP_FAILED = "failed"
 
+# bash 进程相位 → 进程上下文：回滚替换节点时据此结束它在跑的进程
+_PROCESS_CONTEXTS = {
+    _PHASE_EXEC_PROC: "node={node_id}",
+    _PHASE_REPORT: "node={node_id}/report",
+    _PHASE_VERIFY_PROC: "node={node_id}/verify",
+}
+
 
 @dataclass
 class NodeActivity:
@@ -263,6 +278,8 @@ class NodeActivity:
     workspace_path: str | None = None
     workspace_scope_id: str | None = None
     workspace_scope_epoch: int = 0
+    # 建区请求已发出、回执未到时的作用域键：节点被回滚重置时，迟到的建区回执据此作废
+    pending_scope: str | None = None
     # 验收通过但集成未回执期间暂存的通过档案字段
     pass_verify: dict[str, Any] | None = None
 
@@ -343,6 +360,8 @@ class GraphDriver:
         # 暂停期维护 decide 收到但不属于回滚链的回执：滞留到 resume 后的
         # 首个 decide 一并处理（对齐成员事件滞留 FIFO 的既有语义）
         self._paused_held: list[RunNotification] = []
+        # 被回滚重置的节点已发出、未回执的建区键：其迟到的建区回执作废，不登记为映射
+        self._retired_prepare_scopes: set[str] = set()
         self._agents_prep_failures = 0
         # 定时器 id 自增序号：一次挂表一个 id，过期触发不与新挂表串台
         self._timer_seq = 0
@@ -702,8 +721,8 @@ class GraphDriver:
     ) -> tuple[dict[str, Any], bool, list[RunAction]]:
         """应答通道操作：投影核对走 world 面；换装与回滚登记改变驱动状态。
 
-        返回的 changed 标记驱动状态已变（换装定义、登记回滚操作），宿主
-        据此补落快照；暂停轮还以它为维护 decide 的触发源。
+        返回的 changed 标记驱动状态已变（换装定义、登记回滚操作），宿主据此
+        补落快照并跑当轮 decide（暂停轮为维护 decide）。
         """
         if op == "reconcile_projection":
             return self.reconcile_projection(world)
@@ -1222,13 +1241,14 @@ class GraphDriver:
         )
 
     def _bash_killed_outcome(self, act: NodeActivity, actions: list[RunAction]) -> None:
-        """run 键进程被组杀（暂停/停止）：不算失败，保留断点或重排重跑。"""
+        """run 键进程被组杀（暂停/停止/回滚替换）：不算失败，保留断点或重排重跑。"""
         if self._stopping or self._group_paused:
             self._set_node_status(actions, act.node_id, "stopped")
             self._emit_node_history(actions, act.node_id, "stopped")
             self._sync_graph_status(actions)
         else:
-            # 恢复后才到达的暂停期组杀：工作未完成，重排为 pending 重跑
+            # 不在暂停/停止语境的组杀：恢复后才到达的暂停期组杀，或回滚替换前的
+            # 停进程——工作未完成，重排为 pending 重跑
             self._reset_node_for_rerun(act.node_id)
             self._emit_graph_event(
                 actions,
@@ -1333,10 +1353,17 @@ class GraphDriver:
     def _on_workspace_prepared(
         self, note: ScopeWorkspacePrepared, actions: list[RunAction]
     ) -> None:
-        """建区回执：记录工作区映射（活动与节点档案），补发被挂起的执行出生。"""
+        """建区回执：记录工作区映射（活动与节点档案），补发被挂起的执行出生。
+
+        迟到的建区回执不收：所建作用域已被回滚废弃（节点已被重置、另发了建区）。
+        """
         act = self._activity_by_context(note.context)
         if act is None or act.phase != _PHASE_WORKSPACE:
             return
+        if note.scope_id in self._retired_prepare_scopes:
+            self._retired_prepare_scopes.discard(note.scope_id)
+            return
+        act.pending_scope = None
         self._complete_rebuilding_operations(act.node_id)
         act.workspace_path = note.workspace_path
         act.workspace_scope_id = note.scope_id
@@ -1849,6 +1876,7 @@ class GraphDriver:
         act.phase = _PHASE_WORKSPACE
         stale = self._state.node_workspace(node_id)
         if stale is not None:
+            act.pending_scope = None  # 等的是废弃回执，不是建区回执
             self._workspace_seq += 1
             actions.append(
                 AbandonScope(
@@ -1866,12 +1894,14 @@ class GraphDriver:
     def _emit_prepare_scope(
         self, act: NodeActivity, actions: list[RunAction], *, writes: tuple[str, ...] = ()
     ) -> None:
-        """发建区动作：键序号驱动内单调递增，保证不重号。"""
+        """发建区动作：键序号驱动内单调递增，保证不重号；键记在活动上，供迟到的回执核对。"""
         self._workspace_seq += 1
+        scope_key = f"{act.node_id}-w{self._workspace_seq}"
+        act.pending_scope = scope_key
         actions.append(
             PrepareScopeWorkspace(
                 config=self._workspace_config,
-                scope_key=f"{act.node_id}-w{self._workspace_seq}",
+                scope_key=scope_key,
                 client_op_id=f"prepare-{self._workspace_seq}",
                 scope_kind=WorkspaceScopeKind.MAIN_WRITER,
                 owner_ref=act.node_id,
@@ -2377,11 +2407,15 @@ class GraphDriver:
             # 停掉 reset 集里仍在跑的成员（超时 0 = 立即停止语义）
             actions.append(AwaitSessions(ids=tuple(stop_sids), timeout_s=0))
         scheduler.apply_rollback(self._state, self._dag, plan)
-        # 被 reset 的活动作废（节点回到 pending，等待重排）
+        # 被 reset 的活动作废（节点回到 pending，等待重排）；失败节点自己的进程已经退出
         for nid in plan.reset_nodes:
             reset_act = self._nodes.pop(nid, None)
-            if reset_act is not None:
+            if reset_act is None:
+                continue
+            if nid == failed_node:
                 self._cancel_timer(reset_act, actions)
+            else:
+                self._close_reset_activity(reset_act, actions)
             self._last_verify_reason.pop(nid, None)
         self._emit_graph_event(
             actions,
@@ -2670,7 +2704,7 @@ class GraphDriver:
     def _advance_unmerged_restore_op(
         self, record: dict[str, Any], actions: list[RunAction]
     ) -> None:
-        """未合并链的登记态推进：核验映射与代次后发废弃动作。"""
+        """未合并链的登记态推进：核验映射与代次后，先停目标进程再发废弃动作。"""
         node_id = record["node_id"]
         mapping = self._state.node_workspace(node_id)
         if (
@@ -2688,6 +2722,10 @@ class GraphDriver:
         record["abandon_op_id"] = f"rb-abandon-{self._workspace_seq}"
         record["updated_at"] = datetime.now(tz=UTC).isoformat()
         self._state.upsert_operation(record)
+        # 先停后废：目标在跑的 bash 进程先于废弃动作结束，退出回执先于废弃回执入队
+        act = self._nodes.get(node_id)
+        if act is not None:
+            self._stop_replaced_processes(act, actions)
         actions.append(
             AbandonScope(
                 scope_id=mapping[0],
@@ -2827,7 +2865,7 @@ class GraphDriver:
         for nid in plan.reset_nodes:
             reset_act = self._nodes.pop(nid, None)
             if reset_act is not None:
-                self._cancel_timer(reset_act, actions)
+                self._close_reset_activity(reset_act, actions)
             self._last_verify_reason.pop(nid, None)
         # 目标旧作用域已废弃：档案映射清除；失效集内其他节点的残留映射由
         # 重排起步时的欠账清理（先废弃再建新）收敛
@@ -2895,8 +2933,9 @@ class GraphDriver:
         """集成线回退回执：失效集落账重排、保留者不动，链进重建相。
 
         批量链回执先路由（context 前缀区分）；失效节点按核心谱系划分解
-        析（作用域 → 节点映射），reset 集即失效节点集合而非 DAG 后代闭
-        包——谱系不含目标的写者保持 passed 不重跑。返回是否被链消费。
+        析（作用域 → 节点映射；建区回执未到的节点按作用域键对回），reset 集
+        即失效节点集合而非 DAG 后代闭包——谱系不含目标的写者保持 passed
+        不重跑。返回是否被链消费。
         """
         if self._apply_batch_retract_note(note, actions):
             return True
@@ -2911,12 +2950,7 @@ class GraphDriver:
                 self._fail_operation(record, f"集成线回退回执根代次异常：{note.new_root_epoch}")
                 return True
             invalidated_scopes = {scope_id for scope_id, _epoch in note.invalidated}
-            invalidated_nodes = {
-                node_id
-                for node_id, info in self._state.snapshot()["nodes"].items()
-                if (mapping := self._state.node_workspace(node_id))
-                and mapping[0] in invalidated_scopes
-            }
+            invalidated_nodes = self._invalidated_nodes(invalidated_scopes)
             if record["node_id"] not in invalidated_nodes:
                 self._fail_operation(record, "回退回执的失效集不含目标作用域（谱系对不上账）")
                 return True
@@ -2963,7 +2997,7 @@ class GraphDriver:
         for nid in plan.reset_nodes:
             reset_act = self._nodes.pop(nid, None)
             if reset_act is not None:
-                self._cancel_timer(reset_act, actions)
+                self._close_reset_activity(reset_act, actions)
             self._last_verify_reason.pop(nid, None)
             self._state.clear_node_workspace(nid)
         self._emit_graph_event(
@@ -3037,6 +3071,21 @@ class GraphDriver:
             for node_id in self._state.snapshot()["nodes"]
             if (mapping := self._state.node_workspace(node_id)) and mapping[0] in wanted
         )
+
+    def _invalidated_nodes(self, invalidated_scopes: set[str]) -> set[str]:
+        """回退失效清单对应的节点：在册作用域映射命中的，加上建区回执未到、所建作用域被废弃的节点。"""
+        nodes = {
+            node_id
+            for node_id in self._state.snapshot()["nodes"]
+            if (mapping := self._state.node_workspace(node_id)) and mapping[0] in invalidated_scopes
+        }
+        owners = {_scope_node_id(scope_id) for scope_id in invalidated_scopes}
+        nodes.update(
+            act.node_id
+            for act in self._nodes.values()
+            if act.phase == _PHASE_WORKSPACE and act.node_id in owners
+        )
+        return nodes
 
     # ── 批量节点回滚异步状态机 ──────────────────────────────────
 
@@ -3341,7 +3390,7 @@ class GraphDriver:
         self._advance_batch_abandoning(record, actions)
 
     def _advance_batch_abandoning(self, record: dict[str, Any], actions: list[RunAction]) -> None:
-        """废弃相位：未落账目标逐个发废弃动作（同轮发出、动作号稳定可核对）。"""
+        """废弃相位：未落账目标逐个发废弃动作（同轮发出、动作号稳定可核对），发出前先停目标进程。"""
         targets = record.get("targets") or []
         slices = record.get("slices") or {}
         absorbed = record.get("absorbed") or []
@@ -3366,6 +3415,9 @@ class GraphDriver:
             self._state.upsert_operation(record)
         for target in pending_targets:
             node_id = str(target.get("node_id"))
+            act = self._nodes.get(node_id)
+            if act is not None:
+                self._stop_replaced_processes(act, actions)  # 先停后废，同未合并链
             actions.append(
                 AbandonScope(
                     scope_id=str(target["scope_id"]),
@@ -3489,7 +3541,7 @@ class GraphDriver:
         for nid in plan.reset_nodes:
             reset_act = self._nodes.pop(nid, None)
             if reset_act is not None:
-                self._cancel_timer(reset_act, actions)
+                self._close_reset_activity(reset_act, actions)
             self._last_verify_reason.pop(nid, None)
         for nid in clear_mapping_nodes:
             self._state.clear_node_workspace(nid)
@@ -3527,11 +3579,7 @@ class GraphDriver:
             self._fail_operation(record, f"集成线回退回执根代次异常：{note.new_root_epoch}")
             return True
         invalidated_scopes = {scope_id for scope_id, _epoch in note.invalidated}
-        invalidated_nodes = {
-            node_id
-            for node_id, info in self._state.snapshot()["nodes"].items()
-            if (mapping := self._state.node_workspace(node_id)) and mapping[0] in invalidated_scopes
-        }
+        invalidated_nodes = self._invalidated_nodes(invalidated_scopes)
         if any(str(t.get("node_id")) not in invalidated_nodes for t in merged_targets):
             self._fail_operation(record, "回退回执的失效集不含全部已合并目标（谱系对不上账）")
             return True
@@ -4079,6 +4127,23 @@ class GraphDriver:
         """活动收口出表。"""
         if self._nodes.get(act.node_id) is act:
             self._nodes.pop(act.node_id, None)
+
+    def _close_reset_activity(self, act: NodeActivity, actions: list[RunAction]) -> None:
+        """回滚重置节点的旧活动收尾：定时器作废、已发出未回执的建区作废、在跑的 bash 进程结束。"""
+        self._cancel_timer(act, actions)
+        if act.pending_scope is not None:
+            self._retired_prepare_scopes.add(act.pending_scope)
+        self._stop_replaced_processes(act, actions)
+
+    def _stop_replaced_processes(self, act: NodeActivity, actions: list[RunAction]) -> None:
+        """回滚要替换节点时结束它在跑的 bash 进程：旧一轮的写入不得带进新一轮。
+
+        暂停期不发：进程已随暂停结束，此时发出的动作会挂起到 resume 后才派发，
+        可能误中新一轮的进程。
+        """
+        context = _PROCESS_CONTEXTS.get(act.phase)
+        if context is not None and not self._group_paused:
+            actions.append(KillProcesses(context=context.format(node_id=act.node_id)))
 
     def _discard_finished_members(
         self,

@@ -15,12 +15,12 @@
 """作用域树记录：写者执行树的代次、状态与引用记录。
 
 核心只认识作用域：集成根、主写者、子代理三类节点构成一棵树。每个作用域
-携带两层代次——自身代次（废弃或重建时递增，旧代次回执一律拒绝）与建区
-时的集成线代次（集成线回退后，基于旧基线的请求拒绝）；生命周期状态、
-闸门状态与不透明编排引用随行记录。装配了记录存储时，行的每次变化随动
-作落表：根行随建树落表，作用域行在首次转为活动时写入（建区中不落表），
-废弃换代与组检查点恢复的多行变化同一事务。闸门状态是进程内瞬态，迁移
-只在内存维护、不落表。
+携带两层代次——自身代次（废弃或重建时递增，旧代次回执一律拒绝）与基线
+所属的集成线代次（集成线回退后，基于失效基线的请求拒绝，基线仍有效的
+活动写者随线推进到新代次）；生命周期状态、闸门状态与不透明编排引用随行
+记录。装配了记录存储时，行的每次变化随动作落表：根行随建树落表，作用域
+行在首次转为活动时写入（建区中不落表），废弃换代与组检查点恢复的多行变
+化同一事务。闸门状态是进程内瞬态，迁移只在内存维护、不落表。
 """
 
 from __future__ import annotations
@@ -31,7 +31,7 @@ from enum import StrEnum
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Iterable, Sequence
 
     from workflow_controller.core.workspace.scope_ledger import ScopeLedgerStore
 
@@ -404,7 +404,7 @@ class ScopeTree:
         return abandoned
 
     async def advance_root_epoch(self, *, expected_root_epoch: int) -> int:
-        """集成线回退时根代次 +1：基于旧根代次的请求此后一律拒绝。"""
+        """集成线回退时根代次 +1：基于旧根代次的请求此后一律拒绝；基线仍有效的活动写者由调用方另行随线推进。"""
         root = self._require_root()
         if expected_root_epoch != root.root_epoch:
             raise ScopeTreeError(
@@ -415,6 +415,17 @@ class ScopeTree:
         self._mutate(root.scope_id, root_epoch=new_epoch)
         await self._persist(root.scope_id)
         return new_epoch
+
+    async def carry_to_current_root_epoch(self, scope_ids: Iterable[str]) -> None:
+        """集成线回退后把基线仍有效的活动写者带进当前根代次并落表（已在当前代次的行不动）。"""
+        current = self.current_root_epoch
+        carried = [
+            self._mutate(scope_id, root_epoch=current)
+            for scope_id in scope_ids
+            if self._require(scope_id).root_epoch != current
+        ]
+        if carried:
+            await self._persist(*(record.scope_id for record in carried))
 
     async def require_scope_epoch(self, scope_id: str, expected_scope_epoch: int) -> ScopeRecord:
         """校验回执或请求携带的作用域代次：旧值拒绝并附当前值。"""
@@ -436,7 +447,7 @@ class ScopeTree:
             )
 
     async def require_baseline_current(self, scope_id: str) -> None:
-        """校验作用域建区基线仍属当前根代次：集成线已回退则拒绝。"""
+        """校验作用域基线仍属当前根代次：集成线已回退而未随线推进的拒绝。"""
         record = self._require(scope_id)
         current = self.current_root_epoch
         if record.root_epoch != current:

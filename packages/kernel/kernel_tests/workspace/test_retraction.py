@@ -40,7 +40,7 @@ from workflow_controller.core.workspace.manager import (
 )
 from workflow_controller.core.workspace.oplog import OPLOG_FILENAME, OperationPhase, SagaOplog
 from workflow_controller.core.workspace.repository import ROOT_INTEGRATION_REF
-from workflow_controller.core.workspace.scope_tree import ScopeState, ScopeTreeError
+from workflow_controller.core.workspace.scope_tree import ScopeState
 
 from ._support import FakeOrchestrator, build_workspace, run_git
 
@@ -99,7 +99,7 @@ class _LineageSite:
         (ws_f / "design" / "f.md").write_text("from-f\n", encoding="utf-8")
         await self.integrate("node-b")
         await self.integrate("node-d")
-        # e 保持活动：基线不含 a 的集成，回退后按旧根代次拒绝其集成
+        # e 保持活动：基线不含 a 的集成，回退后随线进新根代次
 
     async def build_empty_integration_scene(self) -> Path:
         """空集成现场：empty 无文件改动通过，a/c 各写一文件并集成，down 为下游活动写者。"""
@@ -225,9 +225,14 @@ async def test_retraction_lineage_replay_and_epoch_propagation(tmp_path: Path) -
         assert record.scope_epoch == 2
         assert not (site.repository.workspaces_dir / key).exists()
 
-    # 旧根代次的集成请求一律拒绝：干净活动写者 e 的集成被代次纪律挡下
-    with pytest.raises(ScopeTreeError, match="旧根代次"):
-        await site.orchestrator.integrate("node-e")
+    # 基线未失效的活动写者随线进新根代次：e 的工作区照旧、行推进到新代次，集成照常受理
+    e_scope = await site.manager.get_scope("node-e")
+    assert e_scope is not None
+    assert (e_scope.state, e_scope.scope_epoch, e_scope.root_epoch) == (ScopeState.ACTIVE, 1, 2)
+    integrated = await site.orchestrator.integrate("node-e")
+    assert isinstance(integrated, ScopeIntegrated)
+    assert (site.root / "design" / "e.md").read_text(encoding="utf-8") == "from-e\n"
+    assert not (site.root / "design" / "a.md").exists()
 
     # 同操作号重放幂等：返回原结果，不产生第二次回退
     replay = await site.retract_a()
@@ -744,6 +749,11 @@ async def test_ledger_completion_resyncs_root_checkout_after_midstep_crash(
     b_scope = await site.manager.get_scope("node-b")
     assert b_scope is not None
     assert b_scope.state is ScopeState.INTEGRATED
+    # 补账同样带上基线未失效的活动写者：e 进新根代次，此后集成照常受理
+    e_scope = await site.manager.get_scope("node-e")
+    assert e_scope is not None
+    assert e_scope.root_epoch == 2
+    assert isinstance(await site.orchestrator.integrate("node-e"), ScopeIntegrated)
     assert _oplog_phase(site, "retract-crash") == "committed"
     status = run_git(
         ["status", "--porcelain", "--", "design"],

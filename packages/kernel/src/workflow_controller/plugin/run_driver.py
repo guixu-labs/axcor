@@ -490,7 +490,10 @@ class RunWorldOpDriver(Protocol):
         op: str,
         args: Mapping[str, Any],
     ) -> tuple[dict[str, Any], bool, list[RunAction]]:
-        """返回操作结果、是否追加边界快照、以及可派发的事件动作。"""
+        """返回操作结果、操作是否改变了驱动状态、以及可派发的事件动作。
+
+        宿主据第二项补落快照并跑当轮 decide（暂停期为维护 decide）。
+        """
         ...
 
 

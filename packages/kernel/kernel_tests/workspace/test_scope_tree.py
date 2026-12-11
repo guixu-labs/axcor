@@ -378,6 +378,18 @@ async def test_root_epoch_rejects_stale_requests_and_baselines() -> None:
     assert fresh.root_epoch == 2
     await tree.require_baseline_current("node-b")
 
+    # 随线写者被带进当前根代次后基线重新有效；线再动而未带到的照旧拒绝；重复带幂等
+    await tree.carry_to_current_root_epoch(("node-a", "node-b"))
+    await tree.require_baseline_current("node-a")
+    assert await tree.advance_root_epoch(expected_root_epoch=2) == 3
+    with pytest.raises(ScopeTreeError, match="旧根代次"):
+        await tree.require_baseline_current("node-a")
+    await tree.carry_to_current_root_epoch(("node-a",))
+    await tree.carry_to_current_root_epoch(("node-a",))
+    await tree.require_baseline_current("node-a")
+    with pytest.raises(ScopeTreeError, match="不存在"):
+        await tree.carry_to_current_root_epoch(("missing",))
+
 
 async def test_scope_epoch_receipt_validation() -> None:
     tree = await _tree_with_active_writer()

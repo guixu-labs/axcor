@@ -624,6 +624,40 @@ class TestOpChannel:
         result = await h.coord.request_driver_op(run_id, "ping", {"x": 1}, timeout_s=5.0)
         assert result == {"echo": "ping", "args": {"x": 1}}
 
+    async def test_op_changing_driver_state_triggers_decide_while_running(self, tmp_path):
+        """运行态下改变了驱动状态的操作（如登记回滚）当轮即跑 decide，不等无关事件。"""
+
+        class RollbackRegisteringDriver(FakeDriver):
+            """登记回滚后的那一轮 decide 才收尾；此前的 run 静默、空闲挂起。"""
+
+            def __init__(self) -> None:
+                super().__init__()
+                self.registered = False
+
+            def handle_world_op(self, world, op, args):
+                self.registered = op == "rollback_nodes"
+                return {"phase": "pending"}, True, []
+
+            def decide(self, world, notifications):
+                self.rounds += 1
+                if self.registered:
+                    return [FinishRun(FinishOutcome.COMPLETED)]
+                return []
+
+        driver = RollbackRegisteringDriver()
+        h = Harness(tmp_path, FakeFactory("rollback@1", driver))
+        run_id = await h.start("rollback@1")
+        for _ in range(300):
+            # 首轮与防挂起注入轮都已跑完：此后能唤醒循环的只剩操作与成员事件
+            if driver.rounds >= 2:
+                break
+            await asyncio.sleep(0.01)
+
+        result = await h.coord.request_driver_op(run_id, "rollback_nodes", {}, timeout_s=5.0)
+
+        assert result == {"phase": "pending"}
+        assert await h.await_terminal(run_id) == "completed"
+
     async def test_projection_via_reply_channel(self, tmp_path):
         h = Harness(tmp_path, FakeFactory("fake@1"))
         run_id = await h.start()

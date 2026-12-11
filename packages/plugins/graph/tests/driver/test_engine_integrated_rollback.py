@@ -22,6 +22,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from workflow_controller.plugin.run_driver import KillProcesses, StartProcess
 from workflow_controller.plugin.workspace import (
     IntegrationLineRetracted,
     PrepareScopeWorkspace,
@@ -47,9 +48,15 @@ _TRACEBACK_CFG = {
 }
 
 
-def _bash_node(node_id: str) -> dict:
+def _bash_node(node_id: str, **extra: object) -> dict:
     """免验收 bash 节点清单项（集成动作仍走隔离相位）。"""
-    return {"id": node_id, "task_type": "bash", "command": "true", "acceptance": {"enabled": False}}
+    return {
+        "id": node_id,
+        "task_type": "bash",
+        "command": "true",
+        "acceptance": {"enabled": False},
+        **extra,
+    }
 
 
 def _prepared(node_id: str, seq: int = 1) -> ScopeWorkspacePrepared:
@@ -125,6 +132,46 @@ def _retract_op_id(driver: GraphDriver) -> str:
         if record.get("kind") == "rollback_integrated":
             return str(record.get("retract_op_id"))
     raise AssertionError("缺少已合并回滚操作记录")
+
+
+def test_retraction_accounting_resets_and_stops_inflight_writers(tmp_path: Path) -> None:
+    """回退回执落账：失效清单里在跑的写者结束进程，建区回执未到的写者对回节点、一并重置。"""
+    driver = build_driver(
+        tmp_path,
+        [_bash_node("a"), _bash_node("c", depends_on=["a"]), _bash_node("e", depends_on=["a"])],
+        traceback=_TRACEBACK_CFG,
+        max_parallel=8,
+    )
+    decide(driver)  # a 建区
+    decide(driver, (_prepared("a"),))  # type: ignore[arg-type]
+    decide(driver, (proc_exit("node=a", 0),))
+    decide(driver, (_terminal("a"),))  # type: ignore[arg-type]
+    prepares = pick(decide(driver, (_integrated("a"),)), PrepareScopeWorkspace)  # type: ignore[arg-type]
+    scopes = {p.owner_ref: p.scope_key for p in prepares}  # a 集成；c、e 就绪并发出建区动作
+    c_seq = int(scopes["c"].rpartition("-w")[2])
+    decide(driver, (_prepared("c", c_seq),))  # type: ignore[arg-type]  # c 的建区回执先到、bash 在跑；e 仍在建区窗口
+    assert driver.state.node_workspace("e") is None
+    driver.handle_op(
+        "rollback_node",
+        {"node_id": "a", "client_op_id": "co-1", "expected_epoch": 1, "expected_root_epoch": 1},
+    )
+    decide(driver)  # 发回退动作
+
+    invalidated = tuple((scope, 2) for scope in ("a-w1", scopes["c"], scopes["e"]))
+    actions = decide(driver, (_retracted_note(invalidated, ()),))  # type: ignore[arg-type]
+
+    assert [k.context for k in pick(actions, KillProcesses)] == ["node=c"]
+    op = driver.handle_op("get_operation", {"operation_id": "co-1"})
+    assert op["reset"] == ["a", "c", "e"]
+    for node_id in ("c", "e"):
+        assert (driver.state.status(node_id), driver.state.gen(node_id)) == ("pending", 1)
+        assert driver.state.node_workspace(node_id) is None
+    assert [p.owner_ref for p in pick(actions, PrepareScopeWorkspace)] == ["a"]  # c、e 等 a 通过
+
+    # 被结束进程的退出回执迟到：节点已重置，不受影响
+    actions = decide(driver, (proc_exit("node=c", 0, exit_mark="plane_killed"),))
+    assert (driver.state.status("c"), driver.state.gen("c")) == ("pending", 1)
+    assert pick(actions, StartProcess) == []
 
 
 def test_integrated_chain_retracts_invalidates_and_preserves(tmp_path: Path) -> None:

@@ -23,7 +23,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from workflow_controller.plugin.run_driver import EmitEvent, StartProcess
+from workflow_controller.plugin.run_driver import EmitEvent, KillProcesses, StartProcess
 from workflow_controller.plugin.workspace import (
     AbandonScope,
     PrepareScopeWorkspace,
@@ -84,6 +84,23 @@ def test_paused_decide_advances_chain_and_completes_at_accounting(tmp_path: Path
     assert driver.state.status("a") == "pending"
     assert driver.state.gen("a") == 1
     assert driver.state.snapshot()["status"] == "paused"
+
+
+def test_paused_chain_never_stops_processes(tmp_path: Path) -> None:
+    """暂停期不发结束进程的动作：进程已随暂停结束（退出回执滞留到 resume），动作挂起到 resume 后派发会误中新一轮。"""
+    driver = _paused_driver(tmp_path)  # bash 活动仍在表里，相位还是执行中
+    driver.handle_op("rollback_node", _op_args())
+
+    actions = decide(driver)
+    assert len(pick(actions, AbandonScope)) == 1
+    assert pick(actions, KillProcesses) == []
+
+    actions = decide(
+        driver,
+        (ScopeAbandoned(scope_id="a-w1", new_scope_epoch=2, context="node=a"),),  # type: ignore[arg-type]
+    )
+    assert driver.handle_op("get_operation", {"operation_id": "co-1"})["phase"] == "succeeded"
+    assert pick(actions, KillProcesses) == []
 
 
 def test_paused_decide_keeps_failed_graph_status(tmp_path: Path) -> None:

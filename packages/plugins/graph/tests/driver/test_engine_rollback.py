@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from workflow_controller.plugin.run_driver import EmitEvent, StartProcess
+from workflow_controller.plugin.run_driver import EmitEvent, KillProcesses, StartProcess
 from workflow_controller.plugin.workspace import (
     AbandonScope,
     PrepareScopeWorkspace,
@@ -102,6 +102,104 @@ def test_rollback_op_registers_immediately_then_decide_abandons(tmp_path: Path) 
     assert abandons[0].scope_id == "a-w1"
     assert abandons[0].expected_scope_epoch == 1
     assert _op_phase(driver) == "abandoning"
+
+
+def test_unmerged_chain_stops_the_running_process_before_abandoning(tmp_path: Path) -> None:
+    """先停后废：目标在跑的 bash 进程先于废弃动作结束；退出回执到达时链未落账，节点不被调度。"""
+    driver = _started_driver(tmp_path)
+    driver.handle_op("rollback_node", _op_args())
+
+    actions = decide(driver)
+    kinds = [type(action) for action in actions]
+    assert kinds.index(KillProcesses) < kinds.index(AbandonScope)
+    assert pick(actions, KillProcesses)[0].context == "node=a"
+
+    # 进程退出回执先于废弃回执到达：工作未完成，节点重排为 pending；链占着它，不调度
+    actions = decide(driver, (proc_exit("node=a", 0, exit_mark="plane_killed"),))
+    assert (driver.state.status("a"), driver.state.gen("a")) == ("pending", 0)
+    assert pick(actions, PrepareScopeWorkspace) == []
+    assert _op_phase(driver) == "abandoning"
+
+    # 废弃回执照常落账：目标进新代、重排建区；旧进程已结束，不再发结束进程的动作
+    actions = decide(
+        driver,
+        (ScopeAbandoned(scope_id="a-w1", new_scope_epoch=2, context="node=a"),),  # type: ignore[arg-type]
+    )
+    assert driver.state.gen("a") == 1
+    assert pick(actions, KillProcesses) == []
+    assert [p.scope_key for p in pick(actions, PrepareScopeWorkspace)] == ["a-w3"]
+
+
+def test_abandon_failure_after_process_stop_reruns_the_target(tmp_path: Path) -> None:
+    """停进程后废弃动作失败：操作置败，目标不卡在 running，经欠账清理重排重跑。"""
+    driver = _started_driver(tmp_path)
+    driver.handle_op("rollback_node", _op_args())
+    abandon = pick(decide(driver), AbandonScope)[0]
+
+    actions = decide(
+        driver,
+        (
+            proc_exit("node=a", 0, exit_mark="plane_killed"),
+            WorkspaceActionFailed(
+                action="AbandonScope",
+                client_op_id=abandon.client_op_id,
+                error="作用域代次不匹配",
+                context="node=a",
+            ),
+        ),  # type: ignore[arg-type]
+    )
+
+    assert _op_phase(driver) == "failed"
+    assert (driver.state.status("a"), driver.state.gen("a")) == ("running", 0)
+    cleanups = pick(actions, AbandonScope)
+    assert [(ab.scope_id, ab.expected_scope_epoch) for ab in cleanups] == [("a-w1", 1)]
+    assert pick(actions, KillProcesses) == []
+
+
+def test_acceptance_failure_rollback_stops_processes_of_reset_nodes(tmp_path: Path) -> None:
+    """验收失败回滚同样结束 reset 集内在跑的 bash 进程（此时各作用域尚未物理废弃）。"""
+    driver = build_driver(
+        tmp_path,
+        [
+            _bash_node(),
+            {
+                "id": "c",
+                "task_type": "bash",
+                "command": "true",
+                "depends_on": ["a"],
+                "acceptance": {
+                    "enabled": True,
+                    "type": "script",
+                    "script": "true",
+                    "max_retries": 0,
+                    "on_exhaust": "rollback",
+                    "rollback_to": "a",
+                },
+            },
+            {**_bash_node(), "id": "d", "depends_on": ["a"]},
+        ],
+        traceback=_TRACEBACK_CFG,
+        max_parallel=8,
+    )
+    decide(driver)  # a 建区
+    decide(driver, (_prepared("node=a", "a-w1"),))  # type: ignore[arg-type]
+    decide(driver, (proc_exit("node=a", 0),))
+    decide(driver, (terminal_note("node=a"),))  # type: ignore[arg-type]
+    decide(driver, (proc_exit("node=a/verify", 0),))  # a 验收通过，发集成
+    prepares = pick(decide(driver, (integrated_note("node=a"),)), PrepareScopeWorkspace)  # type: ignore[arg-type]
+    scopes = {p.owner_ref: p.scope_key for p in prepares}
+    decide(
+        driver,
+        (_prepared("node=c", scopes["c"]), _prepared("node=d", scopes["d"])),  # type: ignore[arg-type]
+    )
+    decide(driver, (proc_exit("node=c", 0),))
+    decide(driver, (terminal_note("node=c"),))  # type: ignore[arg-type]
+
+    actions = decide(driver, (proc_exit("node=c/verify", 1),))  # c 验收失败：自动回滚到 a
+
+    assert [k.context for k in pick(actions, KillProcesses)] == ["node=d"]
+    assert (driver.state.status("d"), driver.state.gen("d")) == ("pending", 1)
+    assert (driver.state.status("a"), driver.state.gen("a")) == ("running", 1)  # 当轮重排进新代
 
 
 def test_async_chain_applies_plan_rebuilds_and_reruns(tmp_path: Path) -> None:

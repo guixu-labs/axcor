@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING
 import pytest
 import yaml
 
+from workflow_controller.plugin.run_driver import KillProcesses, StartProcess
 from workflow_controller.plugin.workspace import (
     AbandonScope,
     IntegrationLineRetracted,
@@ -984,3 +985,109 @@ def test_stale_mapping_at_advance_fails_operation_zero_change(tmp_path: Path) ->
     assert "映射已变化" in (op["error"] or "")
     assert driver.state.gen("a") == 0
     assert driver.state.status("a") == "running"
+
+
+def test_batch_abandoning_stops_target_processes_before_abandoning(tmp_path: Path) -> None:
+    """批量未合并链同样先停后废：每个目标的 bash 进程先于它的废弃动作结束。"""
+    driver = _independent_running_driver(tmp_path, ("a", "b"))
+    driver.handle_op(
+        "rollback_nodes",
+        {
+            "targets": [
+                {"node_id": "a", "expected_epoch": 1},
+                {"node_id": "b", "expected_epoch": 1},
+            ],
+            "client_op_id": "co-1",
+        },
+    )
+
+    actions = decide(driver)
+
+    kinds = [type(action) for action in actions]
+    assert kinds.index(KillProcesses) < kinds.index(AbandonScope)
+    assert {k.context for k in pick(actions, KillProcesses)} == {"node=a", "node=b"}
+    assert len(pick(actions, AbandonScope)) == 2
+
+
+def test_late_prepare_receipt_of_a_scope_invalidated_by_retraction_is_discarded(
+    tmp_path: Path,
+) -> None:
+    """被回退废弃、回执未到的建区，其迟到的建区回执作废：不登记死映射，新一轮等自己的建区回执。"""
+    driver = build_driver(
+        tmp_path,
+        [_bash_node("a"), _bash_node("b"), _bash_node("p", depends_on=["b"])],
+        traceback=_TRACEBACK_CFG,
+        max_parallel=8,
+    )
+    decide(driver)  # a、b 建区
+    decide(driver, (_prepared("a"), _prepared("b")))  # type: ignore[arg-type]
+    _drive_passed(driver, "a")
+    decide(driver, (proc_exit("node=b", 0),))
+    decide(driver, (_terminal("b"),))  # type: ignore[arg-type]
+    # b 集成：p 就绪并发出建区动作，回执未到（核心已建区）
+    stale = next(
+        p.scope_key
+        for p in pick(decide(driver, (_integrated("b"),)), PrepareScopeWorkspace)  # type: ignore[arg-type]
+        if p.owner_ref == "p"
+    )
+    driver.handle_op(
+        "rollback_nodes",
+        {
+            "targets": [{"node_id": "a", "expected_epoch": 1}],
+            "client_op_id": "co-1",
+            "expected_root_epoch": 1,
+        },
+    )
+    decide(driver)  # 发回退动作
+    actions = decide(driver, (_retracted_note((("a-w1", 2), (stale, 2)), ("b-w1",)),))  # type: ignore[arg-type]
+
+    # p 的作用域被回退废弃：p 重置进新代，当轮另发建区
+    assert (driver.state.status("p"), driver.state.gen("p")) == ("running", 1)
+    fresh = next(p.scope_key for p in pick(actions, PrepareScopeWorkspace) if p.owner_ref == "p")
+    assert fresh != stale
+
+    actions = decide(driver, (_prepared("p", int(stale.rpartition("-w")[2])),))  # type: ignore[arg-type]
+    assert driver.state.node_workspace("p") is None
+    assert pick(actions, StartProcess) == []
+
+    actions = decide(driver, (_prepared("p", int(fresh.rpartition("-w")[2])),))  # type: ignore[arg-type]
+    assert driver.state.node_workspace("p")[0] == fresh
+    assert pick(actions, StartProcess)
+
+
+def test_node_whose_prepare_receipt_arrives_after_the_retraction_is_reset(
+    tmp_path: Path,
+) -> None:
+    """建区回执晚于回退回执到达的节点，随核心的失效清单一起被重置。
+
+    a 集成后 c 发出建区动作：核心已建区（基线含 a 的集成提交），驱动还没收到
+    建区回执，档案里没有 c 的工作区映射。此时回滚 a，回退回执的失效清单里有
+    c-w1——驱动按作用域键把它对回节点 c，c 随 a 一起重置进新代。世界级难以
+    确定性地造出这个窗口，所以在驱动层用合成回执固定这个时序。
+    """
+    driver = build_driver(
+        tmp_path,
+        [_bash_node("a"), _bash_node("b"), _bash_node("c", depends_on=["a"])],
+        traceback=_TRACEBACK_CFG,
+        max_parallel=8,
+    )
+    decide(driver)  # a、b 建区
+    decide(driver, (_prepared("a"), _prepared("b")))  # type: ignore[arg-type]
+    _drive_passed(driver, "a")  # a 集成；c 就绪并发出建区动作，回执未到
+    _drive_passed(driver, "b")
+    assert driver.state.status("c") == "running"
+    assert driver.state.node_workspace("c") is None  # 建区窗口：核心已建区，驱动尚无映射
+
+    driver.handle_op(
+        "rollback_nodes",
+        {
+            "targets": [{"node_id": "a", "expected_epoch": 1}],
+            "client_op_id": "co-1",
+            "expected_root_epoch": 1,
+        },
+    )
+    decide(driver)  # 发回退动作
+    decide(driver, (_retracted_note((("a-w1", 2), ("c-w1", 2)), ("b-w1",)),))  # 核心废弃了 a 与 c
+
+    assert _op_view(driver)["reset"] == ["a", "c"]
+    assert (driver.state.status("c"), driver.state.gen("c")) == ("pending", 1)

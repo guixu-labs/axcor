@@ -2024,13 +2024,15 @@ class RunCoordinator:
                     # 冻结会把 /state 饿到超时，降级读到快照形状而非投影形状
                     carried = await self._run_paused_round(rt)
                     continue
-                notes, ctrls = await self._drain_round_notifications(rt)
+                notes, ctrls, op_changed = await self._drain_round_notifications(rt)
                 terminal = await self._settle_round_terminality(rt, carried, ctrls)
                 carried = []
                 if not notes and not rt.amt_injected and self._all_sessions_terminal(rt):
                     rt.amt_injected = True
                     notes = [AllSessionsTerminal()]
-                has_round_activity = bool(notes or ctrls or terminal)
+                # 改变了驱动状态的操作（如登记回滚）算本轮活动：链的登记态推进不等无关事件，
+                # 与暂停轮以同一事实触发维护 decide 对齐
+                has_round_activity = bool(notes or ctrls or terminal or op_changed)
                 ran_decide = has_round_activity or first
                 # decide 轮与首轮合并判定：FinishRun 落账即整循环退出（finally 清注册表）
                 finish_requested = ran_decide and await self._run_decide_round(rt, notes, terminal)
@@ -2132,16 +2134,19 @@ class RunCoordinator:
 
     async def _drain_round_notifications(
         self, rt: RunRuntime
-    ) -> tuple[list[RunNotification], list[ControlNotification]]:
-        """排空通知 FIFO：控制类即时处理、应答类服务，剩余成员事件按序返回。"""
+    ) -> tuple[list[RunNotification], list[ControlNotification], bool]:
+        """排空通知 FIFO：控制类即时处理、应答类服务，剩余成员事件按序返回。
+
+        第三个返回值：本轮是否有操作改变了驱动状态（如登记回滚）。
+        """
         notes = self._drain_notifications(rt)
         ctrls = [n for n in notes if isinstance(n, ControlNotification)]
         ops = [n for n in notes if isinstance(n, OpRequest)]
         notes = [n for n in notes if not isinstance(n, (ControlNotification, OpRequest))]
         for c in ctrls:
             await self._call_control(rt, c)
-        await self._serve_ops(rt, ops)
-        return notes, ctrls
+        op_changed = await self._serve_ops(rt, ops)
+        return notes, ctrls, op_changed
 
     async def _settle_round_terminality(
         self,
@@ -2216,7 +2221,8 @@ class RunCoordinator:
 
         操作异常只回错误应答、不中毒 run——操作是外部请求（如未知 op 名），
         不构成驱动失效；中毒语义留给 decide/snapshot 这类决策面失败。
-        返回是否有操作改变了驱动状态（暂停轮据此触发维护 decide）。
+        返回是否有操作改变了驱动状态（暂停轮据此触发维护 decide，运行态
+        据此跑当轮 decide）。
         """
         changed = False
         for op in ops:
