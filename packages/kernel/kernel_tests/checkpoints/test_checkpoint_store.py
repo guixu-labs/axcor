@@ -27,6 +27,7 @@ from workflow_controller.core.checkpoints import (
     CheckpointTrigger,
     DispatchAnchor,
     ScopeCheckpoint,
+    checkpoint_to_dict,
 )
 from workflow_controller.core.runs import SCHEMA_VERSION, RunStore
 from workflow_controller.core.workspace import ScopeKind
@@ -48,6 +49,7 @@ _EXPECTED_COLUMNS = [
     "workspace_branch",
     "workspace_commit",
     "integration_commit",
+    "inner_git_commit",
     "dispatch_anchor",
     "child_session_map",
     "claims",
@@ -74,6 +76,7 @@ def _checkpoint(**overrides: object) -> ScopeCheckpoint:
         parent_scope_id="run-root",
         workspace_branch="scopes/node-a",
         integration_commit="commit-line",
+        inner_git_commit="inner-a1",
         orchestration_state_ref="driver-state#4",
         file_count=12,
         byte_size=3456,
@@ -156,6 +159,25 @@ class TestSchemaMigration:
             assert "scope_checkpoints" in tables
             assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
 
+    async def test_previous_version_table_gains_inner_git_column(self, db_path: Path) -> None:
+        """v6 形状的检查点表（无内层 git 快照列）重开时补列升档，既有行保留。"""
+        await RunStore(db_path).list_runs()
+        await CheckpointStore(db_path).record(_checkpoint())
+        with sqlite3.connect(db_path) as conn:
+            conn.execute("ALTER TABLE scope_checkpoints DROP COLUMN inner_git_commit")
+            conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION - 1}")
+
+        await RunStore(db_path).list_runs()
+
+        with sqlite3.connect(db_path) as conn:
+            columns = [r[1] for r in conn.execute("PRAGMA table_info(scope_checkpoints)")]
+            assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
+        assert "inner_git_commit" in columns
+        reopened = CheckpointStore(db_path)
+        loaded = await reopened.get("cp-1")
+        reopened.close()
+        assert loaded is not None and loaded.inner_git_commit is None
+
     async def test_rows_survive_store_restart(self, db_path: Path) -> None:
         first = CheckpointStore(db_path)
         await RunStore(db_path).list_runs()
@@ -176,6 +198,30 @@ class TestSchemaMigration:
 
 
 class TestCheckpointRoundtrip:
+    async def test_integration_checkpoint_carries_inner_snapshot(
+        self, store: CheckpointStore
+    ) -> None:
+        """集成点检查点行以根作用域名义落账：外层线头与内层快照都进查询面。"""
+        await store.record(
+            _checkpoint(
+                checkpoint_id="run-root:integration:line-9",
+                scope_id="run-root",
+                scope_kind=ScopeKind.ROOT,
+                parent_scope_id=None,
+                trigger=CheckpointTrigger.INTEGRATION,
+                workspace_commit="line-9",
+                integration_commit="line-9",
+                inner_git_commit="inner-9",
+                status="retracted",
+            )
+        )
+
+        loaded = await store.get("run-root:integration:line-9")
+        assert loaded is not None and loaded.trigger is CheckpointTrigger.INTEGRATION
+        row = checkpoint_to_dict(loaded)
+        assert (row["workspace_commit"], row["inner_git_commit"]) == ("line-9", "inner-9")
+        assert row["status"] == "retracted"
+
     async def test_scope_start_roundtrip_all_fields(self, store: CheckpointStore) -> None:
         await store.record(_checkpoint())
 

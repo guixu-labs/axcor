@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import json
+import os
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock
 
@@ -71,6 +72,42 @@ async def test_boot_consumes_hook_port_argument(tmp_path: Path, monkeypatch) -> 
         data = json.loads(settings_file.read_text(encoding="utf-8"))
         hook = data["hooks"]["Stop"][0]["hooks"][0]
         assert hook["url"] == "http://127.0.0.1:18999/hooks/stop"
+    finally:
+        await orchestrator.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_boot_purges_git_locator_env_inherited_from_hook(tmp_path: Path, monkeypatch) -> None:
+    """内核从 git hook 里被拉起时环境带 GIT_DIR 等定位变量：boot() 清掉它们，身份变量保留。"""
+    from workflow_controller.hooks.server import HookServer
+
+    # 单实例锁住当前工作目录：shutdown 已被换成空桩，前一个用例的锁握到进程结束，
+    # 换到临时目录才拿得到锁
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(SessionRunAffiliationService, "recover_at_boot", AsyncMock())
+    monkeypatch.setattr(RunCoordinator, "recover_at_boot", AsyncMock())
+    monkeypatch.setattr(Orchestrator, "shutdown", AsyncMock())
+    monkeypatch.setenv("GIT_DIR", ".git")
+    monkeypatch.setenv("GIT_INDEX_FILE", ".git/index.hook")
+    monkeypatch.setenv("GIT_AUTHOR_NAME", "HookAuthor")
+    config = AppConfig(
+        project_dir=str(tmp_path),
+        runtime="claude_cli",
+        hook_server=HookServerConfig(enabled=True, host="127.0.0.1"),
+        reviewer=ReviewerConfig(enabled=False),
+    )
+    monkeypatch.setattr(HookServer, "start", AsyncMock())
+
+    orchestrator, _api = await boot(
+        config,
+        tmp_path / "workflow-controller-config.yaml",
+        settings_dir=tmp_path,
+        hook_port=18999,
+    )
+    try:
+        assert "GIT_DIR" not in os.environ
+        assert "GIT_INDEX_FILE" not in os.environ
+        assert os.environ["GIT_AUTHOR_NAME"] == "HookAuthor"
     finally:
         await orchestrator.shutdown()
 

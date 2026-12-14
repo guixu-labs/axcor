@@ -517,9 +517,11 @@ run 平面的事件不走 session 事件总线，写守护进程级单库里的 
 | `projection_updated` | 驱动投影有变更 | 通知消费方重新读取 `GET /api/v1/runs/{id}/state` |
 | `node_rollback` / `nodes_rollback` | 回滚链落账 | 实际重置集 `reset`、`discarded`、`restored`、`new_gen`、`new_root_epoch`、`reason`；批量事件另带 `targets`、`merged_from`、`line_retracted_to`、`preserved` |
 | `definition_reloaded` | 暂停态重载工作流定义成功 | `workflow`、`added_nodes`、`yaml_path` |
-| `fault.workspace_conflict` | 节点集成冲突 | `scope_id`、`parent_scope_id`、`conflict_paths`、`base_commit`、`writer_head`、`parent_head` |
+| `fault.workspace_conflict` | 节点集成冲突 | `scope_id`、`parent_scope_id`、`conflict_paths`、`conflict_kind`（`files` / `inner_git`）、`base_commit`、`writer_head`、`parent_head` |
 | `fault.scope_quiesce_failed` | 工作区闸门未能静止、操作未执行 | `action`、`error` |
 | `workspace.claim_rejected` | `claims.enforce` 开启时节点建区被拒 | `scope_key`、`claims`、`conflicts[{holder_scope_id, claims}]` |
+| `workspace.inner_git_rollback` | 内层 git 托管下作用域被废弃且留有快照 | `scope_id`、`scope_epoch`、`backup_ref` |
+| `workspace.inner_git_publish` | Run 以 `completed` 收尾时尝试发布内层线 | `status`（`published` / `pending` / `failed` / `skipped`）、`reason` |
 
 `fault.*` 是 watchdog 的开放词表前缀（`watchdog/fault.py`）。上表两个 run 平面故障事件的产生源是协调器的工作区桥，不经检测规则，payload 是领域事实而非 `Alert` 序列化；外部适配器把它们与超时信号同级当作停止信号消费。`graph_paused` 与图终态事件在场是适配器自算节点累计超时的前提（暂停不计时）。
 

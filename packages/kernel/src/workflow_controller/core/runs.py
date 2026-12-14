@@ -106,8 +106,9 @@ def _coerce_enum(value: str, enum_cls: type[StrEnum]) -> str:
 # v3 = 驱动状态两表（最新快照 + append-only 历史）；
 # v4 = run_driver_state 增终态投影列（/state 降级读源）；
 # v5 = 作用域检查点记录表（与遗留插件的旧检查点表并存，互不相扰）；
-# v6 = 作用域记录表（作用域状态的事实源，树运行时崩溃后据此重建）。
-SCHEMA_VERSION = 6
+# v6 = 作用域记录表（作用域状态的事实源，树运行时崩溃后据此重建）；
+# v7 = 作用域检查点表增内层 git 快照列（内层 git 托管的检查点行登记内层快照提交）。
+SCHEMA_VERSION = 7
 
 # 档位特征列：判定库 schema 是否齐备（幂等位探针）。
 _V1_RUNS_FEATURES = ("kind", "work_dir", "reopened_at")
@@ -116,6 +117,7 @@ _V3_TABLES = ("run_driver_state", "run_driver_snapshots")
 _V4_RDS_FEATURES = ("projection",)
 _V5_TABLES = ("scope_checkpoints",)
 _V6_TABLES = ("scopes",)
+_V7_SCOPE_CHECKPOINTS_FEATURES = ("inner_git_commit",)
 # v2 撤销的预算两列（run 级预算不实现）
 _RETIRED_RUNS_COLUMNS = ("max_budget_usd", "spent_usd")
 _V1_SESSIONS_ADDITIONS = (
@@ -362,6 +364,7 @@ class RunStore:
         v4_ok = set(_V4_RDS_FEATURES) <= _table_columns(conn, "run_driver_state")
         v5_ok = set(_V5_TABLES) <= tables
         v6_ok = set(_V6_TABLES) <= tables
+        v7_ok = set(_V7_SCOPE_CHECKPOINTS_FEATURES) <= _table_columns(conn, "scope_checkpoints")
         version = conn.execute("PRAGMA user_version").fetchone()[0]
         return (
             runs_ok
@@ -372,6 +375,7 @@ class RunStore:
             and v4_ok
             and v5_ok
             and v6_ok
+            and v7_ok
             and version >= SCHEMA_VERSION
         )
 
@@ -684,6 +688,9 @@ class RunStore:
             conn.execute(RUN_DRIVER_SNAPSHOTS_DDL)
             conn.execute(IDX_RDS_HIST_DDL)
             conn.execute(SCOPE_CHECKPOINTS_DDL)
+            # v7：旧档库补内层 git 快照列（表可缺——本档内建）
+            if "inner_git_commit" not in _table_columns(conn, "scope_checkpoints"):
+                conn.execute("ALTER TABLE scope_checkpoints ADD COLUMN inner_git_commit TEXT")
             conn.execute(IDX_SCOPE_CHECKPOINTS_SCOPE_DDL)
             conn.execute(SCOPES_DDL)
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
