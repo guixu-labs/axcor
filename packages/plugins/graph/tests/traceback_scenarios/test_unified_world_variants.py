@@ -15,7 +15,7 @@
 """四种情形之外的三个变体：没带进请求的运行中节点、验收失败回滚、未合并后代目标的归并。
 
 前两个仍在统一世界上跑（第二个加一处覆盖），第三个凑不出统一世界的现场，
-用独立世界 worlds/unmerged-descendant.yaml。各情形的图见 README.md。
+用独立世界 worlds/unmerged-descendant.yaml。场景说明见 README.md。
 """
 
 from __future__ import annotations
