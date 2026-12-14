@@ -40,7 +40,7 @@ from workflow_controller.core.workspace.manager import (
 )
 from workflow_controller.core.workspace.oplog import OPLOG_FILENAME, OperationPhase, SagaOplog
 from workflow_controller.core.workspace.repository import ROOT_INTEGRATION_REF
-from workflow_controller.core.workspace.scope_tree import ScopeState, ScopeTreeError
+from workflow_controller.core.workspace.scope_tree import ScopeState
 
 from ._support import FakeOrchestrator, build_workspace, run_git
 
@@ -99,7 +99,7 @@ class _LineageSite:
         (ws_f / "design" / "f.md").write_text("from-f\n", encoding="utf-8")
         await self.integrate("node-b")
         await self.integrate("node-d")
-        # e 保持活动：基线不含 a 的集成，回退后按旧根代次拒绝其集成
+        # e 保持活动：基线不含 a 的集成，回退后其基线仍是集成头祖先，照常集成
 
     async def build_empty_integration_scene(self) -> Path:
         """空集成现场：empty 无文件改动通过，a/c 各写一文件并集成，down 为下游活动写者。"""
@@ -225,9 +225,11 @@ async def test_retraction_lineage_replay_and_epoch_propagation(tmp_path: Path) -
         assert record.scope_epoch == 2
         assert not (site.repository.workspaces_dir / key).exists()
 
-    # 旧根代次的集成请求一律拒绝：干净活动写者 e 的集成被代次纪律挡下
-    with pytest.raises(ScopeTreeError, match="旧根代次"):
-        await site.orchestrator.integrate("node-e")
+    # 基线未失效的活动写者照常集成（作用域行的 root_epoch 不动，集成时按谱系放行）
+    integrated = await site.orchestrator.integrate("node-e")
+    assert isinstance(integrated, ScopeIntegrated)
+    assert (site.root / "design" / "e.md").read_text(encoding="utf-8") == "from-e\n"
+    assert not (site.root / "design" / "a.md").exists()
 
     # 同操作号重放幂等：返回原结果，不产生第二次回退
     replay = await site.retract_a()

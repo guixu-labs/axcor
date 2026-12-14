@@ -2024,13 +2024,14 @@ class RunCoordinator:
                     # 冻结会把 /state 饿到超时，降级读到快照形状而非投影形状
                     carried = await self._run_paused_round(rt)
                     continue
-                notes, ctrls = await self._drain_round_notifications(rt)
+                notes, ctrls, op_changed = await self._drain_round_notifications(rt)
                 terminal = await self._settle_round_terminality(rt, carried, ctrls)
                 carried = []
                 if not notes and not rt.amt_injected and self._all_sessions_terminal(rt):
                     rt.amt_injected = True
                     notes = [AllSessionsTerminal()]
-                has_round_activity = bool(notes or ctrls or terminal)
+                # 改变了驱动状态的操作（如登记回滚）算本轮活动，不等无关事件即跑 decide
+                has_round_activity = bool(notes or ctrls or terminal or op_changed)
                 ran_decide = has_round_activity or first
                 # decide 轮与首轮合并判定：FinishRun 落账即整循环退出（finally 清注册表）
                 finish_requested = ran_decide and await self._run_decide_round(rt, notes, terminal)
@@ -2132,16 +2133,16 @@ class RunCoordinator:
 
     async def _drain_round_notifications(
         self, rt: RunRuntime
-    ) -> tuple[list[RunNotification], list[ControlNotification]]:
-        """排空通知 FIFO：控制类即时处理、应答类服务，剩余成员事件按序返回。"""
+    ) -> tuple[list[RunNotification], list[ControlNotification], bool]:
+        """排空通知 FIFO：控制类即时处理、应答类服务，返回成员事件、控制通知及驱动状态是否变更。"""
         notes = self._drain_notifications(rt)
         ctrls = [n for n in notes if isinstance(n, ControlNotification)]
         ops = [n for n in notes if isinstance(n, OpRequest)]
         notes = [n for n in notes if not isinstance(n, (ControlNotification, OpRequest))]
         for c in ctrls:
             await self._call_control(rt, c)
-        await self._serve_ops(rt, ops)
-        return notes, ctrls
+        op_changed = await self._serve_ops(rt, ops)
+        return notes, ctrls, op_changed
 
     async def _settle_round_terminality(
         self,

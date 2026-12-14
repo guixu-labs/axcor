@@ -278,8 +278,15 @@ class WorkspaceManager:
         if record.parent_scope_id is None or record.integration_base_commit is None:
             raise WorkspaceManagerError(f"作用域缺少父引用或集成基线：{record.scope_id}")
         parent = await self._require_scope(record.parent_scope_id)
-        await self._tree.require_baseline_current(record.scope_id)
         integration_base_commit = record.integration_base_commit
+        # 集成线回退推进了 root_epoch 时，若写者建区基线仍是当前集成头的祖先，
+        # 说明其谱系未被撤回波及，照常以原基线放行；否则仍按旧根代次拒绝
+        if record.root_epoch != self._tree.current_root_epoch:
+            root_head = await self._repository.resolve_ref(ROOT_INTEGRATION_REF)
+            if parent.scope_kind is not ScopeKind.ROOT or not await self._coordinator.is_ancestor(
+                integration_base_commit, root_head
+            ):
+                await self._tree.require_baseline_current(record.scope_id)
         writer_path, _writer_branch = self._require_workspace(record)
         writer_target = WorkspaceTarget(path=writer_path, separated_env=False)
         parent_target = self._target_for(parent)

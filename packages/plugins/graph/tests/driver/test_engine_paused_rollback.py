@@ -23,7 +23,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from workflow_controller.plugin.run_driver import EmitEvent, StartProcess
+from workflow_controller.plugin.run_driver import EmitEvent, KillProcesses, StartProcess
 from workflow_controller.plugin.workspace import (
     AbandonScope,
     PrepareScopeWorkspace,
@@ -81,6 +81,7 @@ def test_paused_decide_advances_chain_and_completes_at_accounting(tmp_path: Path
     assert op["restored"] == {"a": {"mode": "rebuild_on_head", "to": None}}
     assert pick(actions, PrepareScopeWorkspace) == []
     assert pick(actions, StartProcess) == []
+    assert pick(actions, KillProcesses) == []  # 暂停期进程已结束，不发 KillProcesses
     assert driver.state.status("a") == "pending"
     assert driver.state.gen("a") == 1
     assert driver.state.snapshot()["status"] == "paused"

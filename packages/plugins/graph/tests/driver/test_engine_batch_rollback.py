@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING
 import pytest
 import yaml
 
+from workflow_controller.plugin.run_driver import StartProcess
 from workflow_controller.plugin.workspace import (
     AbandonScope,
     IntegrationLineRetracted,
@@ -986,19 +987,14 @@ def test_stale_mapping_at_advance_fails_operation_zero_change(tmp_path: Path) ->
     assert driver.state.status("a") == "running"
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="缺口④：建区回执晚于回退回执到达的节点漏出 reset 集",
-)
 def test_node_whose_prepare_receipt_arrives_after_the_retraction_is_reset(
     tmp_path: Path,
 ) -> None:
-    """缺口④：建区回执晚于回退回执到达的节点，应随核心的失效清单一起被重置。
+    """建区回执晚于回退回执到达的节点，随核心的失效清单一起被重置。
 
     a 集成后 c 发出建区动作：核心已建区（基线含 a 的集成提交），驱动还没收到
     建区回执，档案里没有 c 的工作区映射。此时回滚 a，回退回执的失效清单里有
-    c-w1，谱系失效计划却只认得出 a——c 保持 running、第 0 代。世界级难以确定
+    c-w1，驱动按作用域键把它对回节点 c，c 随 a 一起重置进新代。世界级难以确定
     性地造出这个窗口，所以在驱动层用合成回执固定这个时序。
     """
     driver = build_driver(
@@ -1027,3 +1023,47 @@ def test_node_whose_prepare_receipt_arrives_after_the_retraction_is_reset(
 
     assert _op_view(driver)["reset"] == ["a", "c"]
     assert (driver.state.status("c"), driver.state.gen("c")) == ("pending", 1)
+
+
+def test_late_prepare_receipt_of_a_scope_invalidated_by_retraction_is_discarded(
+    tmp_path: Path,
+) -> None:
+    """被回退废弃、回执未到的建区，其迟到建区回执作废，不登记为新代的工作区映射。"""
+    driver = build_driver(
+        tmp_path,
+        [_bash_node("a"), _bash_node("b"), _bash_node("p", depends_on=["b"])],
+        traceback=_TRACEBACK_CFG,
+        max_parallel=8,
+    )
+    decide(driver)  # a、b 建区
+    decide(driver, (_prepared("a"), _prepared("b")))  # type: ignore[arg-type]
+    _drive_passed(driver, "a")
+    decide(driver, (proc_exit("node=b", 0),))
+    decide(driver, (_terminal("b"),))  # type: ignore[arg-type]
+    stale = next(
+        p.scope_key
+        for p in pick(decide(driver, (_integrated("b"),)), PrepareScopeWorkspace)  # type: ignore[arg-type]
+        if p.owner_ref == "p"
+    )
+    driver.handle_op(
+        "rollback_nodes",
+        {
+            "targets": [{"node_id": "a", "expected_epoch": 1}],
+            "client_op_id": "co-1",
+            "expected_root_epoch": 1,
+        },
+    )
+    decide(driver)
+    actions = decide(driver, (_retracted_note((("a-w1", 2), (stale, 2)), ("b-w1",)),))  # type: ignore[arg-type]
+
+    assert (driver.state.status("p"), driver.state.gen("p")) == ("running", 1)
+    fresh = next(p.scope_key for p in pick(actions, PrepareScopeWorkspace) if p.owner_ref == "p")
+    assert fresh != stale
+
+    actions = decide(driver, (_prepared("p", int(stale.rpartition("-w")[2])),))  # type: ignore[arg-type]
+    assert driver.state.node_workspace("p") is None
+    assert pick(actions, StartProcess) == []
+
+    actions = decide(driver, (_prepared("p", int(fresh.rpartition("-w")[2])),))  # type: ignore[arg-type]
+    assert driver.state.node_workspace("p")[0] == fresh
+    assert pick(actions, StartProcess)

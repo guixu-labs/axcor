@@ -338,7 +338,7 @@ flowchart TB
 
 结果：`reset == [A, C, G]`。B 不在请求里，建区基线也不包含 `I_A`，所以它的作用域记录不变，全程保持第 0 代。本次请求没有未合入目标，D、E 又尚未建区，因此不进入 `reset`。
 
-resume 后，B 仍会换进程、换工作区从头运行，并能从回退后的集成线看到 `f.txt`。这是暂停再恢复的行为，不是 B 被回滚。不暂停的运行路径见缺口③。
+resume 后，B 仍会换进程、换工作区从头运行，并能从回退后的集成线看到 `f.txt`。这是暂停再恢复的行为，不是 B 被回滚。不暂停的运行路径见下文运行态回滚用例。
 
 ### 7. C 验收失败并回滚到 A：节点重跑，但 A 的提交不撤
 
@@ -413,20 +413,17 @@ flowchart TB
 
 与只请求 mid 相比，节点代次、根检出和集成线完全相同，只有 `merged_from` 的记录不同。resume 并让 mid 通过验收后，完整集成线才会继续长成 `baseline → seed → mid → leaf`。
 
-## 已知缺口（xfail）
+## 运行态回滚与建区时序
 
-缺口①—③都出现在“不暂停、直接请求回滚”的路径上；缺口④是驱动层的建区回执时序问题。测试按期望行为编写，当前失败的用例标记为 `xfail(strict=True, raises=AssertionError)`；修复后应删除相应标记。
+以下四条覆盖“不暂停、直接请求回滚”的路径以及驱动层的建区回执时序问题（此前为 xfail 缺口①—④，均已修复转绿）：
 
-| 缺口 | 当前现象 | 期望行为 | 用例 |
+| 编号 | 关注点 | 期望行为 | 用例 |
 |---|---|---|---|
-| ① 回滚链依赖无关事件推进 | run 正在运行且没有事件流动时，操作停在 `pending` | 请求受理后立即推进，5 秒内达到 `succeeded`，且 `rebuild == "ready"` | `test_running_rollback_chain_advances_without_unrelated_events` |
-| ② 被替换的进程没有停止 | 新一轮进程已在新工作区运行，旧一轮 bash 进程仍存活 | 回滚链完成后 `world.orphans() == {}` | `test_running_rollback_stops_the_processes_it_replaces` |
-| ③ 未列入请求的运行中写者无法合入 | 回滚已合入的 A 时，同基线且仍在运行的 B 不在请求中；B 完成后被旧根代次拒绝，下游被跳过 | B 通过，整图达到 `completed` | `test_inflight_writer_left_out_of_the_request_still_integrates` |
-| ④ 建区窗口内的节点漏出 `reset` | 核心已建区，但驱动尚未收到建区回执时发生回退，编排的重置集遗漏该节点 | 回执的 `reset` 与核心失效清单一致 | `driver/test_engine_batch_rollback.py::test_node_whose_prepare_receipt_arrives_after_the_retraction_is_reset` |
-
-缺口②和③需要先让回滚链推进，才能暴露各自的问题。测试会在控制目录创建 `heartbeat` 文件，让闸门进程每秒输出一行，模拟持续有事件的 run。
+| ① | 运行态受理即推进 | run 在跑且没有事件流动时请求回滚，5 秒内达到 `succeeded`，且 `rebuild == "ready"` | `test_running_rollback_chain_advances_without_unrelated_events` |
+| ② | 被替换的进程被结束 | 回滚链完成后旧一轮 bash 进程全部退出，`world.orphans() == {}` | `test_running_rollback_stops_the_processes_it_replaces` |
+| ③ | 未列入请求的同基线活动写者 | 回滚已合入的 A 时，同基线仍在运行的 B 完成后照常集成，整图达到 `completed` | `test_inflight_writer_left_out_of_the_request_still_integrates` |
+| ④ | 建区窗口内的节点进 `reset` | 核心已建区、驱动尚未收到建区回执时发生回退，回执的 `reset` 与核心失效清单一致 | `driver/test_engine_batch_rollback.py::test_node_whose_prepare_receipt_arrives_after_the_retraction_is_reset` |
 
 ```bash
 uv run pytest packages/plugins/graph/tests/traceback_scenarios -q
-uv run pytest packages/plugins/graph/tests/traceback_scenarios -q --runxfail   # 把缺口用例当普通失败跑
 ```

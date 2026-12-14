@@ -50,7 +50,7 @@ async def test_inflight_sibling_left_out_of_the_request_keeps_its_generation(
 
     B 不在回退的失效范围里（基线是 H0，不含 I_A）：作用域一行没动。resume 后 B
     换了新进程、新工作区从头重跑，这是暂停自身的语义，不是回滚造成的。不暂停的
-    运行路径是已知缺口③，见 test_running_rollback_gaps.py。
+    运行路径见 test_running_rollback_gaps.py。
     """
     world = await TracebackWorld.start(tmp_path, "unified-world.yaml")
     timeline = UnifiedTimeline(world)
