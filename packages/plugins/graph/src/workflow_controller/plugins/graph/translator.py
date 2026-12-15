@@ -20,6 +20,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -45,14 +46,17 @@ def parse_yaml_file(path: Path) -> Any:
 # ── xlsx 规范格式 → 引擎格式 ─────────────────────────────────────────
 
 
-def normalize_config(config: dict[str, Any]) -> dict[str, Any]:
+def normalize_config(config: Mapping[str, Any]) -> dict[str, Any]:
     """顶层字段映射 + 逐节点归一，旧格式字段原样透传。
 
+    - 校验根对象为 mapping，避免非字典 YAML 静默错构或抛出底层异常
     - op_name → variables.OP（已有 OP 时外部传入优先，不覆盖）
     - max_rollback → rollback_budget（已有 rollback_budget 优先）
     - agents_dir 缺失时兜底 ../agents（workflows/ 上一级）
     - nodes 逐个过 normalize_node
     """
+    if not isinstance(config, Mapping):
+        raise ValueError(f"workflow config root must be a mapping, got {type(config).__name__}")
     cfg = dict(config)
     op_name = cfg.get("op_name")
     if op_name is not None:
@@ -76,6 +80,13 @@ def _normalize_on_exhaust(value: Any) -> Any:
     return "stop" if value in ("exit", "fail") else value
 
 
+def _normalize_rollback_to(value: Any) -> str:
+    """回滚目标归一：空/None/False → ""，其余转字符串并去首尾空白。"""
+    if value is None or value is False:
+        return ""
+    return value.strip() if isinstance(value, str) else str(value).strip()
+
+
 def _normalize_task_type(n: dict[str, Any]) -> None:
     """task_type 族归一：normal→agent；subgraph→generator（file 挂载）或 agent。"""
     tt = n.get("task_type", "agent")
@@ -95,25 +106,34 @@ def _normalize_task_type(n: dict[str, Any]) -> None:
             n["task_type"] = "agent"
 
 
-def _normalize_acceptance_field(n: dict[str, Any]) -> None:
-    """acceptance 族归一：清单写法转 dict；engine dict 同步 verifier 并归一 on_exhaust。"""
-    if isinstance(n.get("acceptance"), list) or (
-        n.get("acceptance") is None and "max_retries" in n
+def _normalize_acceptance_dict(n: dict[str, Any], acc: dict[str, Any]) -> dict[str, Any]:
+    """归一 dict 形态的 acceptance：同步 verifier，并写回规范化后的 on_exhaust / rollback_to。"""
+    normalized = dict(acc)
+    if normalized.get("verifier") and not n.get("verifier"):
+        n["verifier"] = normalized["verifier"]
+    for key, transform in (
+        ("on_exhaust", _normalize_on_exhaust),
+        ("rollback_to", _normalize_rollback_to),
     ):
+        source = normalized if key in normalized else n
+        if key in source:
+            normalized[key] = transform(source[key])
+    return normalized
+
+
+def _normalize_acceptance_field(n: dict[str, Any]) -> None:
+    """acceptance 族归一：清单写法转 dict；顶层控制字段统一搬入 acceptance dict。"""
+    acc = n.get("acceptance")
+    if isinstance(acc, list) or (acc is None and "max_retries" in n):
         n["acceptance"] = _normalize_acceptance(n)
         return
-    acc = n.get("acceptance")
     if isinstance(acc, dict):
-        acc = dict(acc)
-        # engine 格式子 yaml 的 verifier 存在 acceptance 内：同步到
-        # 顶层供展示，exit/fail→stop 归一
-        if acc.get("verifier") and not n.get("verifier"):
-            n["verifier"] = acc.get("verifier")
-        if "on_exhaust" in acc:
-            acc["on_exhaust"] = _normalize_on_exhaust(acc["on_exhaust"])
-        elif "on_exhaust" in n:
-            acc["on_exhaust"] = _normalize_on_exhaust(n["on_exhaust"])
-        n["acceptance"] = acc
+        n["acceptance"] = _normalize_acceptance_dict(n, acc)
+        return
+    if acc is None and ("on_exhaust" in n or "rollback_to" in n):
+        # 仅在顶层声明耗尽/回滚控制的瘦节点：不开启额外验收步骤（enabled=False），
+        # 但将规范化后的控制字段写进 acceptance，供引擎在执行错误时按配置触发。
+        n["acceptance"] = _normalize_acceptance_dict(n, {"enabled": False})
 
 
 def _normalize_descriptions(n: dict[str, Any]) -> None:
@@ -155,7 +175,7 @@ def _normalize_acceptance(node: dict[str, Any]) -> dict[str, Any]:
     verifier = node.get("verifier", "")
     max_retries = node.get("max_retries", 2)
     on_exhaust = _normalize_on_exhaust(node.get("on_exhaust", "stop"))
-    rollback_to = node.get("rollback_to", "")
+    rollback_to = _normalize_rollback_to(node.get("rollback_to", ""))
 
     if verifier:
         return {
@@ -205,7 +225,8 @@ def translate_program(
     agents_dir_base 覆盖 agents_dir 的相对解析基准（缺省 yaml 所在目录）：
     执行冻结副本时传原始 yaml 目录，相对 agents 资源才解析得到。
     """
-    config = normalize_config(parse_yaml_file(yaml_path) or {})
+    raw = parse_yaml_file(yaml_path)
+    config = normalize_config({} if raw is None else raw)
     dag = DAG(config["nodes"])
     _validate_rollback_targets(dag)
     _validate_on_exhaust(dag)
@@ -225,14 +246,16 @@ def translate_program(
 
 
 def _int_field(config: dict[str, Any], key: str, default: int, *, minimum: int) -> int:
-    """翻译期把数值配置归一为 int 并校验下界：缺省 / None 取 default，非法值报错不进调度。"""
+    """翻译期把数值配置归一为 int 并校验下界：缺省 / None 取 default，拒绝 bool/float 等非法值。"""
     raw = config.get(key)
     if raw is None or raw == "":
         return default
+    if isinstance(raw, bool | float):
+        raise ValueError(f"{key} must be an integer >= {minimum}, got {raw!r}")
     try:
         value = int(raw)
-    except (TypeError, ValueError):
-        value = -1
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{key} must be an integer >= {minimum}, got {raw!r}") from exc
     if value < minimum:
         raise ValueError(f"{key} must be an integer >= {minimum}, got {raw!r}")
     return value
@@ -264,31 +287,29 @@ def _resolve_agents_dir(
 
 
 def _validate_rollback_targets(dag: DAG) -> None:
-    """rollback_to 必须存在且是失败节点的严格祖先，否则合并后回滚会错乱。"""
+    """rollback_to 必须非空、存在且是失败节点的严格祖先，否则合并后回滚会错乱。"""
     for node in dag.nodes:
         acc = node.get("acceptance") or {}
-        target = acc.get("rollback_to", "") or ""
-        if acc.get("on_exhaust") == "rollback" and target:
-            if target not in dag.all_ids():
-                raise ValueError(f"node '{node['id']}' rollback_to '{target}' does not exist")
-            if target not in dag.ancestors(node["id"]):
-                raise ValueError(f"node '{node['id']}' rollback_to '{target}' must be an ancestor")
+        if acc.get("on_exhaust") != "rollback":
+            continue
+        target = acc.get("rollback_to") or ""
+        if not target:
+            raise ValueError(
+                f"node '{node['id']}' has on_exhaust='rollback' but rollback_to is empty"
+            )
+        if target not in dag.all_ids():
+            raise ValueError(f"node '{node['id']}' rollback_to '{target}' does not exist")
+        if target not in dag.ancestors(node["id"]):
+            raise ValueError(f"node '{node['id']}' rollback_to '{target}' must be an ancestor")
 
 
 ON_EXHAUST_VOCAB = frozenset({"continue", "rollback", "stop"})
 
 
 def _validate_on_exhaust(dag: DAG) -> None:
-    """on_exhaust 词表外值在翻译期拒绝（与导出 schema 枚举对齐，失败前移）。
-
-    acceptance 缺席的「瘦节点」（仅顶层 on_exhaust、无 max_retries）不会被
-    normalize_node 搬进 acceptance，须补查顶层；历史值 exit/fail 经归一映射
-    为 stop 后再判。
-    """
+    """on_exhaust 词表外值在翻译期拒绝（与导出 schema 枚举对齐，失败前移）。"""
     for node in dag.nodes:
         on_exhaust = (node.get("acceptance") or {}).get("on_exhaust")
-        if on_exhaust is None:
-            on_exhaust = _normalize_on_exhaust(node.get("on_exhaust"))
         if on_exhaust is not None and on_exhaust not in ON_EXHAUST_VOCAB:
             raise ValueError(
                 f"node '{node.get('id')}' on_exhaust 值 {on_exhaust!r} 不在词表 "
@@ -312,9 +333,9 @@ def resolve_work_dir(
     if yaml_work_dir:
         merged = dict(yaml_config.get("variables") or {})
         merged.update(external_variables or {})
-        wd = Path(render(yaml_work_dir, merged))
+        wd = Path(render(str(yaml_work_dir), merged)).expanduser()
         if not wd.is_absolute():
-            base = Path(external_work_dir) if external_work_dir else yaml_path.parent
+            base = Path(external_work_dir).expanduser() if external_work_dir else yaml_path.parent
             wd = base / wd
         return wd.resolve()
     if external_work_dir:
@@ -327,7 +348,8 @@ def resolve_work_dir(
 
 def load_subgraph_config(path: Path) -> dict[str, Any]:
     """子图 yaml 读取并归一（新旧格式通吃）。"""
-    return normalize_config(parse_yaml_file(path) or {})
+    raw = parse_yaml_file(path)
+    return normalize_config({} if raw is None else raw)
 
 
 def load_prefixed_subgraph(path: Path, parent_node_id: str) -> list[dict]:

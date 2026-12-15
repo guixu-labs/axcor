@@ -1661,6 +1661,47 @@ class TestRollbackAndPropagation:
         decide(driver, [proc_exit("node=tail/verify", 1, proc_id="p4")])
         assert driver.state.retries("tail") == 0
 
+    @pytest.mark.parametrize(
+        "extra_b, fail_stage",
+        [
+            (
+                {
+                    "acceptance": {
+                        "enabled": True,
+                        "type": "script",
+                        "script": "false",
+                        "max_retries": 0,
+                        "on_exhaust": "rollback",
+                        "rollback_to": " a ",
+                    }
+                },
+                "verify",
+            ),
+            ({"on_exhaust": "rollback", "rollback_to": " a "}, "exec"),
+        ],
+    )
+    def test_rollback_triggers_for_trimmed_and_top_level_config(
+        self, tmp_path, extra_b, fail_stage
+    ):
+        """翻译期归一后的 rollback_to 与无 acceptance 顶层回滚在执行期均触发回滚。"""
+        node_b = {"id": "b", "task_type": "bash", "command": "true", "depends_on": ["a"], **extra_b}
+        driver = build_driver(
+            tmp_path,
+            [bash_node("a", "true", acceptance={"enabled": False}), node_b],
+            rollback_budget=2,
+        )
+        decide(driver)
+        decide(driver, [ProcessExit(proc_id="p1", context="node=a", returncode=0)])
+        decide(driver)
+        if fail_stage == "verify":
+            decide(driver, [ProcessExit(proc_id="p2", context="node=b", returncode=0)])
+            actions = decide(driver, [proc_exit("node=b/verify", 1, proc_id="p3")])
+        else:
+            actions = decide(driver, [ProcessExit(proc_id="p2", context="node=b", returncode=1)])
+        assert any(isinstance(a, EmitEvent) and a.event_type == "node_rollback" for a in actions)
+        assert driver.state.snapshot()["nodes"]["a"]["gen"] == 1
+        assert first(actions, StartProcess).context == "node=a"
+
 
 # ── 子图（generator）──────────────────────────────────────────────
 

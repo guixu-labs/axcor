@@ -119,59 +119,25 @@ class DAG:
         （如 bad-node）的依赖重定向到子图出口节点——下游节点不感知子图存在，
         只是等它依赖的 node（现在是子图出口）完成就 run。
 
-        先注册整批节点 id、再校验依赖：合法的子图不应因节点在 yaml 里的
-        排列顺序（如 `b depends_on a` 但 `b` 写在 `a` 前）而失败。
+        先校验入参、再在浅拷贝副本上完成依赖校验、下游重定向与 Kahn 环检测，
+        全部通过后再原子落地，既不篡改调用方入参，也不会在半途异常时损坏 DAG。
         """
-        for n in nodes:
-            nid = n["id"]
-            if nid in self._nodes:
-                raise ValueError(f"duplicate node id: {nid}")
+        copied_nodes, new_deps, sub_ids = self._prepare_subgraph_nodes(nodes, parent_node_id)
+        cand_deps, cand_dependents = self._build_merged_adjacency(copied_nodes, new_deps)
+        depended: set[str] = set()
+        for deps in new_deps.values():
+            depended.update(deps & sub_ids)
+        exit_ids = [nid for nid in copied_nodes if nid not in depended]
+        redirected_deps = self._redirect_downstream_deps(
+            cand_deps, cand_dependents, parent_node_id, sub_ids, exit_ids
+        )
+        _check_acyclic(cand_deps, cand_dependents)
 
-        new_ids = {n["id"] for n in nodes}
-        known = set(self._nodes) | new_ids
-
-        # 预计算每个新节点的依赖（入口节点改依赖 parent），整批校验后再落地，
-        # 避免半途改坏 DAG。
-        prepared: list[tuple[str, set[str]]] = []
-        for n in nodes:
-            nid = n["id"]
-            deps = set(n.get("depends_on") or [])
-            if not deps:
-                deps = {parent_node_id}
-            for d in deps:
-                if d not in known:
-                    raise ValueError(
-                        f"node '{nid}' depends on unknown '{d}'",
-                    )
-            n["depends_on"] = list(deps)
-            prepared.append((nid, deps))
-
-        for n in nodes:
-            self._nodes[n["id"]] = n
-            self._dependents[n["id"]] = set()
-        for nid, deps in prepared:
-            self._deps[nid] = deps
-            for d in deps:
-                self._dependents[d].add(nid)
-
-        # 子图出口节点 = 子图里没有被其他子图节点依赖的节点
-        sub_ids = new_ids
-        depended = set()
-        for n in nodes:
-            for d in n.get("depends_on") or []:
-                if d in sub_ids:
-                    depended.add(d)
-        exit_ids = [n["id"] for n in nodes if n["id"] not in depended]
-        # 重定向 parent_node_id 的下游主图节点（非子图节点）的依赖到子图出口
-        for downstream in list(self._dependents.get(parent_node_id, set())):
-            if downstream in sub_ids:
-                continue
-            self._deps[downstream].discard(parent_node_id)
-            self._dependents[parent_node_id].discard(downstream)
-            for eid in exit_ids:
-                self._deps[downstream].add(eid)
-                self._dependents[eid].add(downstream)
-            self._nodes[downstream]["depends_on"] = list(self._deps[downstream])
+        self._nodes.update(copied_nodes)
+        self._deps = cand_deps
+        self._dependents = cand_dependents
+        for downstream, new_order in redirected_deps.items():
+            self._nodes[downstream] = {**self._nodes[downstream], "depends_on": new_order}
 
     def remove_nodes(
         self, node_ids: list[str] | set[str], parent_node_id: str | None = None
@@ -226,6 +192,74 @@ class DAG:
     def get_node(self, node_id: str) -> dict:
         return self._nodes[node_id]
 
+    def _prepare_subgraph_nodes(
+        self, nodes: list[dict], parent_node_id: str
+    ) -> tuple[dict[str, dict], dict[str, set[str]], set[str]]:
+        if not nodes:
+            raise ValueError("no nodes")
+        if parent_node_id not in self._nodes:
+            raise ValueError(f"unknown parent node id: {parent_node_id}")
+
+        sub_ids: set[str] = set()
+        for n in nodes:
+            nid = n["id"]
+            if nid in self._nodes or nid in sub_ids:
+                raise ValueError(f"duplicate node id: {nid}")
+            sub_ids.add(nid)
+
+        known = set(self._nodes) | sub_ids
+        copied_nodes: dict[str, dict] = {}
+        new_deps: dict[str, set[str]] = {}
+        for n in nodes:
+            nid = n["id"]
+            raw_deps = list(dict.fromkeys(n.get("depends_on") or [])) or [parent_node_id]
+            for d in raw_deps:
+                if d not in known:
+                    raise ValueError(f"node '{nid}' depends on unknown '{d}'")
+            node_copy = dict(n)
+            node_copy["depends_on"] = raw_deps
+            copied_nodes[nid] = node_copy
+            new_deps[nid] = set(raw_deps)
+        return copied_nodes, new_deps, sub_ids
+
+    def _build_merged_adjacency(
+        self, copied_nodes: dict[str, dict], new_deps: dict[str, set[str]]
+    ) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
+        cand_deps: dict[str, set[str]] = {nid: set(ds) for nid, ds in self._deps.items()}
+        cand_dependents: dict[str, set[str]] = {
+            nid: set(ds) for nid, ds in self._dependents.items()
+        }
+        for nid in copied_nodes:
+            cand_dependents[nid] = set()
+        for nid, deps in new_deps.items():
+            cand_deps[nid] = deps
+            for d in deps:
+                cand_dependents[d].add(nid)
+        return cand_deps, cand_dependents
+
+    def _redirect_downstream_deps(
+        self,
+        cand_deps: dict[str, set[str]],
+        cand_dependents: dict[str, set[str]],
+        parent_node_id: str,
+        sub_ids: set[str],
+        exit_ids: list[str],
+    ) -> dict[str, list[str]]:
+        redirected_deps: dict[str, list[str]] = {}
+        for downstream in list(cand_dependents.get(parent_node_id, set())):
+            if downstream in sub_ids:
+                continue
+            cand_deps[downstream].discard(parent_node_id)
+            cand_dependents[parent_node_id].discard(downstream)
+            for eid in exit_ids:
+                cand_deps[downstream].add(eid)
+                cand_dependents[eid].add(downstream)
+            old_order = list(self._nodes[downstream].get("depends_on") or [])
+            kept_old = [d for d in old_order if d != parent_node_id and d in cand_deps[downstream]]
+            extra = [d for d in cand_deps[downstream] if d not in old_order and d not in exit_ids]
+            redirected_deps[downstream] = list(dict.fromkeys(kept_old + exit_ids + extra))
+        return redirected_deps
+
     def _restore_downstream_deps(self, ids: set[str], parent_node_id: str) -> None:
         """被移除节点的主图下游：依赖改回父 generator 节点（新子图生成后再重定向）。"""
         for nid in list(ids):
@@ -244,15 +278,22 @@ class DAG:
                     raise ValueError(
                         f"node '{nid}' depends on unknown '{d}'",
                     )
-        in_degree: dict[str, int] = {nid: len(deps) for nid, deps in self._deps.items()}
-        queue: list[str] = [nid for nid, deg in in_degree.items() if deg == 0]
-        visited = 0
-        while queue:
-            cur = queue.pop()
-            visited += 1
-            for nxt in self._dependents[cur]:
-                in_degree[nxt] -= 1
-                if in_degree[nxt] == 0:
-                    queue.append(nxt)
-        if visited != len(self._nodes):
-            raise ValueError("workflow contains a cycle")
+        _check_acyclic(self._deps, self._dependents)
+
+
+def _check_acyclic(
+    deps: dict[str, set[str]],
+    dependents: dict[str, set[str]],
+) -> None:
+    in_degree: dict[str, int] = {nid: len(ds) for nid, ds in deps.items()}
+    queue: list[str] = [nid for nid, deg in in_degree.items() if deg == 0]
+    visited = 0
+    while queue:
+        cur = queue.pop()
+        visited += 1
+        for nxt in dependents[cur]:
+            in_degree[nxt] -= 1
+            if in_degree[nxt] == 0:
+                queue.append(nxt)
+    if visited != len(deps):
+        raise ValueError("workflow contains a cycle")

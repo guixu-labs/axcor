@@ -30,14 +30,32 @@ _NEGATED_PASS_LINE_RE = re.compile(
     re.IGNORECASE,
 )
 
+# 一级末行判定专用的否定式通过正则：与二级整行 verdict 解耦，避免把统计行
+# 纳入二级约定，也避免误杀「step 0 passed」「该项无需通过此检查，验收通过」等句式。
+_VERDICT_NEGATED_POS_RE = re.compile(
+    r"(?:"
+    r"\b(?:cannot|cant|\w+n't|not(?:\s+yet)?|no|never|unable\s+to)\s+(?:pass(?:ed|es)?\b|通过)"
+    r"|(?:尚未|未能|未|无法|不能|没有|没|不)\s*(?:pass(?:ed|es)?\b|通过)"
+    r"|(?:^|[,;:：(/\[|]\s*)0\s*(?:/\s*\d+\s*)?(?:(?:tests?|cases?|checks?)\s+)?pass(?:ed|es)?\b"
+    r"|\bpass(?:ed|es)?\s*[:=]\s*0\b"
+    r"|(?:^|[,;:：(/\[|]\s*)0\s*通过"
+    r"|(?<![\d.])0\s*[个条项]\s*通过"
+    r")",
+    re.IGNORECASE,
+)
+
 # 三级判定关键词：英文按词边界（password 不命中 pass、failures 与 failed 同为负面），
 # 中文子串——「不通过」含「通过」，负面词优先。
 _VERDICT_NEG_RE = re.compile(r"\bfail(?:ed|s|ure|ures)?\b|失败|不通过|未通过|拒绝", re.IGNORECASE)
 _VERDICT_POS_RE = re.compile(r"\bpass(?:ed|es)?\b|通过|已验证", re.IGNORECASE)
-# 「0 failed / failures: 0」这类零失败表述不是负面结论：命中时一级不判定，放行到二级整行 verdict
+# 「0 failed / failures: 0 / 0 fails」这类对失败的否定不是负面结论：全量剥离后不再含负面词则一级不判定，
+# 放行到二级整行 verdict；「3 failures: 0 warnings」这类统计值仍保留负面词
 _ZERO_FAILURE_RE = re.compile(
-    r"\b0\s*fail(?:ed|s|ures?)?\b|\bfail(?:ed|s|ures?)\s*[:=]?\s*0\b"
-    r"|\bno\s+failures?\b|\bzero\s+failures?\b|0\s*个?\s*失败",
+    r"\b0\s*fail(?:ed|s|ures?)?\b"
+    r"|\bfail(?:ed|s|ures?)\s*[:=]\s*0\b(?!\s+[a-zA-Z\u4e00-\u9fff])"
+    r"|\bno\s+failures?\b"
+    r"|\bzero\s+failures?\b"
+    r"|(?<![\d.])0\s*个?\s*失败",
     re.IGNORECASE,
 )
 
@@ -67,19 +85,20 @@ def parse_verifier_verdict(text: str) -> bool:
 def judge_verdict_last_line(text: str) -> bool | None:
     """一级判定：最后一个非空行按词边界匹配关键词，命中返回 bool，未命中 None。
 
-    负面词命中但整行只是「0 failed」这类零失败表述时不判定，交给二级。
+    否定式通过（cannot PASS / NOT PASS / did not pass / 0 passed / 无法通过等）
+    优先判 False；负面词命中但全量剥离「0 failed / 0 failures」等零失败表述后
+    无残留负面词时不判定，交给二级。
     """
     lines = [line.strip() for line in (text or "").strip().splitlines() if line.strip()]
     if not lines:
         return None
     last = lines[-1]
+    if _VERDICT_NEGATED_POS_RE.search(last):
+        return False
     if _VERDICT_NEG_RE.search(last):
-        zero = _ZERO_FAILURE_RE.search(last)
-        if zero:
-            zero_start = zero.start()
-            zero_end = zero.end()
-            if not _VERDICT_NEG_RE.search(last[:zero_start] + last[zero_end:]):
-                return None
+        stripped = _ZERO_FAILURE_RE.sub("", last)
+        if stripped != last and not _VERDICT_NEG_RE.search(stripped):
+            return None
         return False
     if _VERDICT_POS_RE.search(last):
         return True

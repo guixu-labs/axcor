@@ -20,6 +20,7 @@ import pytest
 
 from workflow_controller.plugins.graph.driver.gates import (
     classify_process_exit,
+    has_explicit_verdict,
     judge_verdict_last_line,
     judge_verify_output,
     parse_verifier_verdict,
@@ -78,12 +79,87 @@ class TestTier1LastLineKeyword:
     def test_english_keywords_match_on_word_boundary():
         # password 不是 pass；failures / fails 与 failed 同为负面
         assert judge_verdict_last_line("password reset done") is None
+        assert judge_verdict_last_line("no password found") is None
+        assert judge_verdict_last_line("cannot password reset") is None
         assert judge_verdict_last_line("13 tests / 0 passed / 13 failed") is False
         assert judge_verdict_last_line("1 failed, 2 passed") is False
         assert judge_verdict_last_line("verification PASSED") is True
         # 零失败放行不放过真实失败数
         assert judge_verdict_last_line("failures: 2") is False
         assert judge_verdict_last_line("0 failures, 1 failed") is False
+
+    @staticmethod
+    def test_negated_pass_phrases_return_false():
+        negated = (
+            "cannot PASS",
+            "can't pass",
+            "NOT PASS",
+            "not passed",
+            "did not pass",
+            "tests did not pass",
+            "didn't pass",
+            "doesn't pass",
+            "don't pass",
+            "no pass",
+            "0 passed",
+            "0 tests passed",
+            "0/5 passed",
+            "passed: 0",
+            "0 passed, 0 failed",
+            "无法通过",
+            "尚未通过",
+            "未通过",
+            "不能通过",
+            "尚未 PASS",
+            "0个通过",
+            "验收结论：无法通过",
+            "检查完毕\n尚未通过",
+        )
+        for sample in negated:
+            assert judge_verdict_last_line(sample) is False, sample
+
+    @staticmethod
+    def test_non_negated_positive_lines_still_pass():
+        positives = (
+            "10 passed",
+            "10 tests passed",
+            "10/10 passed",
+            "step-0 passed",
+            "step 0 passed",
+            "gen 0 passed",
+            "device 0 passed",
+            "#0 passed",
+            "rc=0 passed",
+            "exit 0 passed",
+            "node0 passed",
+            "节点0通过",
+            "阶段 0 通过",
+            "该项无需通过此检查，验收通过",
+            "10个通过",
+            "no issue, PASS",
+            "not bad, PASS",
+        )
+        for sample in positives:
+            assert judge_verdict_last_line(sample) is True, sample
+
+    @staticmethod
+    def test_multiple_zero_failure_phrases_strip_completely():
+        for sample in (
+            "10 passed, 0 failed, 0 failures",
+            "0 failed, 0 failures",
+            "0 failed, no failures",
+            "failed: 0, failures=0, zero failures, 0 个失败",
+        ):
+            assert judge_verdict_last_line(sample) is None, sample
+        for sample in (
+            "0 failed, 1 failed",
+            "0 failed, 1 failure",
+            "0 failures, 10个失败",
+            "3 failures: 0 warnings",
+            "3 failures 0 skipped",
+            "1.0 失败",
+        ):
+            assert judge_verdict_last_line(sample) is False, sample
 
 
 class TestTier2FullLineVerdict:
@@ -113,7 +189,10 @@ class TestTier2FullLineVerdict:
         [
             "cannot PASS",
             "NOT PASS",
+            "did not pass",
+            "0 passed",
             "尚未 PASS",
+            "尚未通过",
             "无法通过",
             "未通过",
             "no pass",
@@ -147,6 +226,24 @@ class TestJudgeVerifyOutput:
     @staticmethod
     def test_empty_needs_fallback():
         assert judge_verify_output("") is None
+
+    @staticmethod
+    def test_negated_pass_tier1_and_tier2_reject_false_positive():
+        assert judge_verify_output("checks done\ncannot PASS") is False
+        assert judge_verify_output("checks done\n0 passed, 0 failed") is False
+        assert judge_verify_output("checks done\n无法通过") is False
+        assert judge_verify_output("checks done\n尚未通过\n详见报告") is False
+        assert has_explicit_verdict("cannot PASS") is True
+        assert has_explicit_verdict("尚未通过") is True
+        # 统计行（0 passed）与非独立否定句（did not pass）不改变二级整行 verdict 约定
+        assert has_explicit_verdict("0 passed") is False
+        assert has_explicit_verdict("did not pass") is False
+        assert judge_verify_output("0 passed\n10 passed, 0 failed") is None
+        assert judge_verify_output("PASS\n3 failures: 0 warnings") is False
+
+    @staticmethod
+    def test_multiple_zero_failures_fall_through_to_tier2_pass():
+        assert judge_verify_output("PASS\n10 passed, 0 failed, 0 failures") is True
 
 
 class TestClassifyProcessExit:

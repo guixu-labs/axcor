@@ -152,6 +152,30 @@ class TestResolveWorkDir:
         )
         assert wd == (tmp_path / "proj").resolve()
 
+    @staticmethod
+    def test_yaml_work_dir_renders_nested_chain_and_expands_home(tmp_path):
+        wf = tmp_path / "wf.yaml"
+        cfg = {
+            "work_dir": "{{target}}/out",
+            "variables": {"target": "{{mid}}/sub", "mid": "{{root}}/ws", "root": str(tmp_path)},
+        }
+        assert (
+            translator.resolve_work_dir(cfg, None, None, wf, None)
+            == (tmp_path / "ws" / "sub" / "out").resolve()
+        )
+        wd_home = translator.resolve_work_dir(
+            {"work_dir": "~/cannbot-wd/out"}, None, str(tmp_path / "proj"), wf, None
+        )
+        assert wd_home == (Path.home() / "cannbot-wd" / "out").resolve()
+        home_cfg = {
+            "work_dir": "{{dir}}/sub",
+            "variables": {"dir": "{{root}}/ws", "root": "~/cannbot-wd"},
+        }
+        assert (
+            translator.resolve_work_dir(home_cfg, None, None, wf, None)
+            == (Path.home() / "cannbot-wd" / "ws" / "sub").resolve()
+        )
+
 
 class TestTranslateProgram:
     @staticmethod
@@ -208,6 +232,76 @@ class TestTranslateProgram:
             translator.translate_program(p)
 
     @staticmethod
+    @pytest.mark.parametrize(
+        "extra",
+        [
+            {"acceptance": {"on_exhaust": "rollback"}},
+            {"acceptance": {"on_exhaust": "rollback", "rollback_to": ""}},
+            {"acceptance": {"on_exhaust": "rollback", "rollback_to": "   "}},
+            {"acceptance": {"on_exhaust": "rollback", "rollback_to": None}},
+            {"on_exhaust": "rollback"},
+        ],
+    )
+    def test_rollback_requires_non_empty_target(tmp_path, extra):
+        base = {"task_type": "bash", "command": "true"}
+        nodes = [{"id": "a", **base}, {"id": "b", "depends_on": ["a"], **base, **extra}]
+        p = _write_yaml(tmp_path, {"workflow": "w", "nodes": nodes})
+        with pytest.raises(ValueError, match="rollback_to is empty"):
+            translator.translate_program(p)
+
+    @staticmethod
+    def test_rollback_config_normalized_into_runtime_acceptance(tmp_path):
+        """带首尾空格的 rollback_to 与无 acceptance 顶层回滚写法均归一写回 acceptance。"""
+        base = {"task_type": "bash", "command": "true"}
+        cases = [
+            {
+                "acceptance": {
+                    "enabled": True,
+                    "type": "script",
+                    "script": "false",
+                    "on_exhaust": "rollback",
+                    "rollback_to": " a ",
+                }
+            },
+            {"acceptance": ["true"], "on_exhaust": "rollback", "rollback_to": " a "},
+            {"on_exhaust": "rollback", "rollback_to": " a "},
+        ]
+        for idx, extra in enumerate(cases):
+            sub_dir = tmp_path / f"case_{idx}"
+            sub_dir.mkdir()
+            p = _write_yaml(
+                sub_dir,
+                {
+                    "workflow": "w",
+                    "nodes": [
+                        {"id": "a", **base},
+                        {"id": "b", "depends_on": ["a"], **base, **extra},
+                    ],
+                },
+            )
+            program = translator.translate_program(p)
+            acc = program.dag.nodes[1]["acceptance"]
+            assert acc["on_exhaust"] == "rollback"
+            assert acc["rollback_to"] == "a"
+            if "acceptance" not in extra:
+                assert acc["enabled"] is False
+
+    @staticmethod
+    def test_stop_and_continue_allow_empty_rollback_target(tmp_path):
+        base = {"task_type": "bash", "command": "true"}
+        nodes = [
+            {"id": "a", **base, "acceptance": {"on_exhaust": "stop", "rollback_to": ""}},
+            {
+                "id": "b",
+                "depends_on": ["a"],
+                **base,
+                "acceptance": {"on_exhaust": "continue", "rollback_to": ""},
+            },
+        ]
+        p = _write_yaml(tmp_path, {"workflow": "w", "nodes": nodes})
+        assert set(translator.translate_program(p).dag.all_ids()) == {"a", "b"}
+
+    @staticmethod
     def test_numeric_fields_are_normalized_and_bounded(tmp_path):
         """max_parallel / rollback_budget 翻译期转 int 并校验下界；显式 0 的 rollback_budget 不被改成 2。"""
 
@@ -231,6 +325,28 @@ class TestTranslateProgram:
             _program(max_parallel="two")
         with pytest.raises(ValueError, match="rollback_budget must be an integer >= 0"):
             _program(rollback_budget=-1)
+        for bad_parallel in (True, False, 2.9, 2.0):
+            with pytest.raises(ValueError, match="max_parallel must be an integer >= 1"):
+                _program(max_parallel=bad_parallel)
+        for bad_budget in (True, False, 1.5, 0.0):
+            with pytest.raises(ValueError, match="rollback_budget must be an integer >= 0"):
+                _program(rollback_budget=bad_budget)
+
+    @staticmethod
+    @pytest.mark.parametrize("raw_yaml", ["- id: a\n", "[]\n", "hello\n", "false\n", "42\n"])
+    def test_non_mapping_yaml_root_rejected(tmp_path, raw_yaml):
+        p = tmp_path / "bad.yaml"
+        p.write_text(raw_yaml, encoding="utf-8")
+        with pytest.raises(ValueError, match="must be a mapping"):
+            translator.translate_program(p)
+        with pytest.raises(ValueError, match="must be a mapping"):
+            translator.load_subgraph_config(p)
+
+    @staticmethod
+    @pytest.mark.parametrize("bad_root", [["a"], "text", 123, True, None])
+    def test_normalize_config_rejects_non_mapping(bad_root):
+        with pytest.raises(ValueError, match="must be a mapping"):
+            translator.normalize_config(bad_root)
 
     @staticmethod
     def test_on_exhaust_out_of_vocab_rejected(tmp_path):
@@ -358,7 +474,15 @@ class TestLoadSubgraph:
                             "task_type": "bash",
                             "command": "true",
                             "depends_on": ["s1"],
-                            "acceptance": {"on_exhaust": "rollback", "rollback_to": "s1"},
+                            "acceptance": {"on_exhaust": "rollback", "rollback_to": " s1 "},
+                        },
+                        {
+                            "id": "s3",
+                            "task_type": "bash",
+                            "command": "true",
+                            "depends_on": ["s1"],
+                            "on_exhaust": "rollback",
+                            "rollback_to": " s1 ",
                         },
                     ],
                 }
@@ -366,9 +490,11 @@ class TestLoadSubgraph:
             encoding="utf-8",
         )
         prefixed = translator.load_prefixed_subgraph(sub, "gen")
-        assert [n["id"] for n in prefixed] == ["gen:s1", "gen:s2"]
+        assert [n["id"] for n in prefixed] == ["gen:s1", "gen:s2", "gen:s3"]
         assert prefixed[1]["depends_on"] == ["gen:s1"]
         assert prefixed[1]["acceptance"]["rollback_to"] == "gen:s1"
+        assert prefixed[2]["acceptance"]["rollback_to"] == "gen:s1"
+        assert prefixed[2]["acceptance"]["enabled"] is False
 
     @staticmethod
     def test_subgraph_config_normalized_from_xlsx_format(tmp_path):

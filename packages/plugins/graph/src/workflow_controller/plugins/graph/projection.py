@@ -29,15 +29,43 @@ if TYPE_CHECKING:
 PROJECTION_SCHEMA_VERSION = 2
 
 
+def _dedup_strs(items: list[str]) -> list[str]:
+    """保序去重字符串列表。"""
+    return list(dict.fromkeys(items))
+
+
+def _dedup_edges(edges: list[dict[str, str]]) -> list[dict[str, str]]:
+    """按 (from, to) 保序去重边列表。"""
+    seen: set[tuple[str, str]] = set()
+    unique: list[dict[str, str]] = []
+    for edge in edges:
+        key = (edge["from"], edge["to"])
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(edge)
+    return unique
+
+
+def _retired_node_id(vk: str, info: Mapping[str, Any]) -> str:
+    """从归档条目解析节点 ID；缺 id 字段时按最后一段 `#gen` 剥离，避免 ID 含 `#` 被截断。"""
+    return str(info.get("id") or vk.rsplit("#", 1)[0])
+
+
 def _sub_parent_index(state_snapshot: Mapping[str, Any]) -> dict[str, str]:
     """子节点 → 父 generator 的归属索引（当前代 nodes + 归档代 retired）。"""
     sub_parent: dict[str, str] = {}
     for gid, ginfo in state_snapshot["nodes"].items():
+        if not gid:
+            continue
         for sid in ginfo.get("subgraph_node_ids") or []:
             sub_parent[sid] = gid
-    for rinfo in (state_snapshot.get("retired_instances") or {}).values():
+    for vk, rinfo in (state_snapshot.get("retired_instances") or {}).items():
+        parent_id = _retired_node_id(vk, rinfo)
+        if not parent_id:
+            continue
         for sid in rinfo.get("subgraph_node_ids") or []:
-            sub_parent.setdefault(sid, rinfo.get("id") or "")
+            sub_parent.setdefault(sid, parent_id)
     return sub_parent
 
 
@@ -69,7 +97,9 @@ def _main_node_entry(
     """主图节点的投影行。"""
     return {
         "id": nid,
-        "depends_on": [sub_parent.get(d, d) for d in (dag_node.get("depends_on") or [])],
+        "depends_on": _dedup_strs(
+            [sub_parent.get(d, d) for d in (dag_node.get("depends_on") or [])]
+        ),
         # task_type 保持内部类型（前端子图按钮等逻辑依赖 generator）；
         # display_type 是 xlsx 规范的原始类型（normal/subgraph），节点副标题展示用。
         "task_type": dag_node.get("task_type", "bash"),
@@ -100,8 +130,8 @@ def _subgraph_topology(
     """
     topo: dict[tuple[int, str], dict[str, Any]] = {}
     archived_ids: set[str] = set()
-    for rinfo in (state_snapshot.get("retired_instances") or {}).values():
-        if (rinfo.get("id") or "") == nid:
+    for vk, rinfo in (state_snapshot.get("retired_instances") or {}).items():
+        if _retired_node_id(vk, rinfo) == nid:
             rgen = rinfo.get("gen", 0)
             for sn in rinfo.get("subgraph_nodes") or []:
                 topo.setdefault((rgen, sn["id"]), sn)
@@ -124,7 +154,7 @@ def _sub_node_entry(
     # 拓扑快照里 depends_on 可能为空列表（入口节点），不能用 `or`
     # 回退到当前 DAG——否则归档代的入口节点会吃到当前代的依赖。
     deps_src = sn_top["depends_on"] if "depends_on" in sn_top else sdag.get("depends_on") or []
-    deps = [_strip_prefix(d, sub_parent) for d in deps_src if d in sub_parent]
+    deps = _dedup_strs([_strip_prefix(d, sub_parent) for d in deps_src if d in sub_parent])
     return {
         "id": _strip_prefix(rid, sub_parent),
         "depends_on": deps,
@@ -159,10 +189,12 @@ def _build_subgraph(
             _sub_node_entry(sid, state_snapshot["nodes"].get(sid, {}), topo, dag_nodes, sub_parent)
         )
     for vk, rinfo in (state_snapshot.get("retired_instances") or {}).items():
-        rid = rinfo.get("id") or vk.split("#")[0]
+        rid = _retired_node_id(vk, rinfo)
         if rid in archived_ids:
             sub_nodes.append(_sub_node_entry(rid, rinfo, topo, dag_nodes, sub_parent))
-    sub_edges = [{"from": d, "to": sn["id"]} for sn in sub_nodes for d in sn["depends_on"]]
+    sub_edges = _dedup_edges(
+        [{"from": d, "to": sn["id"]} for sn in sub_nodes for d in sn["depends_on"]]
+    )
     return {
         "parent_node": nid,
         "nodes": sub_nodes,
@@ -185,14 +217,16 @@ def _retired_entries(
     """归档代主图节点的投影行（子图节点不单列）。"""
     retired_out = []
     for vk, info in (state_snapshot.get("retired_instances") or {}).items():
-        rid = info.get("id") or vk.split("#")[0]
+        rid = _retired_node_id(vk, info)
         if rid in sub_parent:
             continue
         dag_node = dag_nodes.get(rid, {})
         retired_out.append(
             {
                 "id": rid,
-                "depends_on": [sub_parent.get(d, d) for d in (dag_node.get("depends_on") or [])],
+                "depends_on": _dedup_strs(
+                    [sub_parent.get(d, d) for d in (dag_node.get("depends_on") or [])]
+                ),
                 "task_type": dag_node.get("task_type", "bash"),
                 "status": info.get("status", "pending"),
                 "attempts": info.get("attempts", 0),
@@ -264,9 +298,9 @@ def build_projection(
         "nodes": nodes_out,
         "subgraphs": subgraphs_out,
         "retired_instances": retired_out,
-        "edges": [
-            {"from": sub_parent.get(f, f), "to": t} for f, t in dag.edges if t not in sub_parent
-        ],
+        "edges": _dedup_edges(
+            [{"from": sub_parent.get(f, f), "to": t} for f, t in dag.edges if t not in sub_parent]
+        ),
         "rollback_edges": main_rollback_edges,
         "work_dir": work_dir,
         "model": model,
