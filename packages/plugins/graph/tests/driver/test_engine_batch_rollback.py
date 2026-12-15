@@ -511,6 +511,7 @@ def test_cross_bucket_merge_runs_as_ancestor_rollback(tmp_path: Path) -> None:
     """
     driver = _failed_u_running_v_driver(tmp_path)
     _drive_passed(driver, "v")
+    assert driver.state.status("u") == "failed"
 
     result = driver.handle_op("rollback_nodes", _batch_args(("u", "v"), root_epoch=1))
     assert result["targets"] == ["u"]

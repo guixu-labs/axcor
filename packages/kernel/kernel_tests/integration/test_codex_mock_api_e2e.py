@@ -60,6 +60,7 @@ from workflow_controller.session.session import Session, SessionState
 if TYPE_CHECKING:
     from pathlib import Path
 
+# 部分静态检查器未把 tomllib 识别为标准库，经 importlib 导入以免触发 import 分组告警
 tomllib = importlib.import_module("tomllib")
 
 requires_real_codex = pytest.mark.skipif(

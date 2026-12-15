@@ -16,18 +16,26 @@
 
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING
 
 import pytest
 
 from workflow_controller.driver import factory
 
+from . import live_plane
 from .scripted_gateway import ScriptedGateway
 from .smoke_scenarios import SCRIPTS
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
     from pathlib import Path
+
+
+@pytest.fixture(autouse=True)
+def _evidence_log_level(caplog: pytest.LogCaptureFixture) -> None:
+    """report() 以 INFO 记录实跑证据；放开该级别，让证据出现在失败报告的捕获日志里。"""
+    caplog.set_level(logging.INFO, logger=live_plane.__name__)
 
 
 @pytest.fixture

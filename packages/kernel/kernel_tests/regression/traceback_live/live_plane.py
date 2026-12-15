@@ -368,5 +368,5 @@ def assert_workspaces_released(repo: WorkspaceRepository, *scope_keys: str) -> N
 
 
 def report(evidence: dict[str, Any]) -> None:
-    """打印实跑证据（耗时与时序）。"""
+    """记录实跑证据（耗时与时序），级别 INFO。"""
     logger.info("[traceback-live 证据] %s", json.dumps(evidence, ensure_ascii=False, default=str))
