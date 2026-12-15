@@ -1455,7 +1455,7 @@ class RunCoordinator:
         prev_state = state
         state = next_loop_state(
             state,
-            user_paused=self._user_paused(rt),
+            is_user_paused=self._user_paused(rt),
             terminal=terminal_pending,
         )
         if state is LoopState.PAUSED:

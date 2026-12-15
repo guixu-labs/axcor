@@ -318,6 +318,21 @@ class Orchestrator:
     _limit_rotation_args = staticmethod(_limit_rotation_args)
     _preset_resume_session = staticmethod(_preset_resume_session)
 
+    @staticmethod
+    def _limit_binding_state(rotator: AuthRotator, session: Session) -> tuple[bool, bool]:
+        """限额事件的绑定状态：(记录的订阅家目录是否已变, 是否仍用默认绑定)。"""
+        binding = rotator.resolve_provider_binding(
+            session.config.provider_index,
+            recorded_home=session.config.codex_subscription_home,
+        )
+        binding_changed = (str(binding.home) if binding is not None else None) != (
+            session.config.codex_subscription_home
+        )
+        uses_default_binding = binding is None or binding == rotator.resolve_provider_binding(
+            session.config.provider_index
+        )
+        return binding_changed, uses_default_binding
+
     def register_evaluator(self, name: str, evaluator: Evaluator) -> None:
         self._evaluators[name] = evaluator
 
@@ -1709,20 +1724,6 @@ class Orchestrator:
             scope,
         )
         return True
-
-    def _limit_binding_state(self, rotator: AuthRotator, session: Session) -> tuple[bool, bool]:
-        """限额事件的绑定状态：(记录的订阅家目录是否已变, 是否仍用默认绑定)。"""
-        binding = rotator.resolve_provider_binding(
-            session.config.provider_index,
-            recorded_home=session.config.codex_subscription_home,
-        )
-        binding_changed = (str(binding.home) if binding is not None else None) != (
-            session.config.codex_subscription_home
-        )
-        uses_default_binding = binding is None or binding == rotator.resolve_provider_binding(
-            session.config.provider_index
-        )
-        return binding_changed, uses_default_binding
 
     async def _fail_session_after_limit(
         self, session: Session, event: Event, *, scope: str, binding_changed: bool

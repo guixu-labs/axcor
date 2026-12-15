@@ -246,7 +246,7 @@ class TestLoopTransitionMatrix:
             for user_paused in (False, True):
                 for terminal in (False, True):
                     key = (state, user_paused, terminal)
-                    got = next_loop_state(state, user_paused=user_paused, terminal=terminal)
+                    got = next_loop_state(state, is_user_paused=user_paused, terminal=terminal)
                     assert got == self.EXPECTED[key], key
                     seen.add(key)
         assert len(seen) == len(LoopState) * 4

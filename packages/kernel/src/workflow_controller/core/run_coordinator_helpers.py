@@ -131,9 +131,9 @@ class LoopState(StrEnum):
     EXITED = "exited"
 
 
-def next_loop_state(state: LoopState, *, user_paused: bool, terminal: bool) -> LoopState:
+def next_loop_state(state: LoopState, *, is_user_paused: bool, terminal: bool) -> LoopState:
     """循环状态迁移表单点；FinishRun 落盘由调用方直接退出，不经本表。"""
-    return _LOOP_TRANSITIONS[(state, bool(user_paused), bool(terminal))]
+    return _LOOP_TRANSITIONS[(state, bool(is_user_paused), bool(terminal))]
 
 
 _LOOP_TRANSITIONS: dict[tuple[LoopState, bool, bool], LoopState] = {

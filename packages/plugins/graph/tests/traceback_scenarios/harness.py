@@ -97,8 +97,11 @@ def _git(repo: Path, *args: str) -> str:
 
 def _process_state(pid: int) -> str:
     """进程状态码（ps 的 stat 列首字母，Z 是僵尸）；进程不存在返回空串。"""
+    ps = shutil.which("ps")
+    if ps is None:
+        pytest.fail("测试需要 ps 可执行文件")
     out = subprocess.run(
-        ["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, check=False
+        [ps, "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, check=False
     )
     return out.stdout.strip()[:1]
 
@@ -302,16 +305,16 @@ class TracebackWorld:
 
     def at_gates(self) -> list[GateProcess]:
         """此刻停在闸门的进程：活着、在所属节点的当前工作区、尚未被放行。"""
-        return sorted(
-            (
-                proc
-                for proc in self.gate.processes()
-                if proc.pid not in self._released
-                and proc.alive()
-                and self._in_current_workspace(proc)
-            ),
-            key=lambda proc: proc.node,
-        )
+        gate_processes: list[GateProcess] = []
+        for proc in self.gate.processes():
+            if proc.pid in self._released:
+                continue
+            if not proc.alive():
+                continue
+            if not self._in_current_workspace(proc):
+                continue
+            gate_processes.append(proc)
+        return sorted(gate_processes, key=lambda proc: proc.node)
 
     def orphans(self) -> dict[str, list[GateProcess]]:
         """仍活着、但工作目录已不是所属节点当前工作区的进程，按节点分组。"""
