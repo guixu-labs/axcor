@@ -63,7 +63,8 @@ def run_git(args: Sequence[str], cwd: Path, *, env: dict[str, str] | None = None
     proc = subprocess.run(
         [_GIT, *args], cwd=cwd, capture_output=True, text=True, check=False, env=env
     )
-    assert proc.returncode == 0, proc.stderr
+    if proc.returncode != 0:
+        raise AssertionError(proc.stderr)
     return proc.stdout
 
 

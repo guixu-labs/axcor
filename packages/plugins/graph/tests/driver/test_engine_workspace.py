@@ -265,9 +265,9 @@ def test_workspace_disabled_keeps_shared_cwd(tmp_path: Path) -> None:
     assert not procs[0].env
 
 
-def test_merged_subgraph_node_keeps_colon_id_in_scope_key(tmp_path: Path) -> None:
-    """运行时子图节点（ID 含冒号）建区：作用域键保留原始节点 ID。"""
-    driver = build_driver(
+def _bash_generator_driver(tmp_path: Path):
+    """隔离开启的单 bash generator 驱动。"""
+    return build_driver(
         tmp_path,
         [
             {
@@ -281,6 +281,11 @@ def test_merged_subgraph_node_keeps_colon_id_in_scope_key(tmp_path: Path) -> Non
         ],
         traceback=_TRACEBACK_CFG,
     )
+
+
+def test_merged_subgraph_node_keeps_colon_id_in_scope_key(tmp_path: Path) -> None:
+    """运行时子图节点（ID 含冒号）建区：作用域键保留原始节点 ID。"""
+    driver = _bash_generator_driver(tmp_path)
     decide(driver)  # gen 建区（gen-w1）
     decide(driver, (prepared_note("node=gen"),))  # type: ignore[arg-type]
     decide(driver, (proc_exit("node=gen", 0),))  # 执行完成 → 终态提交
@@ -468,20 +473,7 @@ def test_cold_recovery_reused_verifier_session_integrates_before_passed(monkeypa
 
 def test_cold_recovery_rerun_of_orchestrated_generator_integrates_its_scope(monkeypatch, tmp_path):
     """冷恢复后已编排的 generator 重排：复验沿原作用域集成，不直接 passed。"""
-    driver = build_driver(
-        tmp_path,
-        [
-            {
-                "id": "gen",
-                "task_type": "generator",
-                "generator_type": "bash",
-                "command": "cat > sub.yaml",
-                "subgraph": {"output": "sub.yaml"},
-                "acceptance": {"enabled": True, "type": "script", "script": "true"},
-            }
-        ],
-        traceback=_TRACEBACK_CFG,
-    )
+    driver = _bash_generator_driver(tmp_path)
     driver.state.set_node_workspace("gen", "gen-w1", 1, "/tmp/ws-gen")
     driver.state.set_node_status("gen", "running")  # 验收进程进行中时崩溃（无会话）
     driver.state.set_subgraph_generated("gen", True)

@@ -267,7 +267,8 @@ def test_prepare_failure_fails_rebuilding_operation(tmp_path: Path) -> None:
 
 def test_rebuilding_terminal_state_completes_unmerged_chain(tmp_path: Path) -> None:
     """终态化收尾（对齐批量链边界）：目标被失败传播置 skipped 且无新工作区时
-    操作按终态收尾记入操作记录，不悬挂。"""
+    操作按终态收尾记入操作记录，不悬挂。
+    """
     driver = _started_driver(tmp_path)
     driver.handle_op("rollback_node", _op_args())
     decide(driver)

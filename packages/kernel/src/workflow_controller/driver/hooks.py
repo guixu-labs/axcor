@@ -192,22 +192,6 @@ class CodexHookConfigWriter:
         except (OSError, ValueError):
             return False
 
-    def _matches_config(self, existing: Any, expected: dict[str, Any]) -> bool:
-        """Compare the full config after accounting for equivalent Python aliases."""
-        if existing == expected:
-            return True
-        try:
-            normalized = copy.deepcopy(expected)
-            for event, groups in normalized["hooks"].items():
-                expected_hook = groups[0]["hooks"][0]
-                command = existing["hooks"][event][0]["hooks"][0]["command"]
-                if not self.matches_command(command, expected_hook["command"]):
-                    return False
-                expected_hook["command"] = command
-        except (TypeError, KeyError, IndexError):
-            return False
-        return bool(existing == normalized)
-
     def prepare(self, project_dir: Path) -> None:
         """仅在配置缺失或已是 managed 格式时写入。"""
         hooks_file = project_dir / ".codex" / "hooks.json"
@@ -234,6 +218,22 @@ class CodexHookConfigWriter:
         except (OSError, json.JSONDecodeError):
             return False
         return self._matches_config(existing, self.build_config())
+
+    def _matches_config(self, existing: Any, expected: dict[str, Any]) -> bool:
+        """Compare the full config after accounting for equivalent Python aliases."""
+        if existing == expected:
+            return True
+        try:
+            normalized = copy.deepcopy(expected)
+            for event, groups in normalized["hooks"].items():
+                expected_hook = groups[0]["hooks"][0]
+                command = existing["hooks"][event][0]["hooks"][0]["command"]
+                if not self.matches_command(command, expected_hook["command"]):
+                    return False
+                expected_hook["command"] = command
+        except (TypeError, KeyError, IndexError):
+            return False
+        return bool(existing == normalized)
 
 
 def build_hook_payload(

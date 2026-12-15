@@ -106,7 +106,8 @@ async def _send_app_server_request(
     proc: asyncio.subprocess.Process, request: dict[str, Any]
 ) -> dict[str, Any]:
     """Send one JSONL request and read its matching app-server result."""
-    assert proc.stdin is not None and proc.stdout is not None
+    if proc.stdin is None or proc.stdout is None:
+        raise RuntimeError("codex app-server 子进程标准流未创建")
     proc.stdin.write((json.dumps(request) + "\n").encode())
     await proc.stdin.drain()
     if "id" not in request:
@@ -132,12 +133,12 @@ async def _send_app_server_request(
 
 def _expected_hooks() -> dict[str, str]:
     """Identify the command declared for every managed Codex hook."""
-    return {
-        event[0].lower() + event[1:]: hook["command"]
-        for event, groups in CodexHookConfigWriter.build_config()["hooks"].items()
-        for group in groups
-        for hook in group["hooks"]
-    }
+    expected: dict[str, str] = {}
+    for event, groups in CodexHookConfigWriter.build_config()["hooks"].items():
+        for group in groups:
+            for hook in group["hooks"]:
+                expected[event[0].lower() + event[1:]] = hook["command"]
+    return expected
 
 
 async def _list_project_hooks(
@@ -159,10 +160,11 @@ async def _list_project_hooks(
             if hook["sourcePath"] != source:
                 continue
             event = hook["eventName"]
+            invalid_hook_entry = (
+                event in hooks or event not in expected or hook["handlerType"] != "command"
+            )
             if (
-                event in hooks
-                or event not in expected
-                or hook["handlerType"] != "command"
+                invalid_hook_entry
                 or not CodexHookConfigWriter.matches_command(hook["command"], expected[event])
                 or hook["enabled"] is not True
             ):
@@ -199,15 +201,12 @@ async def _codex_trust_config(
     own_level = entry.get("trust_level")
     trust = False if own_level == "untrusted" else True if own_level == "trusted" else None
     project_folder = str(cwd / ".codex")
-    disabled_reason = next(
-        (
-            layer.get("disabledReason")
-            for layer in layers
-            if layer["name"]["type"] == "project"
-            and layer["name"].get("dotCodexFolder") == project_folder
-        ),
-        None,
-    )
+    disabled_reason = None
+    for layer in layers:
+        name = layer["name"]
+        if name["type"] == "project" and name.get("dotCodexFolder") == project_folder:
+            disabled_reason = layer.get("disabledReason")
+            break
     if disabled_reason:
         missing_trust = disabled_reason.startswith(
             f"To load project-local config, hooks, and exec policies, add {cwd} as a trusted project in "
@@ -260,6 +259,56 @@ async def _rollback_trust_config(
         logger.warning("Could not roll back Codex trust configuration")
 
 
+class _TrustGrants:
+    """Versioned user-configuration grants that remember the tables they replace."""
+
+    def __init__(self, proc: asyncio.subprocess.Process, user_layer: dict[str, Any]) -> None:
+        """Bind the app-server process and the versioned user configuration layer."""
+        self._proc = proc
+        self._user_layer = user_layer
+        self._version: Any = user_layer.get("version")
+        self._previous: dict[str, Any] = {}
+
+    async def grant(self, request_id: int, key: str, value: dict[str, Any]) -> None:
+        """Write one versioned edit and remember the original user table it replaces."""
+        version = self._version
+        if not isinstance(version, str) or not version:
+            raise ValueError("Codex did not return its user configuration version")
+        user_config = self._user_layer.get("config")
+        if not isinstance(user_config, dict):
+            raise ValueError("Codex did not return its user configuration snapshot")
+        table = key.split(".")[0]
+        self._version = await _write_trust_config(self._proc, request_id, {key: value}, version)
+        self._previous[table] = user_config.get(table)
+
+    async def rollback(self) -> None:
+        """Restore the affected user tables after a preparation that did not complete."""
+        if self._previous and isinstance(self._version, str):
+            await _rollback_trust_config(self._proc, self._previous, self._version)
+
+
+def _hook_trust_updates(
+    hooks: dict[str, dict[str, Any]], known: set[str], managed: bool
+) -> dict[str, dict[str, str]] | None:
+    """Hashes awaiting a first trust grant, or None when any hook may not be granted.
+
+    A hook is refused when its status is unknown, the user confirmed it before,
+    the hook file is not managed, or its key or hash is missing or repeated.
+    """
+    updates: dict[str, dict[str, str]] = {}
+    for event, hook in hooks.items():
+        status = hook["trustStatus"]
+        if status in ("trusted", "managed"):
+            continue
+        if status != "untrusted" or event in known or not managed:
+            return None
+        key, current_hash = hook["key"], hook["currentHash"]
+        if not key or not current_hash or key in updates:
+            return None
+        updates[key] = {"trusted_hash": current_hash}
+    return updates
+
+
 async def _prepare_codex_trust(proc: asyncio.subprocess.Process, cwd: Path, home: Path) -> bool:
     """Prepare first-time Codex grants and remember the permissions confirmed."""
     known = await asyncio.to_thread(confirmed_authorizations, home, "codex_cli", cwd)
@@ -268,45 +317,24 @@ async def _prepare_codex_trust(proc: asyncio.subprocess.Process, cwd: Path, home
     # Never derive new grants from a replaced or user-authored hook file.
     managed = source.resolve() == source and writer.is_managed(cwd)
     trust, user_layer = await _codex_trust_config(proc, cwd, 2)
-    if trust is False or (trust is None and ("project" in known or not managed)):
+    trust_grant_refused = trust is None and ("project" in known or not managed)
+    if trust is False or trust_grant_refused:
         return False
-    version = user_layer.get("version")
-    previous: dict[str, Any] = {}
-
-    async def grant(request_id: int, key: str, value: dict[str, Any]) -> None:
-        """Record the original user table after a versioned grant succeeds."""
-        nonlocal version
-        if not isinstance(version, str) or not version:
-            raise ValueError("Codex did not return its user configuration version")
-        user_config = user_layer.get("config")
-        if not isinstance(user_config, dict):
-            raise ValueError("Codex did not return its user configuration snapshot")
-        table = key.split(".")[0]
-        version = await _write_trust_config(proc, request_id, {key: value}, version)
-        previous[table] = user_config.get(table)
-
+    grants = _TrustGrants(proc, user_layer)
     prepared = False
     try:
         if trust is None:
-            await grant(3, "projects", {str(cwd): {"trust_level": "trusted"}})
+            await grants.grant(3, "projects", {str(cwd): {"trust_level": "trusted"}})
         hooks = await _list_project_hooks(proc, cwd, 4)
         if hooks is None or hooks.keys() != _expected_hooks().keys():
             return False
-        updates: dict[str, dict[str, str]] = {}
-        for event, hook in hooks.items():
-            status = hook["trustStatus"]
-            if status in ("trusted", "managed"):
-                continue
-            if status != "untrusted" or event in known or not managed:
-                return False
-            key, current_hash = hook["key"], hook["currentHash"]
-            if not key or not current_hash or key in updates:
-                return False
-            updates[key] = {"trusted_hash": current_hash}
+        updates = _hook_trust_updates(hooks, known, managed)
+        if updates is None:
+            return False
         if updates:
             if not writer.is_managed(cwd):
                 return False
-            await grant(5, "hooks.state", updates)
+            await grants.grant(5, "hooks.state", updates)
 
         if not await _verify_codex_trust(proc, cwd, 6, 7):
             return False
@@ -319,14 +347,15 @@ async def _prepare_codex_trust(proc: asyncio.subprocess.Process, cwd: Path, home
             try:
                 await asyncio.shield(record)
             except asyncio.CancelledError:
+                # 取消前授予已核验：等授权记录写完再上抛，已写入的授予不回滚
                 await record
                 prepared = True
                 raise
         prepared = True
         return True
     finally:
-        if not prepared and previous and isinstance(version, str):
-            await _rollback_trust_config(proc, previous, version)
+        if not prepared:
+            await grants.rollback()
 
 
 async def _verify_codex_trust(

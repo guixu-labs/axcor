@@ -39,16 +39,20 @@ class IdleDriver:
         self.ops: list[tuple[str, dict]] = []
         self.fail_ops: set[str] = set()
 
-    def decide(self, world, notifications):
+    @staticmethod
+    def decide(world, notifications):
         return []
 
-    def on_control(self, control):
+    @staticmethod
+    def on_control(control):
         return []
 
-    def projection(self):
+    @staticmethod
+    def projection():
         return {"schema_version": 1}
 
-    def snapshot(self):
+    @staticmethod
+    def snapshot():
         return {"schema_version": 1, "state": {}, "pending_timers": []}
 
     def handle_op(self, op, args):

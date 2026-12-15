@@ -127,6 +127,44 @@ def _retract_op_id(driver: GraphDriver) -> str:
     raise AssertionError("缺少已合并回滚操作记录")
 
 
+def _start_integrated_rollback(
+    tmp_path: Path, node_ids: tuple[str, ...] = ("a", "b")
+) -> tuple[GraphDriver, list]:
+    """全部节点已集成后登记 a 的已合并回滚，并推进一轮发出集成线回退动作。"""
+    driver = _all_passed_driver(tmp_path, node_ids)
+    driver.handle_op(
+        "rollback_node",
+        {
+            "node_id": "a",
+            "client_op_id": "co-1",
+            "expected_epoch": 1,
+            "expected_root_epoch": 1,
+        },
+    )
+    return driver, decide(driver)
+
+
+def _assert_retracted_lineage(driver: GraphDriver, actions: list) -> None:
+    """断言已合并回退回执落账：a/d 失效换代清映射并重建，b 保持 passed，回滚事件留痕。"""
+    st = driver.state
+    assert (st.gen("a"), st.gen("d"), st.status("a"), st.status("b")) == (1, 1, "running", "passed")
+    assert (st.node_workspace("a"), st.node_workspace("d")) == (None, None)
+    assert st.node_workspace("b") == ("b-w1", 1, "/tmp/ws-b-1")
+    assert pick(actions, RestoreCommitted) and _op_phase(driver) == "rebuilding"
+    prepares = {p.scope_key for p in pick(actions, PrepareScopeWorkspace)}
+    assert {key for key in prepares if key.startswith("a-w")} != {"a-w1"}
+    assert {key for key in prepares if key.startswith("d-w")} != {"d-w1"}
+    assert not any(key.startswith("b-w") for key in prepares)
+    events = [a for a in actions if getattr(a, "event_type", "") == "node_rollback"]
+    assert len(events) == 1
+    data = events[0].data
+    assert (data["invalidated"], data["preserved"], data["new_root_epoch"]) == (
+        ["a-w1", "d-w1"],
+        ["b-w1"],
+        2,
+    )
+
+
 def test_integrated_chain_retracts_invalidates_and_preserves(tmp_path: Path) -> None:
     """完整链：回退动作 → 失效重排新代、保留者保持 passed → 新工作区就绪收尾。"""
     driver = _all_passed_driver(tmp_path, ("a", "b", "d"))
@@ -139,8 +177,7 @@ def test_integrated_chain_retracts_invalidates_and_preserves(tmp_path: Path) -> 
             "expected_root_epoch": 1,
         },
     )
-    assert result["kind"] == "rollback_integrated"
-    assert result["phase"] == "pending"
+    assert (result["kind"], result["phase"]) == ("rollback_integrated", "pending")
 
     actions = decide(driver)
     retracts = pick(actions, RetractIntegrationLine)
@@ -148,55 +185,23 @@ def test_integrated_chain_retracts_invalidates_and_preserves(tmp_path: Path) -> 
     assert retracts[0].targets == (
         RetractTarget(scope_id="a-w1", checkpoint_id="a-w1:scope_start:e1"),
     )
-    assert retracts[0].expected_root_epoch == 1
-    assert _op_phase(driver) == "retracting"
+    assert (retracts[0].expected_root_epoch, _op_phase(driver)) == (1, "retracting")
 
     actions = decide(
         driver,
         (_retracted_note((("a-w1", 2), ("d-w1", 2)), ("b-w1",)),),  # type: ignore[arg-type]
     )
-    # 失效集（a 与下游 d）重置进新代并重排新 attempt；保留者 b 零变化
-    assert driver.state.gen("a") == 1
-    assert driver.state.gen("d") == 1
-    assert driver.state.status("b") == "passed"
-    assert driver.state.node_workspace("a") is None
-    assert driver.state.node_workspace("d") is None
-    assert driver.state.node_workspace("b") == ("b-w1", 1, "/tmp/ws-b-1")
-    assert pick(actions, RestoreCommitted)
-    assert _op_phase(driver) == "rebuilding"
-    # 失效节点已重排：新 attempt 建区动作就绪（基线取回退后的新集成头）
-    prepares = {p.scope_key: p for p in pick(actions, PrepareScopeWorkspace)}
-    assert {key for key in prepares if key.startswith("a-w")} != {"a-w1"}
-    assert {key for key in prepares if key.startswith("d-w")} != {"d-w1"}
-    assert not any(key.startswith("b-w") for key in prepares)
-    assert driver.state.status("a") == "running"
-    # 回滚事件携带失效/保留划分与新根代次（编排观察面）
-    events = [a for a in actions if getattr(a, "event_type", "") == "node_rollback"]
-    assert events and events[0].data["invalidated"] == ["a-w1", "d-w1"]
-    assert events[0].data["preserved"] == ["b-w1"]
-    assert events[0].data["new_root_epoch"] == 2
+    _assert_retracted_lineage(driver, actions)
 
     # 目标新工作区就绪：操作收尾（其后执行属节点自身路径）
     decide(driver, (_prepared("a", seq=2),))  # type: ignore[arg-type]
-    assert _op_phase(driver) == "succeeded"
     op = driver.handle_op("get_operation", {"operation_id": "co-1"})
-    assert op["new_root_epoch"] == 2
-    assert op["new_gen"] == 1
+    assert (op["phase"], op["new_root_epoch"], op["new_gen"]) == ("succeeded", 2, 1)
 
 
 def test_integrated_chain_failure_fails_operation(tmp_path: Path) -> None:
     """回退动作失败（如旧根代次被核心拒绝）：操作置失败并留因。"""
-    driver = _all_passed_driver(tmp_path, ("a", "b"))
-    driver.handle_op(
-        "rollback_node",
-        {
-            "node_id": "a",
-            "client_op_id": "co-1",
-            "expected_epoch": 1,
-            "expected_root_epoch": 1,
-        },
-    )
-    decide(driver)  # 发回退动作
+    driver, _ = _start_integrated_rollback(tmp_path)
     decide(
         driver,
         (
@@ -215,17 +220,7 @@ def test_integrated_chain_failure_fails_operation(tmp_path: Path) -> None:
 
 def test_integrated_chain_receipt_epoch_mismatch_fails(tmp_path: Path) -> None:
     """回执根代次与预期不符（非 +1）：操作置失败，不落失效计划。"""
-    driver = _all_passed_driver(tmp_path, ("a", "b"))
-    driver.handle_op(
-        "rollback_node",
-        {
-            "node_id": "a",
-            "client_op_id": "co-1",
-            "expected_epoch": 1,
-            "expected_root_epoch": 1,
-        },
-    )
-    decide(driver)
+    driver, _ = _start_integrated_rollback(tmp_path)
     decide(
         driver,
         (
@@ -244,17 +239,7 @@ def test_integrated_chain_receipt_epoch_mismatch_fails(tmp_path: Path) -> None:
 
 def test_integrated_chain_recovery_demotes_and_resends_stably(tmp_path: Path) -> None:
     """崩溃恢复把回退中退回登记态：重发命中同一动作号（核心幂等键稳定）。"""
-    driver = _all_passed_driver(tmp_path, ("a", "b"))
-    driver.handle_op(
-        "rollback_node",
-        {
-            "node_id": "a",
-            "client_op_id": "co-1",
-            "expected_epoch": 1,
-            "expected_root_epoch": 1,
-        },
-    )
-    decide(driver)  # 发回退动作、入账动作号
+    driver, _ = _start_integrated_rollback(tmp_path)
     first_op_id = _retract_op_id(driver)
 
     driver.prepare_recovery(running=False)
@@ -267,17 +252,7 @@ def test_integrated_chain_recovery_demotes_and_resends_stably(tmp_path: Path) ->
 
 def test_integrated_chain_target_missing_from_receipt_fails(tmp_path: Path) -> None:
     """回执失效集不含目标作用域（谱系对不上账）：操作置失败。"""
-    driver = _all_passed_driver(tmp_path, ("a", "b"))
-    driver.handle_op(
-        "rollback_node",
-        {
-            "node_id": "a",
-            "client_op_id": "co-1",
-            "expected_epoch": 1,
-            "expected_root_epoch": 1,
-        },
-    )
-    decide(driver)
+    driver, _ = _start_integrated_rollback(tmp_path)
     decide(driver, (_retracted_note((("b-w1", 2),), ()),))  # type: ignore[arg-type]
     assert _op_phase(driver) == "failed"
     assert "失效集不含目标" in (

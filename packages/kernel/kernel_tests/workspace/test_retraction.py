@@ -140,6 +140,10 @@ class _LineageSite:
         ).strip()
         run_git(["update-ref", ROOT_INTEGRATION_REF, commit], self.repository.repo_dir)
 
+    def restore_line_ref(self, commit: str) -> None:
+        """把集成线引用拨回指定提交（污染构造的还原）。"""
+        run_git(["update-ref", ROOT_INTEGRATION_REF, commit], self.repository.repo_dir)
+
     def _polluted_tree(self, head: str, blob: str) -> str:
         """基准树加一个自建路径条目后写树（经临时索引）。"""
         index = self.repository.repo_dir / "index.pollute-test"
@@ -153,10 +157,6 @@ class _LineageSite:
             tree = run_git(args, self.repository.repo_dir, env=env)
         index.unlink(missing_ok=True)
         return tree.strip()
-
-    def restore_line_ref(self, commit: str) -> None:
-        """把集成线引用拨回指定提交（污染构造的还原）。"""
-        run_git(["update-ref", ROOT_INTEGRATION_REF, commit], self.repository.repo_dir)
 
 
 async def _zero_change_facts(site: _LineageSite) -> tuple:

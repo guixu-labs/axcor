@@ -170,6 +170,16 @@ class HoldGate:
         hold.write_text(_HOLD_SCRIPT.replace("<CTRL>", str(ctrl)), encoding="utf-8")
         hold.chmod(0o755)
 
+    @staticmethod
+    def _kill(proc: GateProcess) -> None:
+        """SIGKILL 整个进程组（连同 sleep 子进程），再对进程本身补发；绝不向自己的进程组发信号。"""
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            group = os.getpgid(proc.pid)
+            if group != os.getpgrp():
+                os.killpg(group, signal.SIGKILL)
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.kill(proc.pid, signal.SIGKILL)
+
     def processes(self) -> list[GateProcess]:
         """登记表里的全部进程实例（含已退出的与孤儿），按登记名排序。
 
@@ -196,16 +206,6 @@ class HoldGate:
             time.sleep(_POLL_S)
             alive = [proc for proc in alive if proc.alive() and _process_state(proc.pid) != "Z"]
         return alive
-
-    @staticmethod
-    def _kill(proc: GateProcess) -> None:
-        """SIGKILL 整个进程组（连同 sleep 子进程），再对进程本身补发；绝不向自己的进程组发信号。"""
-        with contextlib.suppress(ProcessLookupError, PermissionError):
-            group = os.getpgid(proc.pid)
-            if group != os.getpgrp():
-                os.killpg(group, signal.SIGKILL)
-        with contextlib.suppress(ProcessLookupError, PermissionError):
-            os.kill(proc.pid, signal.SIGKILL)
 
 
 class TracebackWorld:
@@ -276,8 +276,6 @@ class TracebackWorld:
         """本用例起过的全部世界。"""
         return list(cls._live)
 
-    # ── 节点与工作区 ────────────────────────────────────────────
-
     def node(self, node_id: str) -> dict[str, Any]:
         """节点档案（驱动状态的原始切片）。"""
         return self.env.node_info(self.run_id, node_id)
@@ -301,10 +299,6 @@ class TracebackWorld:
         if not (workspace and Path(workspace).is_dir()):
             pytest.fail(f"{node} 当前没有在盘的工作区（尚未建区，或集成后已释放）")
         return _visible_files(Path(workspace))
-
-    def _in_current_workspace(self, proc: GateProcess) -> bool:
-        """进程是否还跑在所属节点当前这一次尝试的工作区里（登记未写完的不算）。"""
-        return bool(proc.cwd) and _same_dir(proc.cwd, self.node(proc.node)["workspace_path"])
 
     def at_gates(self) -> list[GateProcess]:
         """此刻停在闸门的进程：活着、在所属节点的当前工作区、尚未被放行。"""
@@ -353,17 +347,6 @@ class TracebackWorld:
         """等节点 failed。"""
         await self._await_status("failed", nodes)
 
-    async def _await_status(self, status: str, nodes: tuple[str, ...]) -> None:
-        for node in nodes:
-            await self._wait_until(
-                f"{node} 变为 {status}",
-                lambda node=node, status=status: (
-                    node if self.node(node)["status"] == status else None
-                ),
-            )
-
-    # ── 集成线与根检出 ──────────────────────────────────────────
-
     def line_commits(self) -> list[tuple[str, str]]:
         """集成线首父链由旧到新：[(节点, 提交哈希)]，基线提交记为 baseline。"""
         out = _git(
@@ -392,8 +375,6 @@ class TracebackWorld:
             for name in _visible_files(self.work_dir)
         }
 
-    # ── 作用域记录 ──────────────────────────────────────────────
-
     async def scope_rows(self, owner: str | None = None) -> list[dict[str, Any]]:
         """run 的作用域记录行（RunAPI.list_run_scopes 的原始行）；给出 owner 时只留该节点的行。"""
         rows = await self.api.list_run_scopes(self.run_id)
@@ -416,8 +397,6 @@ class TracebackWorld:
             scopes[key] = (row["state"], row["root_epoch"] if is_root else row["scope_epoch"])
         return scopes
 
-    # ── 控制：暂停、恢复、回滚 ──────────────────────────────────
-
     async def run_status(self) -> str:
         """run 的记录状态（completed / failed / stopped / paused / running）。"""
         return str((await self.env.store.get(self.run_id)).status)
@@ -431,9 +410,6 @@ class TracebackWorld:
         """恢复 run，等到 run 记录回到 running。被杀的运行中节点从头重跑。"""
         await self.env.coord.resume_run(self.run_id)
         await self._wait_until("run 记录回到 running", lambda: self._status_is("running"))
-
-    async def _status_is(self, status: str) -> str | None:
-        return status if await self.run_status() == status else None
 
     async def rollback_nodes(
         self, op: str, targets: Sequence[str], root_epoch: int | None = None
@@ -470,42 +446,6 @@ class TracebackWorld:
         return await self.env.coord.request_driver_op(
             self.run_id, "get_operation", {"operation_id": op}
         )
-
-    async def _request(
-        self, op: str, driver_op: str, targets: Sequence[str], root_epoch: int | None
-    ) -> dict[str, Any]:
-        """发回滚请求；expected_epoch 取各节点当前的作用域代次。"""
-        epochs = {node: self.node(node)["workspace_scope_epoch"] for node in targets}
-        args: dict[str, Any] = {"client_op_id": op}
-        if driver_op == "rollback_nodes":
-            args["targets"] = [
-                {"node_id": node, "expected_epoch": epoch} for node, epoch in epochs.items()
-            ]
-        else:
-            args["node_id"] = targets[0]
-            args["expected_epoch"] = epochs[targets[0]]
-        if root_epoch is not None:
-            args["expected_root_epoch"] = root_epoch
-        return await self.env.coord.request_driver_op(self.run_id, driver_op, args)
-
-    async def _settled(self, op: str) -> dict[str, Any]:
-        """等回滚到终相、确认本轮状态变化已落盘，返回操作视图；终相是 failed 直接以错误信息失败。"""
-        view = await self._wait_until(f"回滚操作 {op} 到终相", lambda: self._settled_operation(op))
-        if view["phase"] == "failed":
-            pytest.fail(f"回滚操作 {op} 失败：{view['error']}")
-        await self._wait_until("回滚引发的状态变化落定", self._snapshot_is_current)
-        return await self.operation(op)
-
-    async def _settled_operation(self, op: str) -> dict[str, Any] | None:
-        view = await self.operation(op)
-        return view if view["phase"] in ("succeeded", "failed") else None
-
-    async def _snapshot_is_current(self) -> bool:
-        """持久化的驱动快照已含内存里的操作记录：本轮 decide 派生的动作都已发完。"""
-        snapshot = await self.env.coord.load_driver_snapshot(self.run_id)
-        return snapshot["state"]["operations"] == self.operations()
-
-    # ── 事件、标记与收尾 ────────────────────────────────────────
 
     async def events(self, *types: str) -> list[dict[str, Any]]:
         """run 事件（经 RunAPI.fetch_events 全量翻页）：[{type, data}]；给出类型时只留这几类。"""
@@ -597,7 +537,55 @@ class TracebackWorld:
             ]
         )
 
-    # ── 等待 ────────────────────────────────────────────────────
+    def _in_current_workspace(self, proc: GateProcess) -> bool:
+        """进程是否还跑在所属节点当前这一次尝试的工作区里（登记未写完的不算）。"""
+        return bool(proc.cwd) and _same_dir(proc.cwd, self.node(proc.node)["workspace_path"])
+
+    async def _await_status(self, status: str, nodes: tuple[str, ...]) -> None:
+        for node in nodes:
+            await self._wait_until(
+                f"{node} 变为 {status}",
+                lambda node=node, status=status: (
+                    node if self.node(node)["status"] == status else None
+                ),
+            )
+
+    async def _status_is(self, status: str) -> str | None:
+        return status if await self.run_status() == status else None
+
+    async def _request(
+        self, op: str, driver_op: str, targets: Sequence[str], root_epoch: int | None
+    ) -> dict[str, Any]:
+        """发回滚请求；expected_epoch 取各节点当前的作用域代次。"""
+        epochs = {node: self.node(node)["workspace_scope_epoch"] for node in targets}
+        args: dict[str, Any] = {"client_op_id": op}
+        if driver_op == "rollback_nodes":
+            args["targets"] = [
+                {"node_id": node, "expected_epoch": epoch} for node, epoch in epochs.items()
+            ]
+        else:
+            args["node_id"] = targets[0]
+            args["expected_epoch"] = epochs[targets[0]]
+        if root_epoch is not None:
+            args["expected_root_epoch"] = root_epoch
+        return await self.env.coord.request_driver_op(self.run_id, driver_op, args)
+
+    async def _settled(self, op: str) -> dict[str, Any]:
+        """等回滚到终相、确认本轮状态变化已落盘，返回操作视图；终相是 failed 直接以错误信息失败。"""
+        view = await self._wait_until(f"回滚操作 {op} 到终相", lambda: self._settled_operation(op))
+        if view["phase"] == "failed":
+            pytest.fail(f"回滚操作 {op} 失败：{view['error']}")
+        await self._wait_until("回滚引发的状态变化落定", self._snapshot_is_current)
+        return await self.operation(op)
+
+    async def _settled_operation(self, op: str) -> dict[str, Any] | None:
+        view = await self.operation(op)
+        return view if view["phase"] in ("succeeded", "failed") else None
+
+    async def _snapshot_is_current(self) -> bool:
+        """持久化的驱动快照已含内存里的操作记录：本轮 decide 派生的动作都已发完。"""
+        snapshot = await self.env.coord.load_driver_snapshot(self.run_id)
+        return snapshot["state"]["operations"] == self.operations()
 
     def _check_budget(self, what: str) -> None:
         """用例时间预算用尽即失败。"""

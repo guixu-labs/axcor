@@ -28,14 +28,6 @@
 
 from __future__ import annotations
 
-import fnmatch
-from dataclasses import dataclass, field
-from enum import StrEnum
-from typing import TYPE_CHECKING
-
-if TYPE_CHECKING:
-    from collections.abc import Mapping
-
 __all__ = [
     "DEFAULT_WRITER_LOCAL_PATHSPECS",
     "CheckpointKind",
@@ -49,6 +41,14 @@ __all__ = [
     "WorkspaceManifestError",
     "pathspec_matches",
 ]
+
+import fnmatch
+from dataclasses import dataclass, field
+from enum import StrEnum
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable, Mapping
 
 # 每工作区自建路径的默认声明：构建产物、字节码缓存与日志（任意深度）
 DEFAULT_WRITER_LOCAL_PATHSPECS = ("**/build/**", "**/__pycache__/**", "**/*.log")
@@ -159,6 +159,15 @@ def _git_exclude(pathspec: str) -> str:
     return f":(exclude,glob){pathspec}"
 
 
+def _exclude_specs(pathspec_groups: Iterable[Iterable[str]]) -> tuple[str, ...]:
+    """把若干组路径规格按原序拼成排除规格。"""
+    excludes: list[str] = []
+    for pathspecs in pathspec_groups:
+        for pathspec in pathspecs:
+            excludes.append(_git_exclude(pathspec))
+    return tuple(excludes)
+
+
 @dataclass(frozen=True)
 class WorkspaceManifest:
     """一棵作用域树共用的路径策略清单。"""
@@ -232,26 +241,24 @@ class WorkspaceManifest:
 
     def git_scope_commit_exclude_specs(self) -> tuple[str, ...]:
         """作用域分支提交须排除的 git 规格：不进检查点的一切路径。"""
-        return tuple(
-            _git_exclude(pathspec)
-            for pathspec in (
-                *self.rebuildable_pathspecs,
-                *self.shared_readonly,
-                *self.shared_exclusive,
-                *self.external,
+        return _exclude_specs(
+            (
+                self.rebuildable_pathspecs,
+                self.shared_readonly,
+                self.shared_exclusive,
+                self.external,
             )
         )
 
     def git_line_commit_exclude_specs(self) -> tuple[str, ...]:
         """根检出状态提交须排除的 git 规格：不进集成线的一切路径。"""
-        return tuple(
-            _git_exclude(pathspec)
-            for pathspec in (
-                *self.writer_local,
-                *self.rebuildable_pathspecs,
-                *self.shared_readonly,
-                *self.shared_exclusive,
-                *self.external,
+        return _exclude_specs(
+            (
+                self.writer_local,
+                self.rebuildable_pathspecs,
+                self.shared_readonly,
+                self.shared_exclusive,
+                self.external,
             )
         )
 

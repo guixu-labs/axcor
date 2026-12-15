@@ -21,19 +21,19 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
-
-from workflow_controller.core.workspace.manifest import pathspec_matches
-
-if TYPE_CHECKING:
-    from collections.abc import Mapping
-
 __all__ = [
     "WORKSPACE_CLAIM_REJECTED_EVENT",
     "ClaimRejectedError",
     "ClaimsRegistry",
     "claims_overlap",
 ]
+
+from typing import TYPE_CHECKING
+
+from workflow_controller.core.workspace.manifest import pathspec_matches
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
 
 # 出生期 claims 相交拒绝的回执事件类型（run 键事件）
 WORKSPACE_CLAIM_REJECTED_EVENT = "workspace.claim_rejected"
@@ -58,7 +58,11 @@ def _stem_probe_blind(pathspec: str, stem: str) -> bool:
     if not stem:
         return True
     parts = pathspec.strip("/").split("/")
-    return any(any(char in part for char in _GLOB_CHARS) for part in parts[:-1])
+    for part in parts[:-1]:
+        for char in _GLOB_CHARS:
+            if char in part:
+                return True
+    return False
 
 
 def claims_overlap(left: str, right: str) -> bool:

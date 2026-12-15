@@ -276,6 +276,19 @@ class TestFeedbackEvaluatorLLMCall:
         assert ClaudeCLIDriver.evaluation_default_model == "claude-sonnet-4-6"
         assert OpenCodeDriver.evaluation_default_model == ""
 
+    @staticmethod
+    def test_default_evaluation_passes_subscription_binding_to_query(tmp_path) -> None:
+        """The default evaluator forwards the binding for the query to handle."""
+        binding = SubscriptionBinding(tmp_path)
+        driver = OpenCodeDriver()
+        with patch.object(driver, "query") as query:
+            result = driver.query_for_evaluation(
+                "evaluate", model=None, env={}, provider_binding=binding
+            )
+
+        assert result is query.return_value
+        assert query.call_args.kwargs["provider_binding"] is binding
+
     @pytest.mark.asyncio
     async def test_evaluate_calls_llm_and_parses(self) -> None:
         evaluator = FeedbackEvaluator()
@@ -404,18 +417,6 @@ class TestFeedbackEvaluatorLLMCall:
             assert tool in options.disallowed_tools
         # Claude 驱动自带评估默认模型，基类不声明 Claude 专属回退。
         assert options.model == "claude-sonnet-4-6"
-
-    def test_default_evaluation_passes_subscription_binding_to_query(self, tmp_path) -> None:
-        """The default evaluator forwards the binding for the query to handle."""
-        binding = SubscriptionBinding(tmp_path)
-        driver = OpenCodeDriver()
-        with patch.object(driver, "query") as query:
-            result = driver.query_for_evaluation(
-                "evaluate", model=None, env={}, provider_binding=binding
-            )
-
-        assert result is query.return_value
-        assert query.call_args.kwargs["provider_binding"] is binding
 
     @pytest.mark.parametrize("entrypoint", ["query", "query_for_evaluation"])
     def test_driver_without_subscription_support_rejects_binding(

@@ -482,6 +482,34 @@ class Session:
         """记录最近一次 per-stage review 审完的阶段索引。"""
         self._last_reviewed_stage_index = index
 
+    def prepare_model_and_env(
+        self, driver: Driver, *, config: SessionConfig | None = None
+    ) -> tuple[str, dict[str, str]]:
+        """Prepare the model and environment for a session query or context probe."""
+        config = config or self.config
+        rotator = self._auth_rotator
+        settings = rotator.provider_settings(config.provider_index) if rotator is not None else None
+        return driver.prepare_model_and_env(
+            config.model or "",
+            settings=settings,
+            host_env=dict(os.environ),
+            env_overrides=config.env_overrides,
+        )
+
+    def resolve_query_binding(self) -> SubscriptionBinding | None:
+        """Resolve and verify the typed provider binding for this session."""
+        binding = (
+            self._auth_rotator.resolve_provider_binding(
+                self.config.provider_index, recorded_home=self.config.codex_subscription_home
+            )
+            if self._auth_rotator is not None and self.config.provider_index is not None
+            else None
+        )
+        home = str(binding.home) if binding is not None else None
+        if home != self.config.codex_subscription_home:
+            raise ValueError("Codex session belongs to a different authentication configuration")
+        return binding
+
     def _reset_execution_segment(self) -> None:
         """按新执行段重置控制标志与状态：超时预算从零计，不沿用上一段耗时。"""
         self.pause_requested = False
@@ -522,13 +550,10 @@ class Session:
         reason = event.data.get("reason")
         # 用户主动暂停/停止已拥有结局：被它杀掉的 driver 尾部残留的
         # proc_exit 不得再改写成 failed（否则暂停会话无法按 paused 恢复）。
-        if (
-            reason == "proc_exit"
-            and driver_error
-            and self.config.codex_subscription_home
-            and not self.pause_requested
-            and not self.stop_requested
-        ):
+        codex_proc_failed = (
+            reason == "proc_exit" and driver_error and bool(self.config.codex_subscription_home)
+        )
+        if codex_proc_failed and not self.pause_requested and not self.stop_requested:
             reason = "error"
         if event.event_type == EventType.ITERATION_END and reason in ("gate_failed", "error"):
             self.state = SessionState.IDLE if reason == "gate_failed" else SessionState.FAILED
@@ -567,34 +592,6 @@ class Session:
                 self.config.model_pinned = False
             if self._provider_change_callback is not None:
                 await self._provider_change_callback(provider_index, self.config.model or "")
-
-    def prepare_model_and_env(
-        self, driver: Driver, *, config: SessionConfig | None = None
-    ) -> tuple[str, dict[str, str]]:
-        """Prepare the model and environment for a session query or context probe."""
-        config = config or self.config
-        rotator = self._auth_rotator
-        settings = rotator.provider_settings(config.provider_index) if rotator is not None else None
-        return driver.prepare_model_and_env(
-            config.model or "",
-            settings=settings,
-            host_env=dict(os.environ),
-            env_overrides=config.env_overrides,
-        )
-
-    def resolve_query_binding(self) -> SubscriptionBinding | None:
-        """Resolve and verify the typed provider binding for this session."""
-        binding = (
-            self._auth_rotator.resolve_provider_binding(
-                self.config.provider_index, recorded_home=self.config.codex_subscription_home
-            )
-            if self._auth_rotator is not None and self.config.provider_index is not None
-            else None
-        )
-        home = str(binding.home) if binding is not None else None
-        if home != self.config.codex_subscription_home:
-            raise ValueError("Codex session belongs to a different authentication configuration")
-        return binding
 
     async def _emit_query_error(self, e: Exception, iteration: int) -> AsyncIterator[Event]:
         """driver 异常收尾：置 IDLE、发 failed 结局、补 ERROR + ITERATION_END。"""

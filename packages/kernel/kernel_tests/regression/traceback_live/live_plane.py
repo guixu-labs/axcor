@@ -25,6 +25,7 @@ import asyncio
 import contextlib
 import importlib.util
 import json
+import logging
 import os
 import socket
 import sqlite3
@@ -60,6 +61,7 @@ RUN_TIMEOUT_S = 900.0
 MEMBER_TIMEOUT_S = 300.0
 # 被弃置实例的任务名前缀：run 任务、宿主受监督任务与会话运行时
 _ABANDONED_TASK_PREFIXES = ("run:", "run-", "workflow-controller-session-")
+logger = logging.getLogger(__name__)
 
 
 def live_model() -> str:
@@ -123,6 +125,11 @@ class LivePlane:
     api: CoreAPI
     abandoned: bool = False
 
+    @property
+    def db_path(self) -> Path:
+        """守护进程单库：记录、事件与检查点同库。"""
+        return self.project_dir / ".workflow-controller" / "events.db"
+
     @classmethod
     async def start(cls, project_dir: Path) -> LivePlane:
         """按 headless 形态启动：hook server 只为承载插件装载，端口由系统分配。"""
@@ -139,11 +146,6 @@ class LivePlane:
             hook_port=_free_tcp_port(),
         )
         return cls(project_dir, project_dir / "work", orchestrator, api)
-
-    @property
-    def db_path(self) -> Path:
-        """守护进程单库：记录、事件与检查点同库。"""
-        return self.project_dir / ".workflow-controller" / "events.db"
 
     async def start_run(self, yaml_path: Path, name: str) -> str:
         """启动 graph run：成员只跑一轮、不做 LLM 评估。"""
@@ -187,12 +189,10 @@ class LivePlane:
         ]
         events = await self.run_events(run_id)
         # bash 节点的退出事件带输出尾部：命令为何失败只在这里能看到
-        failed_output = [
-            line
-            for row in events
-            if row["event_type"] == "process_exit" and row["data"]["returncode"] != 0
-            for line in row["data"]["tail"][-4:]
-        ]
+        failed_output: list[str] = []
+        for row in events:
+            if row["event_type"] == "process_exit" and row["data"]["returncode"] != 0:
+                failed_output.extend(row["data"]["tail"][-4:])
         # 成员会话调过的工具：真实模型的失败多半是工具用错或产物写错位置
         tool_calls: dict[str, list[list[str]]] = {}
         for row in self.members(run_id):
@@ -274,28 +274,27 @@ class LivePlane:
             for session in self.orchestrator.pool.list_sessions()
             if session.driver is not None
         ]
-        for loop in list(self.orchestrator._loops.values()):
+        for loop in list(getattr(self.orchestrator, "_loops").values()):
             loop.request_stop()
-        tasks = [
-            task
-            for task in asyncio.all_tasks()
-            if task is not asyncio.current_task()
-            and task.get_name().startswith(_ABANDONED_TASK_PREFIXES)
-        ]
+        current_task = asyncio.current_task()
+        tasks: list[asyncio.Task[Any]] = []
+        for task in asyncio.all_tasks():
+            if task is not current_task and task.get_name().startswith(_ABANDONED_TASK_PREFIXES):
+                tasks.append(task)
         for task in tasks:
             task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         for driver in drivers:
             await driver.kill()
-        hook_server = self.orchestrator._hook_server
+        hook_server = getattr(self.orchestrator, "_hook_server")
         if hook_server is not None:
             await hook_server.stop_server()
         await self.orchestrator.bus.stop()
         # 进程被杀时实例锁随进程退出释放；同进程模拟不走 shutdown，须显式放锁，
         # 否则重启被同目录单实例守卫拒绝
-        _release_instance_lock(self.orchestrator._instance_lock_fd)
-        self.orchestrator._instance_lock_fd = None
+        _release_instance_lock(getattr(self.orchestrator, "_instance_lock_fd"))
+        setattr(self.orchestrator, "_instance_lock_fd", None)
 
 
 @asynccontextmanager
@@ -350,21 +349,24 @@ async def assert_no_fault_events(plane: LivePlane, run_id: str) -> None:
         for row in await plane.run_events(run_id)
         if row["event_type"].startswith("fault.")
     ]
-    assert faults == [], f"出现故障事件：{faults}"
+    if faults:
+        raise AssertionError(f"出现故障事件：{faults}")
 
 
 def assert_workspaces_released(repo: WorkspaceRepository, *scope_keys: str) -> None:
     """断言各作用域工作区已释放，且工作区目录无残留。"""
     for scope_key in scope_keys:
-        assert not repo.workspace_dir_for(scope_key).exists(), f"工作区未释放：{scope_key}"
+        if repo.workspace_dir_for(scope_key).exists():
+            raise AssertionError(f"工作区未释放：{scope_key}")
     leftovers = (
         [entry.name for entry in repo.workspaces_dir.iterdir()]
         if repo.workspaces_dir.exists()
         else []
     )
-    assert leftovers == [], f"工作区目录有残留：{leftovers}"
+    if leftovers:
+        raise AssertionError(f"工作区目录有残留：{leftovers}")
 
 
 def report(evidence: dict[str, Any]) -> None:
     """打印实跑证据（耗时与时序）。"""
-    print("\n[traceback-live 证据] " + json.dumps(evidence, ensure_ascii=False, default=str))
+    logger.info("[traceback-live 证据] %s", json.dumps(evidence, ensure_ascii=False, default=str))

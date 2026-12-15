@@ -31,6 +31,8 @@ from workflow_controller.plugins.graph.driver.dag import (
 from workflow_controller.plugins.graph.template import render
 
 if TYPE_CHECKING:
+    from collections.abc import Collection, Iterable, Mapping
+
     from workflow_controller.plugins.graph.driver.dag import DAG
     from workflow_controller.plugins.graph.driver.state import GraphState
 
@@ -140,6 +142,70 @@ class RollbackReason:
     text: str
 
 
+def _discard_plan_reason(
+    state: GraphState, target: str, reason: RollbackReason, expected_gen: int, label: str
+) -> str | None:
+    """回滚计划的作废原因：目标或触发节点不存在，或触发节点代次已偏离（他者回滚先行）。"""
+    nodes = state.snapshot()["nodes"]
+    if target not in nodes or reason.trigger_node not in nodes:
+        return (
+            f"discard {label} plan for missing node (target={target} trigger={reason.trigger_node})"
+        )
+    trigger_gen = state.gen(reason.trigger_node)
+    if trigger_gen != expected_gen:
+        return (
+            f"discard stale {label} request for {target} "
+            f"(trigger={reason.trigger_node}, expected gen {expected_gen}, now {trigger_gen})"
+        )
+    return None
+
+
+def _running_nodes(nodes: Mapping[str, Any], node_ids: Iterable[str]) -> set[str]:
+    """给定节点集里仍在运行中的节点（回滚时须停掉的并行成员）。"""
+    return {nid for nid in node_ids if (nodes.get(nid, {}) or {}).get("status") == "running"}
+
+
+def _discarded_subgraphs(
+    state: GraphState, reset_nodes: Iterable[str], retained: Collection[str]
+) -> dict[str, list[str]]:
+    """reset 集内须废弃旧子图的节点及其子图节点 id（不重新生成的父 generator 不在内）。"""
+    discarded: dict[str, list[str]] = {}
+    for nid in reset_nodes:
+        old_ids = state.subgraph_node_ids(nid)
+        if nid not in retained and old_ids:
+            discarded[nid] = old_ids
+    return discarded
+
+
+def _rollback_plan(
+    state: GraphState,
+    target: str,
+    reason: RollbackReason,
+    expected_gen: int,
+    reset_nodes: set[str],
+) -> RollbackPlan:
+    """由初始 reset 集补齐父 generator、停集与废弃子图清单，组装单目标回滚计划。"""
+    parent_gen_node = state.subgraph_parent(target)
+    old_parent_gen = 0
+    if parent_gen_node:
+        old_parent_gen = state.gen(parent_gen_node)
+        reset_nodes.add(parent_gen_node)
+    return RollbackPlan(
+        target=target,
+        trigger_node=reason.trigger_node,
+        trigger_gen=expected_gen,
+        reason=reason.text,
+        new_gen=state.max_gen() + 1,
+        reset_nodes=reset_nodes,
+        stop_nodes=_running_nodes(state.snapshot()["nodes"], reset_nodes),
+        parent_gen_node=parent_gen_node,
+        old_parent_gen=old_parent_gen,
+        discard_subgraphs=_discarded_subgraphs(
+            state, reset_nodes, (parent_gen_node,) if parent_gen_node else ()
+        ),
+    )
+
+
 def plan_restore(
     state: GraphState,
     dag: DAG,
@@ -158,49 +224,12 @@ def plan_restore(
     但编排完成不重新 run、状态立即置回 passed；主图下游一起 reset，
     子图重跑通过后这些下游要重新运行。
     """
-    nodes = state.snapshot()["nodes"]
-    if target not in nodes or reason.trigger_node not in nodes:
-        logger.warning(
-            "rollback: discard restore plan for missing node (target=%s trigger=%s)",
-            target,
-            reason.trigger_node,
-        )
+    why = _discard_plan_reason(state, target, reason, expected_gen, "restore")
+    if why is not None:
+        logger.warning("rollback: %s", why)
         return None
-    if state.gen(reason.trigger_node) != expected_gen:
-        logger.warning(
-            "rollback: discard stale restore request for %s (expected gen %s, now %s)",
-            reason.trigger_node,
-            expected_gen,
-            state.gen(reason.trigger_node),
-        )
-        return None
-    new_gen = state.max_gen() + 1
     reset_nodes = dag.descendants(target) | {target, reason.trigger_node}
-    parent_gen_node = state.subgraph_parent(target)
-    old_parent_gen = 0
-    if parent_gen_node:
-        old_parent_gen = state.gen(parent_gen_node)
-        reset_nodes.add(parent_gen_node)
-    stop_nodes = {
-        nid for nid in reset_nodes if (nodes.get(nid, {}) or {}).get("status") == "running"
-    }
-    discard_subgraphs = {
-        nid: old_ids
-        for nid in reset_nodes
-        if nid != parent_gen_node and (old_ids := state.subgraph_node_ids(nid))
-    }
-    return RollbackPlan(
-        target=target,
-        trigger_node=reason.trigger_node,
-        trigger_gen=expected_gen,
-        reason=reason.text,
-        new_gen=new_gen,
-        reset_nodes=reset_nodes,
-        stop_nodes=stop_nodes,
-        parent_gen_node=parent_gen_node,
-        old_parent_gen=old_parent_gen,
-        discard_subgraphs=discard_subgraphs,
-    )
+    return _rollback_plan(state, target, reason, expected_gen, reset_nodes)
 
 
 def plan_rollback(
@@ -247,49 +276,12 @@ def plan_integrated_restore(
     与 DAG 拓扑无关——谱系不含目标的保留者不重跑；expected_gen 不匹
     配返回 None（先行回滚会改变代次）。
     """
-    nodes = state.snapshot()["nodes"]
-    if target not in nodes or reason.trigger_node not in nodes:
-        logger.warning(
-            "rollback: discard integrated restore plan for missing node (target=%s trigger=%s)",
-            target,
-            reason.trigger_node,
-        )
+    why = _discard_plan_reason(state, target, reason, expected_gen, "integrated restore")
+    if why is not None:
+        logger.warning("rollback: %s", why)
         return None
-    if state.gen(reason.trigger_node) != expected_gen:
-        logger.warning(
-            "rollback: discard stale integrated restore request for %s (expected gen %s, now %s)",
-            target,
-            expected_gen,
-            state.gen(reason.trigger_node),
-        )
-        return None
-    new_gen = state.max_gen() + 1
     reset_nodes = set(invalidated_nodes) | {target, reason.trigger_node}
-    parent_gen_node = state.subgraph_parent(target)
-    old_parent_gen = 0
-    if parent_gen_node:
-        old_parent_gen = state.gen(parent_gen_node)
-        reset_nodes.add(parent_gen_node)
-    stop_nodes = {
-        nid for nid in reset_nodes if (nodes.get(nid, {}) or {}).get("status") == "running"
-    }
-    discard_subgraphs = {
-        nid: old_ids
-        for nid in reset_nodes
-        if nid != parent_gen_node and (old_ids := state.subgraph_node_ids(nid))
-    }
-    return RollbackPlan(
-        target=target,
-        trigger_node=reason.trigger_node,
-        trigger_gen=expected_gen,
-        reason=reason.text,
-        new_gen=new_gen,
-        reset_nodes=reset_nodes,
-        stop_nodes=stop_nodes,
-        parent_gen_node=parent_gen_node,
-        old_parent_gen=old_parent_gen,
-        discard_subgraphs=discard_subgraphs,
-    )
+    return _rollback_plan(state, target, reason, expected_gen, reset_nodes)
 
 
 @dataclass
@@ -314,20 +306,11 @@ def _batch_slice_plan(
     target_edges: list[tuple[str, int]],
 ) -> BatchSlicePlan:
     """切片公共组装：停集与废弃子图清单由 reset 集统一推导。"""
-    nodes = state.snapshot()["nodes"]
-    stop_nodes = {
-        nid for nid in reset_nodes if (nodes.get(nid, {}) or {}).get("status") == "running"
-    }
-    discard_subgraphs = {
-        nid: old_ids
-        for nid in reset_nodes
-        if nid not in parent_gens and (old_ids := state.subgraph_node_ids(nid))
-    }
     return BatchSlicePlan(
         new_gen=new_gen,
         reset_nodes=reset_nodes,
-        stop_nodes=stop_nodes,
-        discard_subgraphs=discard_subgraphs,
+        stop_nodes=_running_nodes(state.snapshot()["nodes"], reset_nodes),
+        discard_subgraphs=_discarded_subgraphs(state, reset_nodes, parent_gens),
         parent_gens=parent_gens,
         target_edges=target_edges,
     )
@@ -554,8 +537,8 @@ def subgraph_restore_specs(
 
     子图节点在运行时动态 add_nodes 合并进 DAG，持久化只存 subgraph_node_ids
     （id 列表，不含 depends_on）——后端重启后 DAG 只剩主图节点，须从子图
-    yaml 重建带前缀节点补回。output 优先复用生成时持久化的实际路径，否则
-    用完整工作流变量渲染兜底。
+    yaml 重建带前缀节点补回。output 优先复用生成时持久化的实际路径，没有
+    时按完整工作流变量渲染。
     """
     specs: list[SubgraphRestore] = []
     for n in dag.nodes:

@@ -155,15 +155,54 @@ def _rollback_edges(driver: GraphDriver) -> set[tuple[str, int, str, int]]:
     }
 
 
-def test_registration_merges_dag_descendants(tmp_path: Path) -> None:
-    """受理即归并：未合并后代目标并入祖先（run_on_failure 下游在祖先
-    failed 时运行），视图携带归并后目标集与归并来源。"""
+def _abandoned(
+    node_id: str, scope_id: str | None = None, context: str | None = None
+) -> ScopeAbandoned:
+    """批量链单目标废弃完成回执（新代次 2）。"""
+    return ScopeAbandoned(
+        scope_id=scope_id or f"{node_id}-w1",
+        new_scope_epoch=2,
+        context=context or f"batch=co-1/{node_id}",
+    )
+
+
+def _target(node_id: str, expected_epoch: int = 1, **extra: object) -> dict:
+    """单个批量目标项（默认期望作用域代次 1）。"""
+    return {"node_id": node_id, "expected_epoch": expected_epoch, **extra}
+
+
+def _batch_args(
+    node_ids: tuple[str, ...], *, root_epoch: int | None = None, **extra: object
+) -> dict:
+    """组装 rollback_nodes 请求参数（幂等键 co-1）；extra 覆盖或补充顶层键。"""
+    args: dict = {"targets": [_target(nid) for nid in node_ids], "client_op_id": "co-1", **extra}
+    if root_epoch is not None:
+        args["expected_root_epoch"] = root_epoch
+    return args
+
+
+def _invalid_batch_requests() -> list[tuple[str, dict]]:
+    """逐项不合格的批量请求（拒绝文案, 请求参数）：代次、检查点形态、旧代检查点、存在性。"""
+    stale_epoch = _batch_args(("a", "b"), targets=[_target("a"), _target("b", 2)])
+    foreign_checkpoint = _target("b", checkpoint_id="b-w1:before_child:g1")
+    old_epoch_checkpoint = _target("b", checkpoint_id="b-w1:scope_start:e2")
+    return [
+        ("expected_epoch 不匹配", stale_epoch),
+        ("scope_start", _batch_args(("a", "b"), targets=[_target("a"), foreign_checkpoint])),
+        # 前缀相符而内嵌代次与当前作用域不符的旧代检查点同样拒绝
+        (
+            "当前代次的 scope_start",
+            _batch_args(("a", "b"), targets=[_target("a"), old_epoch_checkpoint]),
+        ),
+        ("节点不存在", _batch_args(("nope",))),
+    ]
+
+
+def _failed_u_running_v_driver(tmp_path: Path) -> GraphDriver:
+    """u 失败、run_on_failure 下游 v 建区运行中的驱动。"""
     driver = build_driver(
         tmp_path,
-        [
-            _bash_node("u"),
-            _bash_node("v", depends_on=["u"], run_on_failure=True),
-        ],
+        [_bash_node("u"), _bash_node("v", depends_on=["u"], run_on_failure=True)],
         traceback=_TRACEBACK_CFG,
         max_parallel=8,
     )
@@ -173,17 +212,44 @@ def test_registration_merges_dag_descendants(tmp_path: Path) -> None:
     decide(driver, (_prepared("v"),))  # type: ignore[arg-type]
     assert driver.state.status("u") == "failed"
     assert driver.state.status("v") == "running"
+    return driver
 
-    result = driver.handle_op(
-        "rollback_nodes",
-        {
-            "targets": [
-                {"node_id": "u", "expected_epoch": 1},
-                {"node_id": "v", "expected_epoch": 1},
-            ],
-            "client_op_id": "co-1",
-        },
-    )
+
+def _start_unmerged_batch(
+    tmp_path: Path, extra_nodes: list[dict] | None = None
+) -> tuple[GraphDriver, list]:
+    """c、e 运行中时登记批量回滚并推进一轮发出废弃动作。"""
+    driver = _independent_running_driver(tmp_path, ("c", "e"), extra_nodes=extra_nodes)
+    driver.handle_op("rollback_nodes", _batch_args(("c", "e")))
+    return driver, decide(driver)
+
+
+def _start_passed_a_batch(tmp_path: Path, targets: tuple[str, ...]) -> tuple[GraphDriver, list]:
+    """a 已集成、b 运行中时登记批量回滚并推进一轮发出回退动作。"""
+    driver = _independent_running_driver(tmp_path, ("a", "b"))
+    _drive_passed(driver, "a")
+    driver.handle_op("rollback_nodes", _batch_args(targets, root_epoch=1))
+    return driver, decide(driver)
+
+
+def _rebuilding_single_c_driver(
+    tmp_path: Path, extra_nodes: list[dict] | None = None
+) -> GraphDriver:
+    """单目标 c 批量回滚落账进入重建相的驱动。"""
+    driver = _independent_running_driver(tmp_path, ("c",), extra_nodes=extra_nodes)
+    driver.handle_op("rollback_nodes", _batch_args(("c",)))
+    decide(driver)
+    decide(driver, (_abandoned("c"),))  # type: ignore[arg-type]
+    assert _op_phase(driver) == "rebuilding"
+    return driver
+
+
+def test_registration_merges_dag_descendants(tmp_path: Path) -> None:
+    """受理即归并：未合并后代目标并入祖先（run_on_failure 下游在祖先
+    failed 时运行），视图携带归并后目标集与归并来源。
+    """
+    driver = _failed_u_running_v_driver(tmp_path)
+    result = driver.handle_op("rollback_nodes", _batch_args(("u", "v")))
     assert result["phase"] == "pending"
     assert result["targets"] == ["u"]
     assert result["merged_from"] == {"v": "u"}
@@ -194,62 +260,16 @@ def test_any_invalid_target_rejects_whole_request_zero_change(tmp_path: Path) ->
     driver = _independent_running_driver(tmp_path, ("a", "b"))
     _drive_passed(driver, "a")
     snap = driver.state.snapshot()
-    base = {
-        "targets": [
-            {"node_id": "a", "expected_epoch": 1},
-            {"node_id": "b", "expected_epoch": 1},
-        ],
-        "client_op_id": "co-1",
-    }
-    with pytest.raises(ValueError, match="expected_epoch 不匹配"):
-        driver.handle_op(
-            "rollback_nodes",
-            {
-                **base,
-                "targets": [
-                    {"node_id": "a", "expected_epoch": 1},
-                    {"node_id": "b", "expected_epoch": 2},
-                ],
-            },
-        )
-    with pytest.raises(ValueError, match="scope_start"):
-        driver.handle_op(
-            "rollback_nodes",
-            {
-                **base,
-                "targets": [
-                    {"node_id": "a", "expected_epoch": 1},
-                    {"node_id": "b", "expected_epoch": 1, "checkpoint_id": "b-w1:before_child:g1"},
-                ],
-            },
-        )
-    # 前缀相符而内嵌代次与当前作用域不符的旧代检查点同样拒绝
-    with pytest.raises(ValueError, match="当前代次的 scope_start"):
-        driver.handle_op(
-            "rollback_nodes",
-            {
-                **base,
-                "targets": [
-                    {"node_id": "a", "expected_epoch": 1},
-                    {"node_id": "b", "expected_epoch": 1, "checkpoint_id": "b-w1:scope_start:e2"},
-                ],
-            },
-        )
-    with pytest.raises(ValueError, match="节点不存在"):
-        driver.handle_op(
-            "rollback_nodes",
-            {"targets": [{"node_id": "nope", "expected_epoch": 1}], "client_op_id": "co-1"},
-        )
+    for pattern, payload in _invalid_batch_requests():
+        with pytest.raises(ValueError, match=pattern):
+            driver.handle_op("rollback_nodes", payload)
+    # 含已合并目标（a passed）而缺旧根代次：整体拒绝
+    with pytest.raises(ValueError, match="expected_root_epoch"):
+        driver.handle_op("rollback_nodes", _batch_args(("a", "b")))
     with pytest.raises(ValueError, match="无有效检查点"):
         no_scope = build_driver(tmp_path, [_bash_node("x")], traceback=_TRACEBACK_CFG)
         decide(no_scope)  # 建区动作进行中、映射未落账
-        no_scope.handle_op(
-            "rollback_nodes",
-            {"targets": [{"node_id": "x", "expected_epoch": 1}], "client_op_id": "co-1"},
-        )
-    # 含已合并目标（a passed）而缺旧根代次：整体拒绝
-    with pytest.raises(ValueError, match="expected_root_epoch"):
-        driver.handle_op("rollback_nodes", dict(base))
+        no_scope.handle_op("rollback_nodes", _batch_args(("x",)))
     assert driver.state.snapshot() == snap
     assert driver.state.operations() == {}
 
@@ -325,6 +345,59 @@ def _mixed_scene_driver(tmp_path: Path) -> GraphDriver:
     return driver
 
 
+def _assert_mixed_lineage_applied(driver: GraphDriver, actions: list) -> None:
+    """断言混合链回退回执已当场落谱系失效计划：a/e 换代清映射，b 零变化，c 发废弃，a 重排建区。"""
+    st = driver.state
+    assert (st.status("a"), st.gen("a"), st.node_workspace("a")) == ("running", 1, None)
+    assert (st.status("e"), st.gen("e"), st.node_workspace("e")) == ("pending", 1, None)
+    assert (st.status("b"), st.gen("b"), st.node_workspace("b")) == (
+        "passed",
+        0,
+        ("b-w1", 1, "/tmp/ws-b-1"),
+    )
+    op = _op_view(driver)
+    assert (op["phase"], op["merged_from"], op["new_gen"], op["new_root_epoch"]) == (
+        "abandoning",
+        {"e": "集成线回退"},
+        1,
+        2,
+    )
+    abandons = pick(actions, AbandonScope)
+    assert [(ab.scope_id, ab.context) for ab in abandons] == [("c-w1", "batch=co-1/c")]
+    # a 重排起步：新 attempt 建区（基线取回退后集成头）
+    rebuilt = {p.scope_key for p in pick(actions, PrepareScopeWorkspace)}
+    assert any(key.startswith("a-w") and key != "a-w1" for key in rebuilt)
+    # 批量回滚事件留痕（失效/保留划分与归并来源）
+    events = [a for a in actions if getattr(a, "event_type", "") == "nodes_rollback"]
+    assert len(events) == 1
+    data = events[0].data
+    assert (data["invalidated"], data["preserved"], data["merged_from"]) == (
+        ["a-w1", "e-w1"],
+        ["b-w1"],
+        {"e": "集成线回退"},
+    )
+
+
+def _assert_mixed_slice_and_rebuild(driver: GraphDriver, actions: list) -> None:
+    """断言 c 的废弃切片落账（共用预分配代、记回滚边）且全部目标新工作区就绪后收尾。"""
+    assert driver.state.status("c") == "pending" and driver.state.gen("c") == 1
+    assert driver.state.node_workspace("c") is None
+    confirms = pick(actions, RestoreCommitted)
+    assert len(confirms) == 1 and confirms[0].context == "batch=co-1"
+    assert _op_phase(driver) == "rebuilding"
+    edges = _rollback_edges(driver)
+    assert ("a", 0, "a", 1) in edges and ("e", 0, "e", 1) in edges and ("c", 0, "c", 1) in edges
+    assert driver.state.rollback_left("a", "a", 1) == 0
+    assert driver.state.rollback_left("c", "c", 1) == 0
+    # 重建收尾：a 重跑过验收后 c/e 才可重排，目标新工作区就绪即完成
+    decide(driver, (_prepared("a", seq=2),))  # type: ignore[arg-type]
+    _drive_passed(driver, "a", seq=2)
+    decide(driver, (_prepared("c", seq=2), _prepared("e", seq=2)))  # type: ignore[arg-type]
+    assert _op_phase(driver) == "succeeded"
+    op = _op_view(driver)
+    assert op["new_gen"] == 1 and op["new_root_epoch"] == 2
+
+
 def test_mixed_chain_retracts_then_abandons_slices_and_rebuilds(tmp_path: Path) -> None:
     """混合链：回退回执当场落谱系失效计划，废弃回执逐张落切片，重建收尾。
 
@@ -332,19 +405,8 @@ def test_mixed_chain_retracts_then_abandons_slices_and_rebuilds(tmp_path: Path) 
     预分配代 → 全部目标新工作区就绪后操作收尾。
     """
     driver = _mixed_scene_driver(tmp_path)
-    result = driver.handle_op(
-        "rollback_nodes",
-        {
-            "targets": [
-                {"node_id": "a", "expected_epoch": 1},
-                {"node_id": "c", "expected_epoch": 1},
-                {"node_id": "e", "expected_epoch": 1},
-            ],
-            "client_op_id": "co-1",
-            "expected_root_epoch": 1,
-            "reason": "批量混合回滚",
-        },
-    )
+    args = _batch_args(("a", "c", "e"), root_epoch=1, reason="批量混合回滚")
+    result = driver.handle_op("rollback_nodes", args)
     assert result["targets"] == ["a", "c", "e"]
 
     actions = decide(driver)
@@ -357,76 +419,16 @@ def test_mixed_chain_retracts_then_abandons_slices_and_rebuilds(tmp_path: Path) 
     assert retracts[0].context == "batch=co-1"
     assert _op_phase(driver) == "retracting"
 
-    # 回退回执：谱系失效计划当场落账（a 与连带失效的 e 重置进新代、
-    # 映射全清、保留者 b 零变化；a 已重排新 attempt 等待建区），未被吸收的
-    # c 同轮发废弃动作
+    # 回退回执：谱系失效计划当场落账，未被吸收的 c 同轮发废弃动作
     actions = decide(driver, (_retracted_note((("a-w1", 2), ("e-w1", 2)), ("b-w1",)),))
-    assert driver.state.status("a") == "running" and driver.state.gen("a") == 1
-    assert driver.state.status("e") == "pending" and driver.state.gen("e") == 1
-    assert driver.state.status("b") == "passed" and driver.state.gen("b") == 0
-    assert driver.state.node_workspace("a") is None
-    assert driver.state.node_workspace("e") is None
-    assert driver.state.node_workspace("b") == ("b-w1", 1, "/tmp/ws-b-1")
-    op = _op_view(driver)
-    assert op["merged_from"] == {"e": "集成线回退"}
-    assert op["new_gen"] == 1 and op["new_root_epoch"] == 2
-    assert _op_phase(driver) == "abandoning"
-    abandons = pick(actions, AbandonScope)
-    assert [ab.scope_id for ab in abandons] == ["c-w1"]
-    assert abandons[0].context == "batch=co-1/c"
-    # a 重排起步：新 attempt 建区（基线取回退后集成头）
-    assert any(
-        isinstance(p, PrepareScopeWorkspace)
-        and p.scope_key.startswith("a-w")
-        and p.scope_key != "a-w1"
-        for p in actions
-    )
-    # 批量回滚事件留痕（失效/保留划分与归并来源）
-    events = [a for a in actions if getattr(a, "event_type", "") == "nodes_rollback"]
-    assert events and events[0].data["invalidated"] == ["a-w1", "e-w1"]
-    assert events[0].data["preserved"] == ["b-w1"]
-    assert events[0].data["merged_from"] == {"e": "集成线回退"}
+    _assert_mixed_lineage_applied(driver, actions)
 
-    # 废弃回执：切片当场落账（共用预分配代、清目标映射、记自身回滚边）
-    actions = decide(
-        driver,
-        (ScopeAbandoned(scope_id="c-w1", new_scope_epoch=2, context="batch=co-1/c"),),  # type: ignore[arg-type]
-    )
-    assert driver.state.status("c") == "pending" and driver.state.gen("c") == 1
-    assert driver.state.node_workspace("c") is None
-    confirms = pick(actions, RestoreCommitted)
-    assert len(confirms) == 1 and confirms[0].context == "batch=co-1"
-    assert _op_phase(driver) == "rebuilding"
-    edges = _rollback_edges(driver)
-    assert ("a", 0, "a", 1) in edges  # 已合并目标自身回滚边
-    assert ("e", 0, "e", 1) in edges  # 被吸收的显式未合并目标同样分别记账
-    assert ("c", 0, "c", 1) in edges
-    assert driver.state.rollback_left("a", "a", 1) == 0
-    assert driver.state.rollback_left("c", "c", 1) == 0
+    # 废弃回执：切片当场落账（共用预分配代、清目标映射、记自身回滚边），再完成重建
+    actions = decide(driver, (_abandoned("c"),))  # type: ignore[arg-type]
+    _assert_mixed_slice_and_rebuild(driver, actions)
 
-    # 重建收尾：a 重跑过验收后 c/e 才可重排，目标新工作区就绪即完成
-    decide(driver, (_prepared("a", seq=2),))  # type: ignore[arg-type]
-    decide(driver, (proc_exit("node=a", 0),))
-    decide(driver, (_terminal("a", seq=2),))  # type: ignore[arg-type]
-    decide(driver, (_integrated("a", seq=2),))  # type: ignore[arg-type]
-    assert driver.state.status("a") == "passed"
-    decide(driver, (_prepared("c", seq=2), _prepared("e", seq=2)))  # type: ignore[arg-type]
-    assert _op_phase(driver) == "succeeded"
-    op = _op_view(driver)
-    assert op["new_gen"] == 1 and op["new_root_epoch"] == 2
     # 幂等重放：链完成后同键请求返回原操作与当前状态
-    replay = driver.handle_op(
-        "rollback_nodes",
-        {
-            "targets": [
-                {"node_id": "a", "expected_epoch": 1},
-                {"node_id": "c", "expected_epoch": 1},
-                {"node_id": "e", "expected_epoch": 1},
-            ],
-            "client_op_id": "co-1",
-            "expected_root_epoch": 1,
-        },
-    )
+    replay = driver.handle_op("rollback_nodes", _batch_args(("a", "c", "e"), root_epoch=1))
     assert replay["phase"] == "succeeded"
 
 
@@ -437,16 +439,7 @@ def test_unmerged_only_batch_skips_retract_and_shares_preallocated_gen(
     driver = _independent_running_driver(
         tmp_path, ("c", "e"), extra_nodes=[_bash_node("d", depends_on=["c"])]
     )
-    result = driver.handle_op(
-        "rollback_nodes",
-        {
-            "targets": [
-                {"node_id": "c", "expected_epoch": 1},
-                {"node_id": "e", "expected_epoch": 1},
-            ],
-            "client_op_id": "co-1",
-        },
-    )
+    result = driver.handle_op("rollback_nodes", _batch_args(("c", "e")))
     assert result["merged_from"] == {}  # 兄弟目标互不包含：合法共存
     actions = decide(driver)
     assert not pick(actions, RetractIntegrationLine)
@@ -454,14 +447,8 @@ def test_unmerged_only_batch_skips_retract_and_shares_preallocated_gen(
     assert {ab.scope_id for ab in abandons} == {"c-w1", "e-w1"}
     assert _op_phase(driver) == "abandoning"
 
-    decide(
-        driver,
-        (ScopeAbandoned(scope_id="c-w1", new_scope_epoch=2, context="batch=co-1/c"),),  # type: ignore[arg-type]
-    )
-    actions = decide(
-        driver,
-        (ScopeAbandoned(scope_id="e-w1", new_scope_epoch=2, context="batch=co-1/e"),),  # type: ignore[arg-type]
-    )
+    decide(driver, (_abandoned("c"),))  # type: ignore[arg-type]
+    actions = decide(driver, (_abandoned("e"),))  # type: ignore[arg-type]
     # 切片共用同一预分配代（含 c 的下游 d）；最后一张切片后发纯确认
     assert driver.state.gen("c") == 1 and driver.state.gen("d") == 1 and driver.state.gen("e") == 1
     confirms = pick(actions, RestoreCommitted)
@@ -489,15 +476,12 @@ def test_single_target_batch_equivalent_to_single_chain(tmp_path: Path) -> None:
     single = build(tmp_path / "single")
     single.handle_op("rollback_node", {"node_id": "a", "client_op_id": "co-1", "expected_epoch": 1})
     decide(single)
-    decide(single, (ScopeAbandoned(scope_id="a-w1", new_scope_epoch=2, context="node=a"),))  # type: ignore[arg-type]
+    decide(single, (_abandoned("a", context="node=a"),))  # type: ignore[arg-type]
 
     batch = build(tmp_path / "batch")
-    batch.handle_op(
-        "rollback_nodes",
-        {"targets": [{"node_id": "a", "expected_epoch": 1}], "client_op_id": "co-1"},
-    )
+    batch.handle_op("rollback_nodes", _batch_args(("a",)))
     decide(batch)
-    decide(batch, (ScopeAbandoned(scope_id="a-w1", new_scope_epoch=2, context="batch=co-1/a"),))  # type: ignore[arg-type]
+    decide(batch, (_abandoned("a"),))  # type: ignore[arg-type]
 
     def ledger(driver: GraphDriver) -> tuple:
         snap = driver.state.snapshot()
@@ -525,33 +509,10 @@ def test_cross_bucket_merge_runs_as_ancestor_rollback(tmp_path: Path) -> None:
     价 rollback(u)：不发回退动作，u 的切片把 v 一并重置、v 的集成成果
     保留在集成线。
     """
-    driver = build_driver(
-        tmp_path,
-        [
-            _bash_node("u"),
-            _bash_node("v", depends_on=["u"], run_on_failure=True),
-        ],
-        traceback=_TRACEBACK_CFG,
-        max_parallel=8,
-    )
-    decide(driver)  # u 建区
-    decide(driver, (_prepared("u"),))  # type: ignore[arg-type]
-    decide(driver, (proc_exit("node=u", 1),))  # u 失败 → v 就绪
-    decide(driver, (_prepared("v"),))  # type: ignore[arg-type]
+    driver = _failed_u_running_v_driver(tmp_path)
     _drive_passed(driver, "v")
-    assert driver.state.status("u") == "failed"
 
-    result = driver.handle_op(
-        "rollback_nodes",
-        {
-            "targets": [
-                {"node_id": "u", "expected_epoch": 1},
-                {"node_id": "v", "expected_epoch": 1},
-            ],
-            "client_op_id": "co-1",
-            "expected_root_epoch": 1,
-        },
-    )
+    result = driver.handle_op("rollback_nodes", _batch_args(("u", "v"), root_epoch=1))
     assert result["targets"] == ["u"]
     assert result["merged_from"] == {"v": "u"}
 
@@ -560,10 +521,7 @@ def test_cross_bucket_merge_runs_as_ancestor_rollback(tmp_path: Path) -> None:
     abandons = pick(actions, AbandonScope)
     assert [ab.scope_id for ab in abandons] == ["u-w1"]
 
-    decide(
-        driver,
-        (ScopeAbandoned(scope_id="u-w1", new_scope_epoch=2, context="batch=co-1/u"),),  # type: ignore[arg-type]
-    )
+    decide(driver, (_abandoned("u"),))  # type: ignore[arg-type]
     # u 切片把后代 v 一并重置进新代（u 已重排新 attempt 等待建区）；v 的
     # 映射保留（集成线未动）
     assert driver.state.gen("u") == 1 and driver.state.gen("v") == 1
@@ -580,28 +538,14 @@ def test_slice_monotonicity_skips_advanced_target_and_freshens_other(
     tmp_path: Path,
 ) -> None:
     """切片单调性核验：目标已被他者推进的切片跳过记档，其余情形改新鲜代。"""
-    driver = _independent_running_driver(
-        tmp_path, ("c", "e"), extra_nodes=[_bash_node("d", depends_on=["c"])]
+    driver, _actions = _start_unmerged_batch(
+        tmp_path, extra_nodes=[_bash_node("d", depends_on=["c"])]
     )
-    driver.handle_op(
-        "rollback_nodes",
-        {
-            "targets": [
-                {"node_id": "c", "expected_epoch": 1},
-                {"node_id": "e", "expected_epoch": 1},
-            ],
-            "client_op_id": "co-1",
-        },
-    )
-    decide(driver)  # 发废弃（c、e）
 
     # 他者回滚先推进 e（代次 5、映射已清）：e 的切片跳过落账并记档
     driver.state.reset_rollback("e", 5)
     driver.state.clear_node_workspace("e")
-    decide(
-        driver,
-        (ScopeAbandoned(scope_id="e-w1", new_scope_epoch=2, context="batch=co-1/e"),),  # type: ignore[arg-type]
-    )
+    decide(driver, (_abandoned("e"),))  # type: ignore[arg-type]
     record = _op_record(driver)
     assert record["slices"]["e"]["status"] == "skipped"
     assert driver.state.gen("e") == 5  # 他者代次不回退
@@ -611,10 +555,7 @@ def test_slice_monotonicity_skips_advanced_target_and_freshens_other(
     # 该切片改用新鲜代落账并标注（代次单调优先于共用同代）
     preallocated = int(record["preallocated_gen"])
     driver.state.reset_rollback("d", preallocated + 1)
-    decide(
-        driver,
-        (ScopeAbandoned(scope_id="c-w1", new_scope_epoch=2, context="batch=co-1/c"),),  # type: ignore[arg-type]
-    )
+    decide(driver, (_abandoned("c"),))  # type: ignore[arg-type]
     record = _op_record(driver)
     assert record["slices"]["c"]["status"] == "fresh"
     fresh_gen = int(record["slices"]["c"]["gen"])
@@ -625,47 +566,20 @@ def test_slice_monotonicity_skips_advanced_target_and_freshens_other(
 
 def test_skipped_slice_as_last_piece_completes_accounting(tmp_path: Path) -> None:
     """切片跳过为最后一片：照常发确认收尾进重建相，操作不悬挂。"""
-    driver = _independent_running_driver(tmp_path, ("c", "e"))
-    driver.handle_op(
-        "rollback_nodes",
-        {
-            "targets": [
-                {"node_id": "c", "expected_epoch": 1},
-                {"node_id": "e", "expected_epoch": 1},
-            ],
-            "client_op_id": "co-1",
-        },
-    )
-    decide(driver)  # 发废弃（c、e）
-    decide(
-        driver,
-        (ScopeAbandoned(scope_id="c-w1", new_scope_epoch=2, context="batch=co-1/c"),),  # type: ignore[arg-type]
-    )
+    driver, _actions = _start_unmerged_batch(tmp_path)
+    decide(driver, (_abandoned("c"),))  # type: ignore[arg-type]
     assert _op_phase(driver) == "abandoning"  # e 尚未落账
     # e 被他者回滚推进（代次 5、映射已清）：其切片跳过且为最后一片
     driver.state.reset_rollback("e", 5)
     driver.state.clear_node_workspace("e")
-    actions = decide(
-        driver,
-        (ScopeAbandoned(scope_id="e-w1", new_scope_epoch=2, context="batch=co-1/e"),),  # type: ignore[arg-type]
-    )
+    actions = decide(driver, (_abandoned("e"),))  # type: ignore[arg-type]
     assert pick(actions, RestoreCommitted)
     assert _op_phase(driver) == "rebuilding"
 
 
 def test_stale_lineage_plan_falls_cleanup_invalidation_then_fails(tmp_path: Path) -> None:
     """回退回执命中过期计划：按实际失效清单以新鲜代收尾落账后操作置败。"""
-    driver = _independent_running_driver(tmp_path, ("a", "b"))
-    _drive_passed(driver, "a")
-    driver.handle_op(
-        "rollback_nodes",
-        {
-            "targets": [{"node_id": "a", "expected_epoch": 1}],
-            "client_op_id": "co-1",
-            "expected_root_epoch": 1,
-        },
-    )
-    decide(driver)  # 发回退
+    driver, _actions = _start_passed_a_batch(tmp_path, ("a",))
     driver.state.reset_rollback("a", 4)  # 他者回滚先推进目标代次（计划过期）
     decide(driver, (_retracted_note((("a-w1", 2),)),))
     op = _op_view(driver)
@@ -679,18 +593,7 @@ def test_stale_lineage_plan_falls_cleanup_invalidation_then_fails(tmp_path: Path
 
 def test_late_abandon_receipt_after_failure_still_falls_slice(tmp_path: Path) -> None:
     """迟到成功回执在操作已置败后仍照常落账（终态只门控新动作与重建判定）。"""
-    driver = _independent_running_driver(tmp_path, ("c", "e"))
-    driver.handle_op(
-        "rollback_nodes",
-        {
-            "targets": [
-                {"node_id": "c", "expected_epoch": 1},
-                {"node_id": "e", "expected_epoch": 1},
-            ],
-            "client_op_id": "co-1",
-        },
-    )
-    actions = decide(driver)
+    driver, actions = _start_unmerged_batch(tmp_path)
     abandons = {ab.scope_id: ab for ab in pick(actions, AbandonScope)}
     # c 的废弃动作逻辑失败：操作置败留因（失败目标原状、不回撤已落账切片）
     decide(
@@ -708,10 +611,7 @@ def test_late_abandon_receipt_after_failure_still_falls_slice(tmp_path: Path) ->
     assert op["phase"] == "failed"
     assert "c" in (op["error"] or "")
     # e 的成功回执迟到到达：切片照常落账（回执即落账不因操作终态止步）
-    decide(
-        driver,
-        (ScopeAbandoned(scope_id="e-w1", new_scope_epoch=2, context="batch=co-1/e"),),  # type: ignore[arg-type]
-    )
+    decide(driver, (_abandoned("e"),))  # type: ignore[arg-type]
     assert driver.state.gen("e") == 1
     assert driver.state.status("e") == "running"  # 已重排新 attempt（等待建区）
     assert driver.state.node_workspace("e") is None
@@ -720,9 +620,8 @@ def test_late_abandon_receipt_after_failure_still_falls_slice(tmp_path: Path) ->
     assert _op_phase(driver) == "failed"
 
 
-def test_batch_generator_targets_share_parent_gen_once(tmp_path: Path) -> None:
-    """同一 generator 下双子图目标：父 generator 只进一次 reset 集、立即置回
-    passed、其子图不废弃、回滚边只记一条、各子图目标各记自身回滚边。"""
+def _generator_with_two_children_driver(tmp_path: Path) -> GraphDriver:
+    """gen 已编排双子图 s1/s2、两子节点运行中的驱动。"""
     driver = build_driver(
         tmp_path,
         [
@@ -756,29 +655,21 @@ def test_batch_generator_targets_share_parent_gen_once(tmp_path: Path) -> None:
     decide(driver, (_prepared("gen:s1"), _prepared("gen:s2")))  # type: ignore[arg-type]
     assert driver.state.status("gen:s1") == "running"
     assert driver.state.status("gen:s2") == "running"
+    return driver
 
-    driver.handle_op(
-        "rollback_nodes",
-        {
-            "targets": [
-                {"node_id": "gen:s1", "expected_epoch": 1},
-                {"node_id": "gen:s2", "expected_epoch": 1},
-            ],
-            "client_op_id": "co-1",
-        },
-    )
+
+def test_batch_generator_targets_share_parent_gen_once(tmp_path: Path) -> None:
+    """同一 generator 下双子图目标：父 generator 只进一次 reset 集、立即置回
+    passed、其子图不废弃、回滚边只记一条、各子图目标各记自身回滚边。
+    """
+    driver = _generator_with_two_children_driver(tmp_path)
+    driver.handle_op("rollback_nodes", _batch_args(("gen:s1", "gen:s2")))
     actions = decide(driver)
     abandons = pick(actions, AbandonScope)
     assert {ab.scope_id for ab in abandons} == {"gen:s1-w1", "gen:s2-w1"}
 
-    decide(
-        driver,
-        (ScopeAbandoned(scope_id="gen:s1-w1", new_scope_epoch=2, context="batch=co-1/gen:s1"),),  # type: ignore[arg-type]
-    )
-    decide(
-        driver,
-        (ScopeAbandoned(scope_id="gen:s2-w1", new_scope_epoch=2, context="batch=co-1/gen:s2"),),  # type: ignore[arg-type]
-    )
+    decide(driver, (_abandoned("gen:s1"),))  # type: ignore[arg-type]
+    decide(driver, (_abandoned("gen:s2"),))  # type: ignore[arg-type]
     # 父 generator 只进一次 reset 集、立即置回 passed、子图不废弃
     assert driver.state.status("gen") == "passed"
     assert driver.state.gen("gen") == 1
@@ -798,20 +689,7 @@ def test_batch_generator_targets_share_parent_gen_once(tmp_path: Path) -> None:
 
 def test_recovery_demotes_phases_and_resends_stable_action_ids(tmp_path: Path) -> None:
     """崩溃恢复：回退中/废弃中退登记态重发，链内动作号稳定、已落账不重落。"""
-    driver = _independent_running_driver(tmp_path, ("a", "b"))
-    _drive_passed(driver, "a")
-    driver.handle_op(
-        "rollback_nodes",
-        {
-            "targets": [
-                {"node_id": "a", "expected_epoch": 1},
-                {"node_id": "b", "expected_epoch": 1},
-            ],
-            "client_op_id": "co-1",
-            "expected_root_epoch": 1,
-        },
-    )
-    actions = decide(driver)
+    driver, actions = _start_passed_a_batch(tmp_path, ("a", "b"))
     retract_op_id = pick(actions, RetractIntegrationLine)[0].client_op_id
 
     # 回退中崩溃：退登记态重发命中同一动作号（核心幂等缓存作后备）
@@ -833,10 +711,7 @@ def test_recovery_demotes_phases_and_resends_stable_action_ids(tmp_path: Path) -
     # 已落账的谱系失效不重发回退动作
     assert not pick(actions, RetractIntegrationLine)
 
-    decide(
-        driver,
-        (ScopeAbandoned(scope_id="b-w1", new_scope_epoch=2, context="batch=co-1/b"),),  # type: ignore[arg-type]
-    )
+    decide(driver, (_abandoned("b"),))  # type: ignore[arg-type]
     assert _op_phase(driver) == "rebuilding"
     decide(driver, (_prepared("a", seq=2), _prepared("b", seq=2)))  # type: ignore[arg-type]
     assert _op_phase(driver) == "succeeded"
@@ -844,23 +719,11 @@ def test_recovery_demotes_phases_and_resends_stable_action_ids(tmp_path: Path) -
 
 def test_rebuilding_terminal_state_completes_without_workspace(tmp_path: Path) -> None:
     """终态化收尾：目标被编排终态化（skipped/failed）而无新工作区时操作不悬挂，
-    终态化目标记入操作记录（与工作区就绪路径可区分）。"""
-    driver = _independent_running_driver(
-        tmp_path, ("c",), extra_nodes=[_bash_node("down", depends_on=["c"])]
+    终态化目标记入操作记录（与工作区就绪路径可区分）。
+    """
+    driver = _rebuilding_single_c_driver(
+        tmp_path, extra_nodes=[_bash_node("down", depends_on=["c"])]
     )
-    driver.handle_op(
-        "rollback_nodes",
-        {
-            "targets": [{"node_id": "c", "expected_epoch": 1}],
-            "client_op_id": "co-1",
-        },
-    )
-    decide(driver)
-    decide(
-        driver,
-        (ScopeAbandoned(scope_id="c-w1", new_scope_epoch=2, context="batch=co-1/c"),),  # type: ignore[arg-type]
-    )
-    assert _op_phase(driver) == "rebuilding"
     # 目标被失败传播置 skipped（无新工作区）：按终态收尾
     driver.state.set_node_status("c", "skipped")
     decide(driver)
@@ -871,17 +734,7 @@ def test_rebuilding_terminal_state_completes_without_workspace(tmp_path: Path) -
 
 def test_retract_action_failure_fails_operation_zero_change(tmp_path: Path) -> None:
     """回退动作失败（按链内动作号核对）：操作置败，谱系失效不落账。"""
-    driver = _independent_running_driver(tmp_path, ("a", "b"))
-    _drive_passed(driver, "a")
-    driver.handle_op(
-        "rollback_nodes",
-        {
-            "targets": [{"node_id": "a", "expected_epoch": 1}],
-            "client_op_id": "co-1",
-            "expected_root_epoch": 1,
-        },
-    )
-    actions = decide(driver)
+    driver, actions = _start_passed_a_batch(tmp_path, ("a",))
     retract_op_id = pick(actions, RetractIntegrationLine)[0].client_op_id
     decide(
         driver,
@@ -907,20 +760,7 @@ def test_operations_persist_through_snapshot_roundtrip(tmp_path: Path) -> None:
     """批量操作账随驱动快照持久化，恢复后切片完成态与链内动作号可查。"""
     from workflow_controller.plugins.graph.driver.state import GraphState
 
-    driver = _independent_running_driver(tmp_path, ("a", "b"))
-    _drive_passed(driver, "a")
-    driver.handle_op(
-        "rollback_nodes",
-        {
-            "targets": [
-                {"node_id": "a", "expected_epoch": 1},
-                {"node_id": "b", "expected_epoch": 1},
-            ],
-            "client_op_id": "co-1",
-            "expected_root_epoch": 1,
-        },
-    )
-    decide(driver)
+    driver, _actions = _start_passed_a_batch(tmp_path, ("a", "b"))
     decide(driver, (_retracted_note((("a-w1", 2),)),))
     blob = driver.snapshot()
     record = blob["state"]["operations"]["co-1"]
@@ -935,19 +775,7 @@ def test_operations_persist_through_snapshot_roundtrip(tmp_path: Path) -> None:
 
 def test_rebuild_prepare_failure_fails_operation(tmp_path: Path) -> None:
     """重建期建区失败（按目标核对）：操作置失败（重建未完成）。"""
-    driver = _independent_running_driver(tmp_path, ("c",))
-    driver.handle_op(
-        "rollback_nodes",
-        {
-            "targets": [{"node_id": "c", "expected_epoch": 1}],
-            "client_op_id": "co-1",
-        },
-    )
-    decide(driver)
-    decide(
-        driver,
-        (ScopeAbandoned(scope_id="c-w1", new_scope_epoch=2, context="batch=co-1/c"),),  # type: ignore[arg-type]
-    )
+    driver = _rebuilding_single_c_driver(tmp_path)
     decide(
         driver,
         (

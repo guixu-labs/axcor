@@ -137,13 +137,192 @@ async def _rebuild_ready(api: RunAPI, run_id: str, operation_id: str) -> bool:
 async def _running_events(api: RunAPI, run_id: str, node_id: str) -> list[dict[str, Any]]:
     """节点 running 事件的数据（按落面顺序，每次尝试一条）。"""
     rows = (await api.fetch_events(run_id))[0]
-    return [
-        row["data"]
-        for row in rows
-        if row["event_type"] == "node_history"
-        and row["data"].get("node_id") == node_id
-        and row["data"].get("status") == "running"
-    ]
+    events: list[dict[str, Any]] = []
+    for row in rows:
+        is_target = row["event_type"] == "node_history" and row["data"].get("node_id") == node_id
+        if is_target and row["data"].get("status") == "running":
+            events.append(row["data"])
+    return events
+
+
+async def _pause_export_and_snapshot(
+    api: RunAPI, env: GraphRunPlaneEnv, run_id: str
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """暂停、导出证据并采集回滚前作用域与 scope_start 检查点基准。"""
+    await env.coord.pause_run(run_id)
+    run = await env.store.get(run_id)
+    assert run.status == "paused"
+    await _wait_until(lambda: _inflight_stopped(api, run_id), 15.0, "暂停后运行中的进程未停止")
+
+    exported = await api.export_run(run_id)
+    assert exported["ok"] is True
+    assert (Path(exported["path"]) / "workflow.json").is_file()
+    assert exported["members"] >= 3
+
+    by_owner = {row["owner_ref"]: row for row in await api.list_run_scopes(run_id)}
+    target_scope = by_owner["target"]
+    checkpoints = await api.list_run_checkpoints(run_id, scope_id=target_scope["scope_id"])
+    scope_start = next(row for row in checkpoints if row["trigger"] == "scope_start")
+    assert len(scope_start["workspace_commit"]) == 40  # 真实 git 提交
+    return target_scope, by_owner["upstream"], scope_start
+
+
+async def _reload_fixed_workflow(
+    api: RunAPI, env: GraphRunPlaneEnv, run_id: str, yaml_path: Path
+) -> None:
+    """模拟修复应用：原地改写工作流并重载定义（Run 不换、暂停态与节点状态保留）。"""
+    # 重载命令带短眠：rsi-repair-2 请求须在目标再度通过前发出，未合并链的拒绝面才确定
+    _write_loop_workflow(
+        yaml_path, "sleep 2 && echo fixed > target.txt && cat upstream.txt >> target.txt"
+    )
+    reloaded = await api.reload_run_definition(run_id)
+    assert reloaded["reloaded"] is True
+    run = await env.store.get(run_id)
+    assert run.run_id == run_id and run.status == "paused"
+    assert "fixed" in env.driver_of(run_id).dag.get_node("target")["command"]
+    assert env.node_info(run_id, "upstream")["status"] == "passed"
+    assert any(
+        row["event_type"] == "definition_reloaded" for row in (await api.fetch_events(run_id))[0]
+    )
+
+
+async def _rollback_while_paused_and_resume(
+    api: RunAPI,
+    env: GraphRunPlaneEnv,
+    run_id: str,
+    target_scope: dict[str, Any],
+    scope_start: dict[str, Any],
+) -> None:
+    """暂停期发起异步回滚、核对回执与暂停态不变，随后 resume 并验幂等重放与旧作用域拒绝。"""
+    old_workspace = Path(target_scope["workspace_path"] or "")
+    op = await api.request_run_rollback(
+        run_id,
+        node_id="target",
+        client_op_id="rsi-repair-1",
+        expected_epoch=target_scope["scope_epoch"],
+        checkpoint_id=scope_start["checkpoint_id"],
+        reason="修复后按新定义重建",
+    )
+    assert op["operation_id"] == "rsi-repair-1" and op["phase"] == "pending"
+    final_op = await _wait_operation_succeeded(api, run_id, "rsi-repair-1")
+    assert final_op["new_gen"] == 1
+    assert final_op["reset"] == sorted({"target", "downstream"})
+    assert final_op["restored"] == {"target": {"mode": "rebuild_on_head", "to": None}}
+    assert final_op["rebuild"] == "deferred" and final_op["discarded"] == {}
+    # 回滚全程 Run 保持暂停、目标不出生
+    assert (await env.store.get(run_id)).status == "paused"
+    assert env.driver_of(run_id).state.snapshot()["status"] == "paused"
+    assert not old_workspace.exists()
+    assert env.node_info(run_id, "target")["status"] == "pending"
+    assert env.node_info(run_id, "target")["gen"] == 1
+    await env.coord.resume_run(run_id)
+    await _wait_until(
+        lambda: _rebuild_ready(api, run_id, "rsi-repair-1"), 15.0, "新工作区就绪后未回写回执"
+    )
+
+
+async def _assert_replay_and_old_scope_rejected(
+    api: RunAPI,
+    run_id: str,
+    target_scope: dict[str, Any],
+    scope_start: dict[str, Any],
+) -> None:
+    """核对同键幂等重放与旧作用域新请求拒绝。"""
+    replay = await api.request_run_rollback(
+        run_id,
+        node_id="target",
+        client_op_id="rsi-repair-1",
+        expected_epoch=target_scope["scope_epoch"],
+        checkpoint_id=scope_start["checkpoint_id"],
+    )
+    assert replay["operation_id"] == "rsi-repair-1" and replay["phase"] == "succeeded"
+    with pytest.raises(ValueError, match="作用域不符"):
+        await api.request_run_rollback(
+            run_id,
+            node_id="target",
+            client_op_id="rsi-repair-2",
+            expected_epoch=target_scope["scope_epoch"],
+            scope_id=target_scope["scope_id"],
+        )
+
+
+async def _assert_scope_records(
+    api: RunAPI,
+    env: GraphRunPlaneEnv,
+    run_id: str,
+    target_scope: dict[str, Any],
+    upstream_before: dict[str, Any],
+) -> None:
+    """核对旧作用域废弃换代、失效集外零变化、新工作区基线与私有仓在场。"""
+    scopes_now = {row["scope_id"]: row for row in await api.list_run_scopes(run_id)}
+    old = scopes_now[target_scope["scope_id"]]
+    assert old["state"] == "discarded" and old["scope_epoch"] == target_scope["scope_epoch"] + 1
+    assert scopes_now[f"{run_id}-root"]["scope_epoch"] == 1  # 未合并回滚不动集成线
+    upstream_now = scopes_now[upstream_before["scope_id"]]
+    for key in (
+        "scope_epoch",
+        "root_epoch",
+        "state",
+        "scope_base_commit",
+        "integration_base_commit",
+    ):
+        assert upstream_now[key] == upstream_before[key]
+    assert not Path(target_scope["workspace_path"] or "").exists()  # 旧工作区已随废弃移除
+    new_target = next(
+        row
+        for row in scopes_now.values()
+        if row["owner_ref"] == "target" and row["state"] == "active"
+    )
+    assert new_target["scope_id"] != target_scope["scope_id"]
+    # redo on latest：新工作区含上游已集成产物（目标验收据此通过）
+    assert (Path(env.node_info(run_id, "target")["workspace_path"]) / "upstream.txt").is_file()
+    new_start = next(
+        row
+        for row in await api.list_run_checkpoints(run_id, scope_id=new_target["scope_id"])
+        if row["trigger"] == "scope_start"
+    )
+    assert new_start["orchestration_state_ref"].startswith("driver-snapshot:")
+    assert (env.tmp / "wd" / ".workflow-controller" / "scopes" / run_id / "repo.git").is_dir()
+
+
+async def _assert_repass_rejection_and_completion(
+    api: RunAPI,
+    env: GraphRunPlaneEnv,
+    run_id: str,
+    target_scope: dict[str, Any],
+    scope_start: dict[str, Any],
+    first_running: dict[str, Any],
+) -> None:
+    """目标再度通过后拒绝旧检查点回滚，随后下游完成且根检出与操作回执全部齐备。"""
+
+    async def _target_repassed() -> bool:
+        return env.node_info(run_id, "target")["status"] == "passed"
+
+    await _wait_until(_target_repassed, 15.0, "target 未再度通过")
+    with pytest.raises(ValueError, match="scope_start 检查点"):
+        await api.request_run_rollback(
+            run_id,
+            node_id="target",
+            client_op_id="rsi-repair-3",
+            expected_epoch=target_scope["scope_epoch"],
+            scope_id=target_scope["scope_id"],
+            checkpoint_id=scope_start["checkpoint_id"],
+        )
+    run = await await_run_status(env, run_id, {"completed"}, timeout_s=30.0)
+    assert run.status == "completed" and env.node_info(run_id, "target")["gen"] == 1
+    for node_id in ("upstream", "target", "downstream"):
+        assert env.node_info(run_id, node_id)["status"] == "passed"
+    running = await _running_events(api, run_id, "target")
+    assert len(running) == 2 and running[1]["gen"] == 1
+    assert running[1]["checkpoint"]["ref"] != first_running["checkpoint"]["ref"]
+    blob = await env.coord.load_driver_snapshot(run_id)
+    record = blob["state"]["operations"]["rsi-repair-1"]
+    assert record["phase"] == "succeeded" and record["new_gen"] == 1
+    assert record["rebuild"] == "ready" and len(record["restored"]["target"]["to"]) == 40
+    work_root = env.tmp / "wd"
+    assert (work_root / "upstream.txt").read_text(encoding="utf-8") == "one\n"
+    assert (work_root / "target.txt").read_text(encoding="utf-8") == "fixed\none\n"
+    assert (work_root / "downstream-proof.txt").read_text(encoding="utf-8") == "fixed\none\n"
 
 
 async def test_rsi_repair_loop_pause_to_rollback_to_completion(tmp_path: Path) -> None:
@@ -158,172 +337,55 @@ async def test_rsi_repair_loop_pause_to_rollback_to_completion(tmp_path: Path) -
         15.0,
         "target 未在限期内进入首轮执行",
     )
-    # 运行中事件携带本次尝试的 scope_start 检查点引用（外部控制方据此定位
-    # 「尝试开始前」的现场，引用可直接作回滚请求的 checkpoint_id）
+    # 运行中事件携带本次尝试的 scope_start 检查点引用（可直接作回滚请求的 checkpoint_id）
     first_running = (await _running_events(api, run_id, "target"))[0]
-    assert first_running["attempt"] == 1
-    assert first_running["checkpoint"]["kind"] == "git"
+    assert first_running["attempt"] == 1 and first_running["checkpoint"]["kind"] == "git"
     assert first_running["checkpoint"]["ref"].endswith(":scope_start:e1")
-    assert len(first_running["checkpoint"]["commit"]) == 40  # 私有仓里的文件态提交
+    assert len(first_running["checkpoint"]["commit"]) == 40
 
-    # a. 暂停：run 状态 paused、进行中的执行停止（杀进程负值退码事件先于图暂停落面）
-    await env.coord.pause_run(run_id)
-    run = await env.store.get(run_id)
-    assert run.status == "paused"
-    await _wait_until(lambda: _inflight_stopped(api, run_id), 15.0, "暂停后运行中的进程未停止")
-
-    # b. 导出证据：本轮运行档案（bundle 落 run 根 export/）
-    exported = await api.export_run(run_id)
-    assert exported["ok"] is True
-    assert (Path(exported["path"]) / "workflow.json").is_file()
-    assert exported["members"] >= 3
-
-    # 回滚前快照：作用域记录与目标检查点（失效集外零变化比对基准）
-    scopes_before = {row["scope_id"]: row for row in await api.list_run_scopes(run_id)}
-    by_owner = {row["owner_ref"]: row for row in scopes_before.values()}
-    target_scope = by_owner["target"]
-    upstream_before = by_owner["upstream"]
-    old_workspace = Path(target_scope["workspace_path"] or "")
-    target_checkpoints = await api.list_run_checkpoints(run_id, scope_id=target_scope["scope_id"])
-    scope_start = next(row for row in target_checkpoints if row["trigger"] == "scope_start")
-    assert len(scope_start["workspace_commit"]) == 40  # 真实 git 提交
-
-    # c. 模拟修复应用：patch 工作流源文件 → 原地重载定义（Run 不换）
-    # 重载命令带短眠：rsi-repair-2 请求须在目标再度通过前发出，未合并链的拒绝面才确定
-    _write_loop_workflow(
-        yaml_path, "sleep 2 && echo fixed > target.txt && cat upstream.txt >> target.txt"
-    )
-    reloaded = await api.reload_run_definition(run_id)
-    assert reloaded["reloaded"] is True
-    run = await env.store.get(run_id)
-    assert run.run_id == run_id  # 同一 Run 继续，不新建
-    assert run.status == "paused"  # 换装不改暂停态
-    assert "fixed" in env.driver_of(run_id).dag.get_node("target")["command"]
-    assert env.node_info(run_id, "upstream")["status"] == "passed"  # 节点状态保留
-    assert any(
-        row["event_type"] == "definition_reloaded" for row in (await api.fetch_events(run_id))[0]
+    target_scope, upstream_before, scope_start = await _pause_export_and_snapshot(api, env, run_id)
+    await _reload_fixed_workflow(api, env, run_id, yaml_path)
+    await _rollback_while_paused_and_resume(api, env, run_id, target_scope, scope_start)
+    await _assert_replay_and_old_scope_rejected(api, run_id, target_scope, scope_start)
+    await _assert_scope_records(api, env, run_id, target_scope, upstream_before)
+    await _assert_repass_rejection_and_completion(
+        api, env, run_id, target_scope, scope_start, first_running
     )
 
-    # d. 异步回滚：请求（目标 scope_start 检查点）→ 暂停期轮询至完成 → 核对回执 → resume
-    op = await api.request_run_rollback(
-        run_id,
-        node_id="target",
-        client_op_id="rsi-repair-1",
-        expected_epoch=target_scope["scope_epoch"],
-        checkpoint_id=scope_start["checkpoint_id"],
-        reason="修复后按新定义重建",
-    )
-    assert op["operation_id"] == "rsi-repair-1"
-    assert op["phase"] == "pending"
-    final_op = await _wait_operation_succeeded(api, run_id, "rsi-repair-1")
-    # 回执核对：实际重置集 = 请求集、还原方式与完成形态（暂停态以落账完成结束）
-    assert final_op["new_gen"] == 1
-    assert final_op["reset"] == sorted({"target", "downstream"})  # 请求 target，DAG 后代随动
-    assert final_op["restored"] == {"target": {"mode": "rebuild_on_head", "to": None}}
-    assert final_op["rebuild"] == "deferred"
-    assert final_op["discarded"] == {}
-    # 回滚全程 Run 保持暂停、目标不出生：先 resume 再等回滚会让 Run 带旧现场运行
-    run = await env.store.get(run_id)
-    assert run.status == "paused"
-    assert env.driver_of(run_id).state.snapshot()["status"] == "paused"
-    assert not old_workspace.exists()
-    assert env.node_info(run_id, "target")["status"] == "pending"
-    assert env.node_info(run_id, "target")["gen"] == 1
-    await env.coord.resume_run(run_id)
-    await _wait_until(
-        lambda: _rebuild_ready(api, run_id, "rsi-repair-1"), 15.0, "新工作区就绪后未回写回执"
-    )
 
-    # 幂等重放：同 client_op_id 返回原结果；旧作用域的新请求被拒
-    replay = await api.request_run_rollback(
-        run_id,
-        node_id="target",
-        client_op_id="rsi-repair-1",
-        expected_epoch=target_scope["scope_epoch"],
-        checkpoint_id=scope_start["checkpoint_id"],
-    )
-    assert replay["operation_id"] == "rsi-repair-1"
-    assert replay["phase"] == "succeeded"
-    with pytest.raises(ValueError, match="作用域不符"):
-        await api.request_run_rollback(
-            run_id,
-            node_id="target",
-            client_op_id="rsi-repair-2",
-            expected_epoch=target_scope["scope_epoch"],
-            scope_id=target_scope["scope_id"],
+def _write_reload_dependent_workflow(path: Path, *, with_new_dependent: bool) -> None:
+    """写换图依赖场景工作流：p + 保活 keeper，可选追加依赖 p 的新节点 n。"""
+    nodes: list[dict[str, Any]] = [
+        {
+            "id": "p",
+            "task_type": "bash",
+            "command": "echo one > p.txt",
+            "acceptance": {"enabled": True, "type": "script", "script": "true"},
+        },
+        {"id": "keeper", "task_type": "bash", "command": "sleep 300", "depends_on": ["p"]},
+    ]
+    if with_new_dependent:
+        nodes.append(
+            {
+                "id": "n",
+                "task_type": "bash",
+                "command": "cat p.txt > n.txt",
+                "depends_on": ["p"],
+                "acceptance": {"enabled": True, "type": "script", "script": "grep -q one n.txt"},
+            }
         )
-
-    # 记录断言：旧作用域废弃换代、失效集外零变化、私有仓全程在场
-    scopes_now = {row["scope_id"]: row for row in await api.list_run_scopes(run_id)}
-    old = scopes_now[target_scope["scope_id"]]
-    assert old["state"] == "discarded"
-    assert old["scope_epoch"] == target_scope["scope_epoch"] + 1  # scope epoch+1
-    assert scopes_now[f"{run_id}-root"]["scope_epoch"] == 1  # 未合并回滚不动集成线
-    upstream_now = scopes_now[upstream_before["scope_id"]]
-    for key in (
-        "scope_epoch",
-        "root_epoch",
-        "state",
-        "scope_base_commit",
-        "integration_base_commit",
-    ):
-        assert upstream_now[key] == upstream_before[key]
-    assert not old_workspace.exists()  # 旧工作区已随废弃移除
-    new_target = next(
-        row
-        for row in scopes_now.values()
-        if row["owner_ref"] == "target" and row["state"] == "active"
+    path.write_text(
+        yaml.safe_dump(
+            {
+                "workflow": "reload-dependent",
+                "max_parallel": 2,
+                "work_dir": ".",
+                "traceback": {"enabled": True},
+                "nodes": nodes,
+            }
+        ),
+        encoding="utf-8",
     )
-    assert new_target["scope_id"] != target_scope["scope_id"]
-    # redo on latest：新工作区含上游已集成产物（目标验收据此通过）
-    new_workspace = Path(env.node_info(run_id, "target")["workspace_path"])
-    assert (new_workspace / "upstream.txt").is_file()
-    new_start = next(
-        row
-        for row in await api.list_run_checkpoints(run_id, scope_id=new_target["scope_id"])
-        if row["trigger"] == "scope_start"
-    )
-    assert new_start["orchestration_state_ref"].startswith("driver-snapshot:")
-    work_root = env.tmp / "wd"
-    assert (work_root / ".workflow-controller" / "scopes" / run_id / "repo.git").is_dir()
-
-    # 目标重跑再度通过后走已合并链受理：携带旧作用域检查点的新请求被拒
-    # （旧检查点对不上当前作用域；须在整图完成前请求，run 终态后无运行时）
-    async def _target_repassed() -> bool:
-        return env.node_info(run_id, "target")["status"] == "passed"
-
-    await _wait_until(_target_repassed, 15.0, "target 未再度通过")
-    with pytest.raises(ValueError, match="scope_start 检查点"):
-        await api.request_run_rollback(
-            run_id,
-            node_id="target",
-            client_op_id="rsi-repair-3",
-            expected_epoch=target_scope["scope_epoch"],
-            scope_id=target_scope["scope_id"],
-            checkpoint_id=scope_start["checkpoint_id"],
-        )
-
-    # e. 下游继续 → 整图完成：根检出（集成线物化）三节点产物齐备
-    run = await await_run_status(env, run_id, {"completed"}, timeout_s=30.0)
-    assert run.status == "completed"
-    assert env.node_info(run_id, "target")["gen"] == 1
-    for node_id in ("upstream", "target", "downstream"):
-        assert env.node_info(run_id, node_id)["status"] == "passed"
-    # 新代重跑的 running 事件携带新作用域的检查点引用（换代后引用不同），
-    # 且工作区就绪后回执回写 ready 与重建基线
-    running = await _running_events(api, run_id, "target")
-    assert len(running) == 2
-    assert running[1]["gen"] == 1
-    assert running[1]["checkpoint"]["ref"] != first_running["checkpoint"]["ref"]
-    blob = await env.coord.load_driver_snapshot(run_id)
-    record = blob["state"]["operations"]["rsi-repair-1"]
-    assert record["phase"] == "succeeded"
-    assert record["new_gen"] == 1
-    assert record["rebuild"] == "ready"  # 工作区就绪后回写
-    assert len(record["restored"]["target"]["to"]) == 40  # 新工作区的建区集成基线
-    assert (work_root / "upstream.txt").read_text(encoding="utf-8") == "one\n"
-    assert (work_root / "target.txt").read_text(encoding="utf-8") == "fixed\none\n"
-    assert (work_root / "downstream-proof.txt").read_text(encoding="utf-8") == "fixed\none\n"
 
 
 async def test_reloaded_dependent_waits_for_rollback_accounting(tmp_path: Path) -> None:
@@ -334,53 +396,14 @@ async def test_reloaded_dependent_waits_for_rollback_accounting(tmp_path: Path) 
     """
     env = GraphRunPlaneEnv(tmp_path)
     yaml_path = env.tmp / "wf-reload-dependent.yaml"
-    p_node = {
-        "id": "p",
-        "task_type": "bash",
-        "command": "echo one > p.txt",
-        "acceptance": {"enabled": True, "type": "script", "script": "true"},
-    }
-    keeper = {
-        "id": "keeper",
-        "task_type": "bash",
-        "command": "sleep 300",
-        "depends_on": ["p"],
-    }
-
-    def _write(nodes: list[dict]) -> None:
-        yaml_path.write_text(
-            yaml.safe_dump(
-                {
-                    "workflow": "reload-dependent",
-                    "max_parallel": 2,
-                    "work_dir": ".",
-                    "traceback": {"enabled": True},
-                    "nodes": nodes,
-                }
-            ),
-            encoding="utf-8",
-        )
-
-    _write([p_node, keeper])
+    _write_reload_dependent_workflow(yaml_path, with_new_dependent=False)
     api = RunAPI(env.coord, RunEventsCursor(env.so.event_router.default_store))
     run_id = await env.start_graph_run(yaml_path=yaml_path)
     await _wait_until(lambda: _p_integrated(env, run_id), 30.0, "p 未在限期内集成通过")
     await env.coord.pause_run(run_id)
 
     # 换图：新增依赖 p 的节点 n（产物自证：n.txt 必须含 p 的产出）
-    _write(
-        [
-            p_node,
-            keeper,
-            {
-                "id": "n",
-                "task_type": "bash",
-                "command": "cat p.txt > n.txt",
-                "depends_on": ["p"],
-                "acceptance": {"enabled": True, "type": "script", "script": "grep -q one n.txt"},
-            },
-        ]
-    )
+    _write_reload_dependent_workflow(yaml_path, with_new_dependent=True)
     assert (await api.reload_run_definition(run_id))["added_nodes"] == ["n"]
     assert (await env.store.get(run_id)).status == "paused"
 

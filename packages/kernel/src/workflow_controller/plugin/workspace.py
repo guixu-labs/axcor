@@ -22,15 +22,6 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from enum import StrEnum
-from typing import TYPE_CHECKING
-
-from workflow_controller.plugin.run_driver import RunAction, RunNotification
-
-if TYPE_CHECKING:
-    from collections.abc import Mapping
-
 __all__ = [
     "AbandonScope",
     "CommitScopeTerminal",
@@ -50,6 +41,15 @@ __all__ = [
     "WorkspaceScopeKind",
     "WorkspaceTreeConfig",
 ]
+
+from dataclasses import dataclass, field
+from enum import StrEnum
+from typing import TYPE_CHECKING
+
+from workflow_controller.plugin.run_driver import RunAction, RunNotification
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
 
 
 class WorkspaceScopeKind(StrEnum):

@@ -22,6 +22,14 @@
 
 from __future__ import annotations
 
+__all__ = [
+    "WorkspaceTreeRuntime",
+    "load_tree_config",
+    "load_tree_config_from_dir",
+    "persist_tree_config",
+    "tree_manifest_of",
+]
+
 import json
 import logging
 from datetime import UTC, datetime
@@ -58,14 +66,6 @@ from workflow_controller.plugin.workspace import RebuildScriptDecl, WorkspaceTre
 if TYPE_CHECKING:
     from workflow_controller.core.checkpoints import CheckpointStore
     from workflow_controller.core.workspace.manager import BackgroundDrainHook
-
-__all__ = [
-    "WorkspaceTreeRuntime",
-    "load_tree_config",
-    "load_tree_config_from_dir",
-    "persist_tree_config",
-    "tree_manifest_of",
-]
 
 logger = logging.getLogger(__name__)
 

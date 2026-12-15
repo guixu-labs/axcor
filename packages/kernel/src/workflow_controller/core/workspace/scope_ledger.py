@@ -28,8 +28,8 @@ from __future__ import annotations
 __all__ = ["SCOPES_DDL", "ScopeLedgerStore"]
 
 import asyncio
-import sqlite3
 import threading
+from dataclasses import fields
 from typing import TYPE_CHECKING
 
 from workflow_controller.core.workspace.scope_tree import (
@@ -38,8 +38,10 @@ from workflow_controller.core.workspace.scope_tree import (
     ScopeRecord,
     ScopeState,
 )
+from workflow_controller.support.sqlite import open_sqlite_connection
 
 if TYPE_CHECKING:
+    import sqlite3
     from collections.abc import Sequence
     from pathlib import Path
 
@@ -64,26 +66,12 @@ SCOPES_DDL = """
     )
 """
 
-# 行与记录行一一对应的列（根作用域标识与建区序号由存储维护，不占记录行字段）
 # 建区序号：树内最大值加一；首次落表时写入，同键覆盖时不变
 _NEXT_SEQ_SQL = (
     "(SELECT COALESCE(MAX(seq), 0) + 1 FROM scopes WHERE root_scope_id = :root_scope_id)"
 )
-_COLUMN_NAMES = (
-    "scope_id",
-    "parent_scope_id",
-    "scope_kind",
-    "workspace_ref",
-    "scope_base_commit",
-    "integration_base_commit",
-    "scope_epoch",
-    "root_epoch",
-    "gate_state",
-    "state",
-    "owner_ref",
-    "abandon_op_id",
-    "created_at",
-)
+# 行与记录行一一对应的列，取自记录行字段（根作用域标识与建区序号由存储维护，不占记录行字段）
+_COLUMN_NAMES = tuple(field.name for field in fields(ScopeRecord))
 _COLUMNS = ", ".join(_COLUMN_NAMES)
 _VALUES = ", ".join([":root_scope_id", *(f":{name}" for name in _COLUMN_NAMES), _NEXT_SEQ_SQL])
 # 同键覆盖时除建区序号外的列全部换成新值；序号只在首次落表时生效
@@ -200,15 +188,7 @@ class ScopeLedgerStore:
     def _connect(self) -> sqlite3.Connection:
         """懒开复用连接；首次访问核对记录表已在库（本模块不建表）。"""
         if self._conn is None:
-            self.db_path.parent.mkdir(parents=True, exist_ok=True)
-            conn = sqlite3.connect(
-                self.db_path,
-                timeout=5.0,
-                isolation_level=None,
-                check_same_thread=False,
-            )
-            conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA busy_timeout=5000")
+            conn = open_sqlite_connection(self.db_path)
             present = conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'scopes'"
             ).fetchone()

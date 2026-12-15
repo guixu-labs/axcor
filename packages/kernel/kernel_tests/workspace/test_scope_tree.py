@@ -93,48 +93,22 @@ async def test_create_scope_validates_tree_shape() -> None:
 
     with pytest.raises(ScopeTreeError):
         await tree.create_root_scope(scope_id="another-root")
-    with pytest.raises(ScopeTreeError):
-        await tree.create_child_scope(
-            scope_id="bad-root",
-            parent_scope_id="node-a",
-            scope_kind=ScopeKind.ROOT,
-            integration_base_commit="commit-node-a",
-        )
-    with pytest.raises(ScopeTreeError):
-        await tree.create_child_scope(
-            scope_id="bad-sub",
-            parent_scope_id="run-root",
-            scope_kind=ScopeKind.SUBAGENT,
-            integration_base_commit="commit-line",
-        )
-    with pytest.raises(ScopeTreeError):
-        await tree.create_child_scope(
-            scope_id="bad-writer",
-            parent_scope_id="node-a",
-            scope_kind=ScopeKind.MAIN_WRITER,
-            integration_base_commit="commit-node-a",
-        )
-    with pytest.raises(ScopeTreeError):
-        await tree.create_child_scope(
-            scope_id="orphan",
-            parent_scope_id="missing",
-            scope_kind=ScopeKind.SUBAGENT,
-            integration_base_commit="commit-node-a",
-        )
-    with pytest.raises(ScopeTreeError):
-        await tree.create_child_scope(
-            scope_id="node-a",
-            parent_scope_id="run-root",
-            scope_kind=ScopeKind.MAIN_WRITER,
-            integration_base_commit="commit-line",
-        )
-    with pytest.raises(ScopeTreeError):
-        await tree.create_child_scope(
-            scope_id="no-base",
-            parent_scope_id="node-a",
-            scope_kind=ScopeKind.SUBAGENT,
-            integration_base_commit="",
-        )
+    invalid_children = [
+        ("bad-root", "node-a", ScopeKind.ROOT, "commit-node-a"),
+        ("bad-sub", "run-root", ScopeKind.SUBAGENT, "commit-line"),
+        ("bad-writer", "node-a", ScopeKind.MAIN_WRITER, "commit-node-a"),
+        ("orphan", "missing", ScopeKind.SUBAGENT, "commit-node-a"),
+        ("node-a", "run-root", ScopeKind.MAIN_WRITER, "commit-line"),
+        ("no-base", "node-a", ScopeKind.SUBAGENT, ""),
+    ]
+    for scope_id, parent_id, scope_kind, base_commit in invalid_children:
+        with pytest.raises(ScopeTreeError):
+            await tree.create_child_scope(
+                scope_id=scope_id,
+                parent_scope_id=parent_id,
+                scope_kind=scope_kind,
+                integration_base_commit=base_commit,
+            )
 
     # 建区中的父作用域尚未活动，不能建子
     preparing = await tree.create_child_scope(

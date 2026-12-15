@@ -165,6 +165,20 @@ def scope_rows(rows: list[dict[str, Any]], node_id: str) -> list[dict[str, Any]]
     return [row for row in rows if pattern.fullmatch(row["scope_id"])]
 
 
+def _expect(condition: object, message: object = None) -> None:
+    """条件不成立时抛出 AssertionError。"""
+    if not condition:
+        if message is None:
+            raise AssertionError
+        raise AssertionError(message)
+
+
+async def _expect_with_describe(condition: object, plane: LivePlane, run_id: str) -> None:
+    """条件不成立时附带 run 现场快照抛出 AssertionError。"""
+    if not condition:
+        raise AssertionError(await plane.describe(run_id))
+
+
 # ── 场景 ────────────────────────────────────────────────────────────────
 
 
@@ -179,19 +193,19 @@ async def executor_with_agent_acceptance(
     run_id = await plane.start_run(yaml_path, "executor-acceptance")
     run = await plane.wait_run_finished(run_id, wait_s)
 
-    assert run.status == "completed", await plane.describe(run_id)
+    await _expect_with_describe(run.status == "completed", plane, run_id)
     nodes = await plane.node_states(run_id)
-    assert nodes["writer"]["status"] == "passed", await plane.describe(run_id)
-    assert (plane.work_dir / "out" / "a.txt").read_text(encoding="utf-8") == "smoke-a\n"
+    await _expect_with_describe(nodes["writer"]["status"] == "passed", plane, run_id)
+    _expect((plane.work_dir / "out" / "a.txt").read_text(encoding="utf-8") == "smoke-a\n")
     await assert_no_fault_events(plane, run_id)
 
     rows = await plane.checkpoints(run_id)
     node_rows = scope_rows(rows, "writer")
-    assert {row["trigger"] for row in node_rows} >= {"scope_start", "terminal"}
+    _expect({row["trigger"] for row in node_rows} >= {"scope_start", "terminal"})
     # 执行会话与验收会话都拿到了原生会话标识：init 帧的标识被驱动捕获并入账
     executor = plane.member(run_id, "node=writer")
     verifier = plane.member(run_id, "node=writer/verify")
-    assert executor["native_session_id"] and verifier["native_session_id"], (executor, verifier)
+    _expect(executor["native_session_id"] and verifier["native_session_id"], (executor, verifier))
     assert_workspaces_released(plane.repository(run_id), node_rows[0]["scope_id"])
     return {
         "scenario": "executor_with_agent_acceptance",
@@ -208,11 +222,11 @@ async def generator_writes_subgraph(
     run_id = await plane.start_run(yaml_path, "generator-subgraph")
     run = await plane.wait_run_finished(run_id, wait_s)
 
-    assert run.status == "completed", await plane.describe(run_id)
+    await _expect_with_describe(run.status == "completed", plane, run_id)
     nodes = await plane.node_states(run_id)
-    assert nodes["gen"]["status"] == "passed", await plane.describe(run_id)
-    assert nodes["gen:s1"]["status"] == "passed", await plane.describe(run_id)
-    assert (plane.work_dir / "sub-out.txt").read_text(encoding="utf-8") == "sub-ok\n"
+    await _expect_with_describe(nodes["gen"]["status"] == "passed", plane, run_id)
+    await _expect_with_describe(nodes["gen:s1"]["status"] == "passed", plane, run_id)
+    _expect((plane.work_dir / "sub-out.txt").read_text(encoding="utf-8") == "sub-ok\n")
     await assert_no_fault_events(plane, run_id)
     return {
         "scenario": "generator_writes_subgraph",
@@ -233,30 +247,30 @@ async def restart_reuses_executor_session(
         await wait_tool_use(crashed, executor["session_id"], "Bash", "time.sleep", member_wait_s)
         archive = await crashed.node_archive(run_id, "worker")
         first_file = Path(archive["workspace_path"]) / "first.txt"
-        assert first_file.read_text(encoding="utf-8") == "first\n", "长眠前第一个文件未落盘"
+        _expect(first_file.read_text(encoding="utf-8") == "first\n", "长眠前第一个文件未落盘")
         await asyncio.sleep(KILL_SETTLE_S)
         still_running = await crashed.api.run.get_run(run_id)
-        assert still_running.finished_at is None, "长眠命令没有阻塞，强杀窗口不存在"
+        _expect(still_running.finished_at is None, "长眠命令没有阻塞，强杀窗口不存在")
         await crashed.abandon_as_killed()
 
     async with live_plane(project_dir) as rebooted:
         run = await rebooted.wait_run_finished(run_id, wait_s)
 
-        assert run.status == "completed", await rebooted.describe(run_id)
+        await _expect_with_describe(run.status == "completed", rebooted, run_id)
         nodes = await rebooted.node_states(run_id)
-        assert nodes["worker"]["status"] == "passed", await rebooted.describe(run_id)
+        await _expect_with_describe(nodes["worker"]["status"] == "passed", rebooted, run_id)
         # 复用崩溃前的执行会话与作用域：经终态提交与集成后 passed
-        assert nodes["worker"]["workflow_controller_session_id"] == executor["session_id"]
-        assert (
+        _expect(nodes["worker"]["workflow_controller_session_id"] == executor["session_id"])
+        _expect(
             rebooted.member(run_id, "node=worker")["native_session_id"]
             == executor["native_session_id"]
         )
-        assert (rebooted.work_dir / "first.txt").read_text(encoding="utf-8") == "first\n"
-        assert (rebooted.work_dir / "second.txt").read_text(encoding="utf-8") == "second\n"
+        _expect((rebooted.work_dir / "first.txt").read_text(encoding="utf-8") == "first\n")
+        _expect((rebooted.work_dir / "second.txt").read_text(encoding="utf-8") == "second\n")
         rows = await rebooted.checkpoints(run_id)
         node_rows = scope_rows(rows, "worker")
-        assert {row["scope_id"] for row in node_rows} == {archive["workspace_scope_id"]}
-        assert {row["trigger"] for row in node_rows} >= {"scope_start", "terminal"}
+        _expect({row["scope_id"] for row in node_rows} == {archive["workspace_scope_id"]})
+        _expect({row["trigger"] for row in node_rows} >= {"scope_start", "terminal"})
         assert_workspaces_released(rebooted.repository(run_id), archive["workspace_scope_id"])
         await assert_no_fault_events(rebooted, run_id)
         # 重启后续跑同一会话：发了续跑提示，而不是从头重发任务
@@ -265,7 +279,7 @@ async def restart_reuses_executor_session(
             for event in await rebooted.session_events(executor["session_id"])
             if event.event_type is EventType.LOG_QUERY
         ]
-        assert any("请继续你之前的工作" in prompt for prompt in queries), queries
+        _expect(any("请继续你之前的工作" in prompt for prompt in queries), queries)
         return {
             "scenario": "restart_reuses_executor_session",
             "elapsed_s": round(time.monotonic() - started, 1),

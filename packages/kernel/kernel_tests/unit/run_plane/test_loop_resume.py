@@ -257,7 +257,7 @@ async def test_resume_with_pending_feedback_uses_feedback_prompt(monkeypatch) ->
     session = FakeSession(prompts, [[]])
     session.current_iteration = 3
     session.native_session_id = "native-fake"
-    session._resume_next = True
+    monkeypatch.setattr(session, "_resume_next", True)
 
     async def poll_feedback_prompt() -> str | None:
         return "reviewer 反馈：请重写输出"
@@ -379,10 +379,12 @@ async def test_headless_sees_subscription_failure_after_loop_exit(monkeypatch) -
     from workflow_controller.session.session import Session
 
     class FailingDriver:
-        def prepare_model_and_env(self, requested_model, **kwargs):
+        @staticmethod
+        def prepare_model_and_env(requested_model, **kwargs):
             return requested_model, {}
 
-        async def query(self, prompt, *, session_id, iteration, **kwargs):
+        @staticmethod
+        async def query(prompt, *, session_id, iteration, **kwargs):
             yield Event.create(
                 session_id=session_id,
                 iteration=iteration,
@@ -415,7 +417,7 @@ async def test_headless_sees_subscription_failure_after_loop_exit(monkeypatch) -
     )
     api = SimpleNamespace(session=SimpleNamespace(list_sessions=lambda: [info]))
 
-    _, done = HeadlessRunner(AppConfig())._emit_sessions_snapshot(api, {})
+    _, done = getattr(HeadlessRunner(AppConfig()), "_emit_sessions_snapshot")(api, {})
     assert done
     assert session.state.value == "failed"
     assert session.stop_reason == "error"

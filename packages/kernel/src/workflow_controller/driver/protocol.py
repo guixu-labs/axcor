@@ -76,6 +76,12 @@ class Driver(ABC):
             tuple[Path | None, SubscriptionBinding | None, dict[str, str], str | None, bool] | None
         ) = None
 
+    @property
+    @abstractmethod
+    def is_running(self) -> bool:
+        """True while agent is active."""
+        ...
+
     def prepare_model_and_env(
         self,
         requested_model: str,
@@ -93,12 +99,6 @@ class Driver(ABC):
             env_overrides=env_overrides,
             for_provider_probe=for_provider_probe,
         )
-
-    @property
-    @abstractmethod
-    def is_running(self) -> bool:
-        """True while agent is active."""
-        ...
 
     @abstractmethod
     def query(
@@ -134,17 +134,17 @@ class Driver(ABC):
         self,
         prompt: str,
         *,
+        cwd: str | None = None,
+        env: dict[str, str] | None = None,
+        provider_binding: SubscriptionBinding | None = None,
+        hooks: DriverHooks | None = None,
         iteration: int = 1,
         session_id: str = "",
         model: str = "",
-        cwd: str | None = None,
         max_turns: int | None = None,
         allowed_tools: list[str] | None = None,
         disallowed_tools: list[str] | None = None,
         permission_mode: str = "",
-        env: dict[str, str] | None = None,
-        provider_binding: SubscriptionBinding | None = None,
-        hooks: DriverHooks | None = None,
         system_prompt: str = "",
         agent_name: str = "",
     ) -> AsyncIterator[Event]:

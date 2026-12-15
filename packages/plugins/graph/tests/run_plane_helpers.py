@@ -190,26 +190,6 @@ class FakeRunSO:
         self.sessions[sid] = session
         asyncio.get_running_loop().create_task(self._report_outcome(session))
 
-    async def _report_outcome(self, session: FakeAgentSession) -> None:
-        """成员放行后落 completed 终态并回投结局事件。"""
-        await session.conclude()
-        await self.bus.emit(
-            Event.create(
-                session_id=session.id,
-                iteration=1,
-                event_type=EventType.SESSION_OUTCOME,
-                data=SessionOutcome(
-                    session_id=session.id,
-                    kind="completed",
-                    stop_reason="reviewer_complete",
-                    last_error=None,
-                    result_digest="done",
-                    iteration=1,
-                    context=None,
-                ).to_payload(),
-            )
-        )
-
     async def pause_session(self, sid: str) -> None:
         session = self.sessions.get(sid)
         if session is not None and session.loop_status == "yes":
@@ -323,6 +303,26 @@ class FakeRunSO:
     def discard_deleted_session(self, sid: str) -> None:
         """删除链内存驱逐（对齐生产 pool.discard：只清内存行）。"""
         self.sessions.pop(sid, None)
+
+    async def _report_outcome(self, session: FakeAgentSession) -> None:
+        """成员放行后落 completed 终态并回投结局事件。"""
+        await session.conclude()
+        await self.bus.emit(
+            Event.create(
+                session_id=session.id,
+                iteration=1,
+                event_type=EventType.SESSION_OUTCOME,
+                data=SessionOutcome(
+                    session_id=session.id,
+                    kind="completed",
+                    stop_reason="reviewer_complete",
+                    last_error=None,
+                    result_digest="done",
+                    iteration=1,
+                    context=None,
+                ).to_payload(),
+            )
+        )
 
 
 class GraphRunPlaneEnv:

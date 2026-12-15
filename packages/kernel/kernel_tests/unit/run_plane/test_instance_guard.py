@@ -26,67 +26,18 @@ from workflow_controller.config.settings import AppConfig, ReviewerConfig, Sessi
 from workflow_controller.core import orchestrator as orchestrator_module
 from workflow_controller.core.orchestrator import InstanceAlreadyRunningError, Orchestrator
 
+from ._runtime_helpers import BlockingLoop
+
 if TYPE_CHECKING:
     from pathlib import Path
 
 
-class _BlockingLoop:
-    """loop 启动后阻塞在 run() 里（模拟 query 进行中）。"""
-
-    def __init__(self) -> None:
-        self._stop_event = asyncio.Event()
-        self._current_session = None
-        self._running = False
-        self.evaluator = None
-
-    async def take_over(self, session) -> None:
-        self._current_session = session
-        session.loop_status = "yes"
-        # 模拟 session.query() 设的 RUNNING 态（_BlockingLoop 跳过了 query）
-        from workflow_controller.session.session import SessionState
-
-        session.state = SessionState.RUNNING
-
-    def configure_for_session(self, session, evaluator) -> None:
-        self.evaluator = evaluator
-
-    async def run(self) -> None:
-        self._running = True
-        await self._stop_event.wait()
-        self._running = False
-
-    def is_current(self, session) -> bool:
-        return self._current_session is session
-
-    def current_session_brief(self):
-        session = self._current_session
-        if session is None:
-            return None
-        return {"id": session.id, "name": session.name}
-
-    async def pause_current(self) -> None:
-        self._current_session.loop_status = "no"
-
-    def request_stop(self) -> None:
-        self._stop_event.set()
-
-
-class _FailingLoop:
+class _FailingLoop(BlockingLoop):
     """request_stop 后抛出异常或阻塞，模拟驱动断流与不可中断形态。"""
 
     def __init__(self, release_delay_s: float | None) -> None:
-        self._stop_event = asyncio.Event()
-        self._current_session = None
-        self._running = False
-        self.evaluator = None
+        super().__init__()
         self._release_delay_s = release_delay_s
-
-    async def take_over(self, session) -> None:
-        self._current_session = session
-        session.loop_status = "yes"
-
-    def configure_for_session(self, session, evaluator) -> None:
-        self.evaluator = evaluator
 
     async def run(self) -> None:
         self._running = True
@@ -94,18 +45,6 @@ class _FailingLoop:
         if self._release_delay_s is None:
             await asyncio.Event().wait()
         raise RuntimeError("driver stream disconnected")
-
-    def is_current(self, session) -> bool:
-        return self._current_session is session
-
-    def current_session_brief(self):
-        session = self._current_session
-        if session is None:
-            return None
-        return {"id": session.id, "name": session.name}
-
-    async def pause_current(self) -> None:
-        self._current_session.loop_status = "no"
 
     def request_stop(self) -> None:
         """立即或延迟释放等待，覆盖两个 shutdown 等待分支。"""
@@ -150,9 +89,9 @@ async def test_second_instance_rejected_while_first_has_active_session(
     orch_a = Orchestrator(config, default_project_dir=tmp_path)
 
     # 旧进程启动并激活一个 session（loop 在后台跑）
-    loops: list[_BlockingLoop] = []
+    loops: list[BlockingLoop] = []
     monkeypatch.setattr(
-        orch_a, "_new_loop", lambda _sid: loops.append(_BlockingLoop()) or loops[-1]
+        orch_a, "_new_loop", lambda _sid: loops.append(BlockingLoop(mark_running=True)) or loops[-1]
     )
     await orch_a.start()
     session = await orch_a.start_session_with_config(
@@ -164,12 +103,12 @@ async def test_second_instance_rejected_while_first_has_active_session(
         )
     )
     await asyncio.sleep(0)  # 让 _run_session_runtime 开始
-    # _BlockingLoop 跳过了 session.query()，手动 persist 使 sessions 表 state=running
+    # BlockingLoop 跳过了 session.query()，手动 persist 使 sessions 表 state=running
     await orch_a.pool.persist(session)
 
     # 验证旧进程的 session 确实在跑
     assert len(loops) == 1
-    assert loops[0]._running is True
+    assert loops[0].is_running is True
     db_path = tmp_path / ".workflow-controller" / "events.db"
     with sqlite3.connect(str(db_path)) as conn:
         row = conn.execute("SELECT state FROM sessions WHERE id = ?", (session.id,)).fetchone()
@@ -254,7 +193,7 @@ async def test_shutdown_consumes_exceptions_from_failing_runtime_tasks(
         )
     )
     await asyncio.sleep(0)
-    tasks = list(orch._loop_tasks.values())
+    tasks = list(getattr(orch, "_loop_tasks").values())
 
     await orch.shutdown()
 

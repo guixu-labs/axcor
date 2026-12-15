@@ -29,6 +29,16 @@ def _state(node_ids: set[str]) -> GraphState:
     return GraphState("g1", "wf", node_ids)
 
 
+def _abc_chain(b_status: str) -> tuple[DAG, GraphState]:
+    """三节点链 A → B → C：A 已 passed，B 按给定状态落账。"""
+    dag = _dag([{"id": "A"}, {"id": "B", "depends_on": ["A"]}, {"id": "C", "depends_on": ["B"]}])
+    st = _state({"A", "B", "C"})
+    st.set_node_status("A", "passed")
+    if b_status != "pending":
+        st.set_node_status("B", b_status)
+    return dag, st
+
+
 def _gen_subgraph_failed() -> tuple[DAG, GraphState]:
     """generator 已 passed、子图已并入、bad 失败的回滚现场。"""
     dag = _dag(
@@ -230,18 +240,7 @@ class TestPlanAndApplyRollback:
 
     @staticmethod
     def _failed_setup():
-        dag = _dag(
-            [
-                {"id": "A"},
-                {"id": "B", "depends_on": ["A"]},
-                {"id": "C", "depends_on": ["B"]},
-            ]
-        )
-        st = _state({"A", "B", "C"})
-        st.set_node_status("A", "passed")
-        st.set_node_status("B", "failed")
-        st.set_node_status("C", "pending")
-        return dag, st
+        return _abc_chain("failed")
 
     def test_stale_result_rejected(self):
         dag, st = self._failed_setup()
@@ -281,19 +280,19 @@ class TestPlanAndApplyRollback:
 
 class TestPlanRestore:
     @staticmethod
+    def test_acceptance_path_delegates_and_adds_failed_node():
+        # 验收失败路径经 plan_rollback：reset 集额外含 failed_node，边记在失败节点上
+        dag, st = _abc_chain("failed")
+        plan = scheduler.plan_rollback(st, dag, "A", "B", 0)
+        assert plan is not None
+        assert plan.trigger_node == "B"
+        assert plan.reason == "验收失败回滚"
+        assert plan.reset_nodes == {"A", "B", "C"}
+
+    @staticmethod
     def _stopped_setup() -> tuple[DAG, GraphState]:
         """stopped 目标的回滚现场：A 已过、B stopped、C 为下游。"""
-        dag = _dag(
-            [
-                {"id": "A"},
-                {"id": "B", "depends_on": ["A"]},
-                {"id": "C", "depends_on": ["B"]},
-            ]
-        )
-        st = _state({"A", "B", "C"})
-        st.set_node_status("A", "passed")
-        st.set_node_status("B", "stopped")
-        return dag, st
+        return _abc_chain("stopped")
 
     @staticmethod
     def _reason(node: str, text: str = "手动回滚") -> scheduler.RollbackReason:
@@ -348,24 +347,6 @@ class TestPlanRestore:
         assert plan is not None
         assert plan.stop_nodes == {"C"}  # stopped 目标自身不进停集
 
-    def test_acceptance_path_delegates_and_adds_failed_node(self):
-        # 验收失败路径经 plan_rollback：reset 集额外含 failed_node，边记在失败节点上
-        dag = _dag(
-            [
-                {"id": "A"},
-                {"id": "B", "depends_on": ["A"]},
-                {"id": "C", "depends_on": ["B"]},
-            ]
-        )
-        st = _state({"A", "B", "C"})
-        st.set_node_status("A", "passed")
-        st.set_node_status("B", "failed")
-        plan = scheduler.plan_rollback(st, dag, "A", "B", 0)
-        assert plan is not None
-        assert plan.trigger_node == "B"
-        assert plan.reason == "验收失败回滚"
-        assert plan.reset_nodes == {"A", "B", "C"}
-
     def test_subgraph_target_special_case_preserved(self):
         # 子图目标特例：generator 进新回滚代但立即置回 passed、子图不废弃、
         # 回滚边记在 generator 上（与既有 plan_rollback 行为一致）
@@ -384,18 +365,38 @@ class TestPlanRestore:
 
 class TestBatchSlicePlan:
     @staticmethod
+    def test_lineage_takes_invalidated_union_not_dag_closure():
+        # 谱系失效计划：reset 集取失效清单（非 DAG 后代闭包），保留者不重跑
+        st = _state({"A", "B", "D"})
+        st.set_node_status("A", "passed")
+        st.set_node_status("B", "passed")
+        plan = scheduler.plan_batch_lineage(st, [("A", 0)], {"A", "D"}, 7)
+        assert plan is not None
+        assert plan.reset_nodes == {"A", "D"}
+        assert plan.target_edges == [("A", 0)]
+
+    @staticmethod
+    def test_subgraph_target_slice_adds_parent_gen_once():
+        # 子图目标切片：父 generator 入 reset 集并置回 passed、其子图不废弃、
+        # generator 一条回滚边 + 目标自身一条回滚边
+        dag, st = _gen_subgraph_failed()
+        plan = scheduler.plan_batch_slice(st, dag, "gen:s1", st.gen("gen:s1"), set(), 4)
+        assert plan is not None
+        assert plan.parent_gens == {"gen": 0}
+        assert plan.reset_nodes == {"gen", "gen:s1"}
+        assert plan.discard_subgraphs == {}
+        scheduler.apply_batch_slice(st, dag, plan)
+        assert st.status("gen") == "passed"
+        snap = st.snapshot()
+        assert {tuple(e.values()) for e in snap["rollback_edges"]} == {
+            ("gen", 0, "gen", 4),
+            ("gen:s1", 0, "gen:s1", 4),
+        }
+
+    @staticmethod
     def _scene() -> tuple[DAG, GraphState]:
         """A 已过、B/C 为下游的批量回滚现场。"""
-        dag = _dag(
-            [
-                {"id": "A"},
-                {"id": "B", "depends_on": ["A"]},
-                {"id": "C", "depends_on": ["B"]},
-            ]
-        )
-        st = _state({"A", "B", "C"})
-        st.set_node_status("A", "passed")
-        return dag, st
+        return _abc_chain("pending")
 
     def test_slice_reset_set_deducts_covered_nodes(self):
         # 切片 reset 集扣除已落账节点：兄弟切片共享下游时不重复归档重置
@@ -419,16 +420,6 @@ class TestBatchSlicePlan:
         assert st.gen("B") == 5 and st.gen("C") == 5
         assert "B#0" in snap["retired_instances"] and "C#0" in snap["retired_instances"]
 
-    def test_lineage_takes_invalidated_union_not_dag_closure(self):
-        # 谱系失效计划：reset 集取失效清单（非 DAG 后代闭包），保留者不重跑
-        st = _state({"A", "B", "D"})
-        st.set_node_status("A", "passed")
-        st.set_node_status("B", "passed")
-        plan = scheduler.plan_batch_lineage(st, [("A", 0)], {"A", "D"}, 7)
-        assert plan is not None
-        assert plan.reset_nodes == {"A", "D"}
-        assert plan.target_edges == [("A", 0)]
-
     def test_lineage_stale_target_returns_none(self):
         _dag, st = self._scene()
         st.reset_rollback("B", 3)  # 他者回滚先推进目标代次
@@ -442,23 +433,6 @@ class TestBatchSlicePlan:
         assert plan is not None
         assert plan.reset_nodes == {"B", "C"}
         assert plan.target_edges == [("B", 3)]
-
-    def test_subgraph_target_slice_adds_parent_gen_once(self):
-        # 子图目标切片：父 generator 入 reset 集并置回 passed、其子图不废弃、
-        # generator 一条回滚边 + 目标自身一条回滚边
-        dag, st = _gen_subgraph_failed()
-        plan = scheduler.plan_batch_slice(st, dag, "gen:s1", st.gen("gen:s1"), set(), 4)
-        assert plan is not None
-        assert plan.parent_gens == {"gen": 0}
-        assert plan.reset_nodes == {"gen", "gen:s1"}
-        assert plan.discard_subgraphs == {}
-        scheduler.apply_batch_slice(st, dag, plan)
-        assert st.status("gen") == "passed"
-        snap = st.snapshot()
-        assert {tuple(e.values()) for e in snap["rollback_edges"]} == {
-            ("gen", 0, "gen", 4),
-            ("gen:s1", 0, "gen:s1", 4),
-        }
 
 
 class TestSubgraphRestore:

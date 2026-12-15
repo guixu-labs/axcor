@@ -23,13 +23,6 @@
 
 from __future__ import annotations
 
-import asyncio
-from enum import StrEnum
-from typing import TYPE_CHECKING
-
-if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
-
 __all__ = [
     "DEFAULT_BACKGROUND_DRAIN_TIMEOUT_S",
     "GateState",
@@ -37,6 +30,13 @@ __all__ = [
     "ScopeGate",
     "ScopeGateError",
 ]
+
+import asyncio
+from enum import StrEnum
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
 
 # 后台写进程排空的默认有界窗口（秒）
 DEFAULT_BACKGROUND_DRAIN_TIMEOUT_S = 60.0

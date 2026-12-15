@@ -49,7 +49,7 @@ _EXISTING = {
     ("api/session_api.py", "SessionAPI._default_runtime_snapshot"): 1,
     ("core/auth_rotator/__init__.py", "AuthRotator.validate_candidate"): 1,
     ("core/auth_rotator/__init__.py", "AuthRotator._build_api_env"): 1,
-    ("core/auth_rotator/__init__.py", "AuthRotator._provider_fingerprint"): 1,
+    ("core/auth_rotator/probing.py", "_compute_provider_fingerprint"): 1,
     ("core/orchestrator.py", "Orchestrator.make_driver_hooks"): 1,
     ("core/orchestrator.py", "Orchestrator._ensure_session_snapshots"): 1,
     ("core/orchestrator.py", "Orchestrator._validate_session_provider_bindings"): 1,

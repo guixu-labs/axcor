@@ -26,6 +26,12 @@
 
 from __future__ import annotations
 
+__all__ = [
+    "WorkspaceRecoveryError",
+    "WorkspaceRecoveryReport",
+    "rebuild_workspace_tree",
+]
+
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
@@ -59,12 +65,6 @@ if TYPE_CHECKING:
     from workflow_controller.core.workspace.repository import WorkspaceRepository
     from workflow_controller.core.workspace.scope_ledger import ScopeLedgerStore
     from workflow_controller.core.workspace.scope_tree import ScopeTree
-
-__all__ = [
-    "WorkspaceRecoveryError",
-    "WorkspaceRecoveryReport",
-    "rebuild_workspace_tree",
-]
 
 # 操作日志中的操作种类词面（与 manager 记账一致）
 _RETRACT_OP_KIND = "retract_integration_line"
@@ -212,12 +212,14 @@ def _workspace_location(record: ScopeRecord) -> tuple[Path | None, str]:
 
 def _scope_branches(records: list[ScopeRecord]) -> dict[str, str]:
     """记录内各作用域的分支名（根检出的引用不带分支段）。"""
-    return {
-        record.scope_id: branch
-        for record in records
-        if record.scope_kind is not ScopeKind.ROOT
-        if (branch := _workspace_location(record)[1])
-    }
+    branches: dict[str, str] = {}
+    for record in records:
+        if record.scope_kind is ScopeKind.ROOT:
+            continue
+        branch = _workspace_location(record)[1]
+        if branch:
+            branches[record.scope_id] = branch
+    return branches
 
 
 async def _reconcile_oplog(

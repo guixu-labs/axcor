@@ -43,13 +43,12 @@ if TYPE_CHECKING:
 
 def _node_history(actions: list, status: str) -> list[dict]:
     """本轮动作里指定状态的节点档案事件数据。"""
-    return [
-        a.data
-        for a in actions
-        if isinstance(a, EmitEvent)
-        and a.event_type == "node_history"
-        and a.data.get("status") == status
-    ]
+    histories: list[dict] = []
+    for action in actions:
+        is_history = isinstance(action, EmitEvent) and action.event_type == "node_history"
+        if is_history and action.data.get("status") == status:
+            histories.append(action.data)
+    return histories
 
 
 def _paused_driver(tmp_path: Path) -> GraphDriver:
@@ -139,7 +138,7 @@ def test_paused_chain_failure_fails_op_and_keeps_paused(tmp_path: Path) -> None:
 def test_paused_decide_holds_non_chain_workspace_receipts_until_resume(tmp_path: Path) -> None:
     """不属于回滚链的工作区回执在暂停期滞留，不在暂停期触发重试路径的重建。"""
     driver = _started_driver(tmp_path)
-    driver._nodes["a"].phase = "workspace"  # 测试直置相位：模拟重试路径的欠账清理进行中
+    getattr(driver, "_nodes")["a"].phase = "workspace"  # 测试直置相位：模拟重试路径的欠账清理进行中
     driver.on_control(_paused_control())
     stale = ScopeAbandoned(scope_id="a-w1", new_scope_epoch=2, context="node=a")  # type: ignore[arg-type]
 

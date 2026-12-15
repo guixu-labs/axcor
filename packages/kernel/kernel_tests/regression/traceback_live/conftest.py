@@ -34,7 +34,7 @@ if TYPE_CHECKING:
 def project_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """内核存储锚定的项目目录：启动入口以当前工作目录为锚，测试内切过去。"""
     # 启动入口会改驱动工厂的全局 runtime，登记当前值让测试后还原
-    monkeypatch.setattr(factory, "_config_runtime", factory._config_runtime)
+    monkeypatch.setattr(factory, "_config_runtime", getattr(factory, "_config_runtime"))
     directory = tmp_path / "project"
     directory.mkdir()
     monkeypatch.chdir(directory)

@@ -100,12 +100,15 @@ _SEPARATED_GIT_VARS = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")
 
 def _escape_scope_key(scope_key: str) -> str:
     """作用域键转义为合法且互不冲突的分支名/目录名组件。"""
-    return "".join(
-        char
-        if char in _SCOPE_KEY_SAFE_CHARS
-        else "".join(f"%{byte:02X}" for byte in char.encode("utf-8", "surrogatepass"))
-        for char in scope_key
-    )
+    escaped: list[str] = []
+    for char in scope_key:
+        if char in _SCOPE_KEY_SAFE_CHARS:
+            escaped.append(char)
+        else:
+            escaped.append(
+                "".join(f"%{byte:02X}" for byte in char.encode("utf-8", "surrogatepass"))
+            )
+    return "".join(escaped)
 
 
 def _git_env(
@@ -155,9 +158,13 @@ async def start_git(
     cwd: Path | None = None,
 ) -> asyncio.subprocess.Process:
     """按分离环境约定启动 git 子进程（带公共开关，三条标准流接管道）；git 缺失显式抛错。"""
+    # git 取调用时的绝对路径（G.EDV.05）：PATH 可能在导入后变化，不在导入时缓存
+    git_bin = shutil.which("git")
+    if git_bin is None:
+        raise WorkspaceRepositoryError("git 不可用")
     try:
         return await asyncio.create_subprocess_exec(
-            "git",
+            git_bin,
             *_GIT_COMMON_ARGS,
             *args,
             cwd=str(cwd) if cwd is not None else None,
@@ -232,6 +239,37 @@ class WorkspaceRepository:
         self.repo_dir = self.tree_dir / "repo.git"
         self.workspaces_dir = self.tree_dir / "workspaces"
 
+    @staticmethod
+    def scope_branch_for(scope_key: str) -> str:
+        """作用域键对应的作用域分支名（建区与建区意图落账共用同一映射）。"""
+        return f"{_SCOPE_BRANCH_PREFIX}{_escape_scope_key(scope_key)}"
+
+    @staticmethod
+    async def _run_git(
+        args: Sequence[str],
+        *,
+        git_dir: Path | None = None,
+        work_tree: Path | None = None,
+        index_file: Path | None = None,
+        cwd: Path | None = None,
+        stdin_text: str | None = None,
+    ) -> str:
+        """执行 git 子进程并返回 stdout 文本。"""
+        stdin_bytes = (
+            stdin_text.encode("utf-8", "surrogateescape") if stdin_text is not None else None
+        )
+        stdout_bytes = await run_git(
+            args,
+            git_dir=git_dir,
+            work_tree=work_tree,
+            index_file=index_file,
+            cwd=cwd,
+            input_bytes=stdin_bytes,
+        )
+        # stdout 可能再经 stdin 交给 git（ls-files 输出进 update-index/checkout）：
+        # surrogateescape 保证非 UTF-8 路径字节可往返
+        return stdout_bytes.decode("utf-8", "surrogateescape")
+
     def workspace_dir_for(self, scope_key: str) -> Path:
         """作用域键的默认工作区目录：新名把转义字节写作 ~XX（免被 CLI 按 URL 解码）。
 
@@ -246,10 +284,6 @@ class WorkspaceRepository:
         safe = self.workspaces_dir / escaped.replace("%", "~")
         # 既有工作区与中断建区的残留保持原落点
         return legacy if legacy.exists() and not safe.exists() else safe
-
-    def scope_branch_for(self, scope_key: str) -> str:
-        """作用域键对应的作用域分支名（建区与建区意图落账共用同一映射）。"""
-        return f"{_SCOPE_BRANCH_PREFIX}{_escape_scope_key(scope_key)}"
 
     async def import_baseline(self, *, writer_local_pathspecs: Sequence[str]) -> RootRefs:
         """导入基线并建立根双引用；私有仓已存在、git 缺失或基线含 gitlink 时拒绝。"""
@@ -472,29 +506,3 @@ class WorkspaceRepository:
     async def _run_workspace_git(self, workspace_path: Path, args: Sequence[str]) -> str:
         """作用域工作区内 git 调用（环境不带分离变量，由 .git 指针解析）。"""
         return await self._run_git(args, cwd=workspace_path)
-
-    async def _run_git(
-        self,
-        args: Sequence[str],
-        *,
-        git_dir: Path | None = None,
-        work_tree: Path | None = None,
-        index_file: Path | None = None,
-        cwd: Path | None = None,
-        stdin_text: str | None = None,
-    ) -> str:
-        """执行 git 子进程并返回 stdout 文本。"""
-        stdin_bytes = (
-            stdin_text.encode("utf-8", "surrogateescape") if stdin_text is not None else None
-        )
-        stdout_bytes = await run_git(
-            args,
-            git_dir=git_dir,
-            work_tree=work_tree,
-            index_file=index_file,
-            cwd=cwd,
-            input_bytes=stdin_bytes,
-        )
-        # stdout 可能再经 stdin 交给 git（ls-files 输出进 update-index/checkout）：
-        # surrogateescape 保证非 UTF-8 路径字节可往返
-        return stdout_bytes.decode("utf-8", "surrogateescape")

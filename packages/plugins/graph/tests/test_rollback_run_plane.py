@@ -41,14 +41,9 @@ async def _wait_until(predicate, timeout_s: float, message: str) -> None:
         await asyncio.sleep(0.05)
 
 
-async def test_paused_rollback_of_agent_target_never_resumes_old_session(tmp_path: Path) -> None:
-    """agent 成员目标的暂停期回滚：旧会话在暂停期被停掉，resume 后节点换新会话重跑。
-
-    先 resume 再等回滚会把旧会话续跑回旧工作区，随后工作区在它运行期间被
-    移除；回滚在暂停期完成后，resume 只会出生新代次的新会话。
-    """
-    env = GraphRunPlaneEnv(tmp_path, auto_release=False)
-    yaml_path = env.tmp / "wf-agent-rollback.yaml"
+def _write_agent_rollback_workflow(tmp: Path) -> Path:
+    """写单 agent 节点（带 script 验收、开工作区隔离）的工作流文件。"""
+    yaml_path = tmp / "wf-agent-rollback.yaml"
     yaml_path.write_text(
         yaml.safe_dump(
             {
@@ -70,7 +65,17 @@ async def test_paused_rollback_of_agent_target_never_resumes_old_session(tmp_pat
         ),
         encoding="utf-8",
     )
-    run_id = await env.start_graph_run(yaml_path=yaml_path)
+    return yaml_path
+
+
+async def test_paused_rollback_of_agent_target_never_resumes_old_session(tmp_path: Path) -> None:
+    """agent 成员目标的暂停期回滚：旧会话在暂停期被停掉，resume 后节点换新会话重跑。
+
+    先 resume 再等回滚会把旧会话续跑回旧工作区，随后工作区在它运行期间被
+    移除；回滚在暂停期完成后，resume 只会出生新代次的新会话。
+    """
+    env = GraphRunPlaneEnv(tmp_path, auto_release=False)
+    run_id = await env.start_graph_run(yaml_path=_write_agent_rollback_workflow(env.tmp))
 
     async def _member_spawned() -> bool:
         return bool(env.node_info(run_id, "a")["workflow_controller_session_id"])

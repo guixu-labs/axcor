@@ -25,16 +25,6 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
-from datetime import UTC, datetime
-from enum import StrEnum
-from typing import TYPE_CHECKING
-
-if TYPE_CHECKING:
-    from collections.abc import Sequence
-
-    from workflow_controller.core.workspace.scope_ledger import ScopeLedgerStore
-
 __all__ = [
     "INITIAL_EPOCH",
     "AbandonedScope",
@@ -45,6 +35,16 @@ __all__ = [
     "ScopeTree",
     "ScopeTreeError",
 ]
+
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime
+from enum import StrEnum
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from workflow_controller.core.workspace.scope_ledger import ScopeLedgerStore
 
 # 起始代次取 1：0 始终为非法值，便于暴露未初始化的调用方
 INITIAL_EPOCH = 1

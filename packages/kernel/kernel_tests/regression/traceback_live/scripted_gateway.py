@@ -91,43 +91,54 @@ def _next_id(prefix: str) -> str:
     return f"{prefix}_offline_{next(_IDS)}"
 
 
-def _sse_body(step: ToolCall | Answer) -> str:
-    """把一步脚本编码成一条完整的流式响应。"""
+def _step_block_and_deltas(
+    step: ToolCall | Answer,
+) -> tuple[dict[str, Any], list[dict[str, Any]], str]:
+    """根据一步脚本构造内容块、增量列表与停止原因。"""
     if isinstance(step, Answer):
         block: dict[str, Any] = {"type": "text", "text": ""}
         deltas: list[dict[str, Any]] = [{"type": "text_delta", "text": step.text}]
-        stop_reason = "end_turn"
-    else:
-        block = {"type": "tool_use", "id": _next_id("toolu"), "name": step.name, "input": {}}
-        deltas = [
-            {
-                "type": "input_json_delta",
-                "partial_json": json.dumps(step.tool_input, ensure_ascii=False),
-            }
-        ]
-        stop_reason = "tool_use"
-    events: list[tuple[str, dict[str, Any]]] = [
-        (
-            "message_start",
-            {
-                "type": "message_start",
-                "message": {
-                    "id": _next_id("msg"),
-                    "type": "message",
-                    "role": "assistant",
-                    "model": "offline-scripted-model",
-                    "content": [],
-                    "stop_reason": None,
-                    "stop_sequence": None,
-                    "usage": {
-                        "input_tokens": 1,
-                        "cache_creation_input_tokens": 0,
-                        "cache_read_input_tokens": 0,
-                        "output_tokens": 1,
-                    },
+        return block, deltas, "end_turn"
+    block = {"type": "tool_use", "id": _next_id("toolu"), "name": step.name, "input": {}}
+    deltas = [
+        {
+            "type": "input_json_delta",
+            "partial_json": json.dumps(step.tool_input, ensure_ascii=False),
+        }
+    ]
+    return block, deltas, "tool_use"
+
+
+def _message_start_event() -> tuple[str, dict[str, Any]]:
+    """构造流式响应的 message_start 事件。"""
+    return (
+        "message_start",
+        {
+            "type": "message_start",
+            "message": {
+                "id": _next_id("msg"),
+                "type": "message",
+                "role": "assistant",
+                "model": "offline-scripted-model",
+                "content": [],
+                "stop_reason": None,
+                "stop_sequence": None,
+                "usage": {
+                    "input_tokens": 1,
+                    "cache_creation_input_tokens": 0,
+                    "cache_read_input_tokens": 0,
+                    "output_tokens": 1,
                 },
             },
-        ),
+        },
+    )
+
+
+def _sse_body(step: ToolCall | Answer) -> str:
+    """把一步脚本编码成一条完整的流式响应。"""
+    block, deltas, stop_reason = _step_block_and_deltas(step)
+    events: list[tuple[str, dict[str, Any]]] = [
+        _message_start_event(),
         (
             "content_block_start",
             {"type": "content_block_start", "index": 0, "content_block": block},
@@ -166,17 +177,10 @@ class ScriptedGateway:
     @property
     def base_url(self) -> str:
         """假模型的接入地址，启动后才可用。"""
-        assert self._server is not None, "假网关未启动"
+        if self._server is None:
+            raise AssertionError("假网关未启动")
         host, port = self._server.server_address[:2]
         return f"http://{host}:{port}"
-
-    def _respond(self, body: dict[str, Any]) -> ToolCall | Answer:
-        """选脚本并算出下一步。"""
-        request = _parse_request(body)
-        for marker, script in self._scripts.items():
-            if marker in request.first_user_text:
-                return script(request.first_user_text, request.tool_results)
-        return self._fallback
 
     def start(self) -> None:
         """在后台线程起服务，端口由系统分配。"""
@@ -187,6 +191,16 @@ class ScriptedGateway:
             def log_message(self, *args: object) -> None:
                 """不打印访问日志。"""
 
+            def handle_post(self) -> None:
+                """消息接口出流式响应，其余路径 404。"""
+                if not self.path.startswith("/v1/messages"):
+                    self._send(404, b"{}", "application/json")
+                    return
+                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
+                self._send(
+                    200, _sse_body(gateway.respond(body)).encode("utf-8"), "text/event-stream"
+                )
+
             def _send(self, status: int, payload: bytes, content_type: str) -> None:
                 """带长度的一次性应答。"""
                 self.send_response(status)
@@ -195,16 +209,7 @@ class ScriptedGateway:
                 self.end_headers()
                 self.wfile.write(payload)
 
-            def do_POST(self) -> None:
-                """消息接口出流式响应，其余路径 404。"""
-                if not self.path.startswith("/v1/messages"):
-                    self._send(404, b"{}", "application/json")
-                    return
-                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
-                self._send(
-                    200, _sse_body(gateway._respond(body)).encode("utf-8"), "text/event-stream"
-                )
-
+        setattr(Handler, "do_POST", Handler.handle_post)
         gateway = self
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         threading.Thread(target=self._server.serve_forever, daemon=True).start()
@@ -215,3 +220,11 @@ class ScriptedGateway:
             self._server.shutdown()
             self._server.server_close()
             self._server = None
+
+    def respond(self, body: dict[str, Any]) -> ToolCall | Answer:
+        """选脚本并算出下一步。"""
+        request = _parse_request(body)
+        for marker, script in self._scripts.items():
+            if marker in request.first_user_text:
+                return script(request.first_user_text, request.tool_results)
+        return self._fallback

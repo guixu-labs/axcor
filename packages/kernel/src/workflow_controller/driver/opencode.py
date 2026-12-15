@@ -635,7 +635,8 @@ class OpenCodeDriver(CLIDriverBase):
         subagent_stopped: set[str],
     ) -> AsyncIterator[Event]:
         """一个 stdout 行批次的事件产出：首次捕获主会话 id 发 ITERATION_START，
-        逐行转事件并派发 hook（更新 _last_assistant_text）。"""
+        逐行转事件并派发 hook（更新 _last_assistant_text）。
+        """
         session_id = run.session_id
         iteration = run.iteration
         for line in lines:

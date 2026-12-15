@@ -66,7 +66,8 @@ def parse_key_entry(entry: dict[str, str]) -> ParsedKey | None:
     if provider_type == AuthProviderType.CHATGPT_SUBSCRIPTION:
         if runtime != "codex_cli" or not model:
             raise ValueError("chatgpt_subscription requires runtime codex_cli and a model")
-        if key or base_url or model_catalog_path or provider_kind:
+        has_key_url_or_catalog = bool(key or base_url or model_catalog_path)
+        if has_key_url_or_catalog or provider_kind:
             raise ValueError(
                 "chatgpt_subscription cannot use key, base_url, model_catalog_path or provider_kind"
             )
@@ -88,10 +89,12 @@ def parse_keys(raw_entries: list[dict[str, str]]) -> list[ParsedKey]:
     has_subscription = False
     for entry in raw_entries:
         parsed = parse_key_entry(entry)
-        if parsed:
-            if parsed.provider_type == AuthProviderType.CHATGPT_SUBSCRIPTION:
-                if has_subscription:
-                    raise ValueError("only one chatgpt_subscription provider is supported")
-                has_subscription = True
-            result.append(parsed)
+        if parsed is None:
+            continue
+        is_sub = parsed.provider_type == AuthProviderType.CHATGPT_SUBSCRIPTION
+        if is_sub and has_subscription:
+            raise ValueError("only one chatgpt_subscription provider is supported")
+        if is_sub:
+            has_subscription = True
+        result.append(parsed)
     return result

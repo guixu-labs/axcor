@@ -379,6 +379,30 @@ async def _start_codex_gate(
     return []
 
 
+def _user_message_event(prompt: str, session_id: str, iteration: int) -> Event:
+    """提示词回显为查询起点的 USER_MESSAGE 事件。"""
+    from workflow_controller.session.events import Event, EventType
+
+    return Event.create(
+        session_id=session_id,
+        iteration=iteration,
+        event_type=EventType.USER_MESSAGE,
+        data={"content": [{"type": "text", "text": prompt}]},
+    )
+
+
+def _proc_exit_event(session_id: str, iteration: int) -> Event:
+    """子进程退出后的收尾事件（query 边界）。"""
+    from workflow_controller.session.events import Event, EventType
+
+    return Event.create(
+        session_id=session_id,
+        iteration=iteration,
+        event_type=EventType.ITERATION_END,
+        data={"reason": "proc_exit"},
+    )
+
+
 def _prepare_codex_run(
     prompt: str,
     opts: QueryOptions,
@@ -468,65 +492,6 @@ class CodexCLIDriver(CLIDriverBase):
         self._codex_bin: str = codex_bin
         self._command_prefix: list[str] = command_prefix or []
 
-    async def prepare_execution(
-        self,
-        project_dir: Path | None,
-        *,
-        provider_binding: SubscriptionBinding | None,
-        env: dict[str, str],
-        hooks: DriverHooks | None,
-    ) -> None:
-        """Prepare managed Codex hooks in the effective environment."""
-        hook_env = _codex_hook_invocation(hooks)
-        if not hook_env:
-            return
-        if project_dir is None:
-            raise ValueError("Codex managed hooks require an explicit project directory")
-        project = project_dir.resolve()
-        proc_env = _codex_proc_env(env, str(project), provider_binding=provider_binding)
-        proc_env.update(hook_env)
-        await self._ensure_hook_trust(proc_env, project, prepare=True)
-
-    async def _ensure_hook_trust(
-        self, env: dict[str, str], project: Path, *, prepare: bool
-    ) -> None:
-        """Report actionable permission or app-server failures to the caller."""
-        failure = await self._check_hook_trust(env, project, prepare=prepare)
-        if failure is _HookTrustFailure.CLI_UNAVAILABLE:
-            raise ValueError(
-                f"Could not run the Codex CLI ({self.codex_bin}) to verify project hook trust. "
-                "Install the Codex CLI or check the configured binary path."
-            )
-        if failure is _HookTrustFailure.UNSUPPORTED:
-            raise ValueError(
-                "The Codex CLI does not support the experimental hooks/list API "
-                "or its required configuration interface. Upgrade the Codex CLI."
-            )
-        if failure is _HookTrustFailure.RESPONSE_TOO_LARGE:
-            raise ValueError(
-                "Codex app-server returned a response larger than 8 MiB while verifying project hook trust."
-            )
-        if failure is _HookTrustFailure.VERSION_CONFLICT:
-            raise ValueError(
-                "Codex rejected the versioned trust write because another activation "
-                "updated the same configuration. Retry activation."
-            )
-        if failure is _HookTrustFailure.TIMED_OUT:
-            raise ValueError(
-                f"The Codex CLI did not respond within {_HOOK_TRUST_TIMEOUT:g} seconds "
-                "while verifying project hook trust. Retry when Codex is responsive."
-            )
-        if failure is _HookTrustFailure.PREPARATION_FAILED:
-            raise ValueError(
-                "Could not prepare Codex project hook trust. Check the effective Codex "
-                "configuration and authorization history, then retry."
-            )
-        if failure is _HookTrustFailure.UNTRUSTED:
-            raise ValueError(
-                "Could not verify Codex project hook trust. Check for project distrust, "
-                "disabled hooks, or expired or removed authorization."
-            )
-
     @property
     def codex_bin(self) -> str:
         """本 driver 启动的 codex 可执行文件。"""
@@ -570,6 +535,25 @@ class CodexCLIDriver(CLIDriverBase):
         for start in _codex_subagent_starts(data, agent_by_thread):
             await hooks.on_subagent_start(session_id, start)
 
+    async def prepare_execution(
+        self,
+        project_dir: Path | None,
+        *,
+        provider_binding: SubscriptionBinding | None,
+        env: dict[str, str],
+        hooks: DriverHooks | None,
+    ) -> None:
+        """Prepare managed Codex hooks in the effective environment."""
+        hook_env = _codex_hook_invocation(hooks)
+        if not hook_env:
+            return
+        if project_dir is None:
+            raise ValueError("Codex managed hooks require an explicit project directory")
+        project = project_dir.resolve()
+        proc_env = _codex_proc_env(env, str(project), provider_binding=provider_binding)
+        proc_env.update(hook_env)
+        await self._ensure_hook_trust(proc_env, project, prepare=True)
+
     def query_for_evaluation(
         self,
         prompt: str,
@@ -579,9 +563,10 @@ class CodexCLIDriver(CLIDriverBase):
         provider_binding: SubscriptionBinding | None = None,
     ) -> AsyncIterator[Event]:
         """Run a feedback evaluation in the read-only sandbox."""
+        resolved_model = model or env.get("ANTHROPIC_MODEL", "")
         return self.query(
             prompt,
-            model=model or env.get("ANTHROPIC_MODEL", ""),
+            model=resolved_model,
             permission_mode="read-only",
             env=env,
             **({"provider_binding": provider_binding} if provider_binding is not None else {}),
@@ -621,66 +606,62 @@ class CodexCLIDriver(CLIDriverBase):
             raise HookServerStartupError("Codex CLI session requires an active Hook Server")
         CodexHookConfigWriter().prepare(project_dir)
 
+    async def _ensure_hook_trust(
+        self, env: dict[str, str], project: Path, *, prepare: bool
+    ) -> None:
+        """Report actionable permission or app-server failures to the caller."""
+        failure = await self._check_hook_trust(env, project, prepare=prepare)
+        if failure is _HookTrustFailure.CLI_UNAVAILABLE:
+            raise ValueError(
+                f"Could not run the Codex CLI ({self.codex_bin}) to verify project hook trust. "
+                "Install the Codex CLI or check the configured binary path."
+            )
+        if failure is _HookTrustFailure.UNSUPPORTED:
+            raise ValueError(
+                "The Codex CLI does not support the experimental hooks/list API "
+                "or its required configuration interface. Upgrade the Codex CLI."
+            )
+        if failure is _HookTrustFailure.RESPONSE_TOO_LARGE:
+            raise ValueError(
+                "Codex app-server returned a response larger than 8 MiB while verifying project hook trust."
+            )
+        if failure is _HookTrustFailure.VERSION_CONFLICT:
+            raise ValueError(
+                "Codex rejected the versioned trust write because another activation "
+                "updated the same configuration. Retry activation."
+            )
+        if failure is _HookTrustFailure.TIMED_OUT:
+            raise ValueError(
+                f"The Codex CLI did not respond within {_HOOK_TRUST_TIMEOUT:g} seconds "
+                "while verifying project hook trust. Retry when Codex is responsive."
+            )
+        if failure is _HookTrustFailure.PREPARATION_FAILED:
+            raise ValueError(
+                "Could not prepare Codex project hook trust. Check the effective Codex "
+                "configuration and authorization history, then retry."
+            )
+        if failure is _HookTrustFailure.UNTRUSTED:
+            raise ValueError(
+                "Could not verify Codex project hook trust. Check for project distrust, "
+                "disabled hooks, or expired or removed authorization."
+            )
+
     @override
     async def _query_events(self, prompt: str, opts: QueryOptions) -> AsyncIterator[Event]:
         """执行一次 codex exec 查询（JSONL 行解析见模块级函数）。"""
-        from workflow_controller.session.events import Event, EventType
-
         iteration = opts.iteration
         session_id = opts.session_id
         if prompt:
-            yield Event.create(
-                session_id=session_id,
-                iteration=iteration,
-                event_type=EventType.USER_MESSAGE,
-                data={"content": [{"type": "text", "text": prompt}]},
-            )
+            yield _user_message_event(prompt, session_id, iteration)
 
-        gate = None
+        prepared, early_events = await self._admit_codex_run(opts)
+        for event in early_events:
+            yield event
+        if prepared is None:
+            return
+
+        gate = _create_codex_gate(opts, session_id)
         try:
-            if opts.provider_binding is not None and self.command_prefix:
-                for event in error_end_events(
-                    "Codex ChatGPT subscription does not support CLI wrappers",
-                    session_id=session_id,
-                    iteration=iteration,
-                    end_reason="rejected_params",
-                ):
-                    yield event
-                return
-            prepared = _validated_codex_run(opts, session_id, iteration)
-            if isinstance(prepared, list):
-                for event in prepared:
-                    yield event
-                return
-
-            if prepared.managed_hooks:
-                trust_error = None
-                try:
-                    if not opts.cwd:
-                        raise ValueError(
-                            "Codex managed hooks require an explicit project directory"
-                        )
-                    await self._ensure_hook_trust(
-                        prepared.proc_env, Path(opts.cwd).resolve(), prepare=False
-                    )
-                except ValueError as exc:
-                    trust_error = str(exc)
-                if self._stop_event.is_set():
-                    yield Event.create(
-                        session_id=session_id,
-                        iteration=iteration,
-                        event_type=EventType.ITERATION_END,
-                        data={"reason": "proc_exit"},
-                    )
-                    return
-                if trust_error is not None:
-                    for event in error_end_events(
-                        trust_error, session_id=session_id, iteration=iteration, end_reason="error"
-                    ):
-                        yield event
-                    return
-
-            gate = _create_codex_gate(opts, session_id)
             gate_events = await _start_codex_gate(gate, session_id, iteration)
             for event in gate_events:
                 yield event
@@ -700,16 +681,48 @@ class CodexCLIDriver(CLIDriverBase):
             self._arm_cleanup(proc)
 
             async for event in self._run_proc(
-                proc,
-                session_id,
-                iteration,
-                opts.hooks,
-                prepared.proc_env,
+                proc, session_id, iteration, opts.hooks, prepared.proc_env
             ):
                 yield event
         finally:
             if gate is not None:
                 await gate.stop()
+
+    async def _admit_codex_run(self, opts: QueryOptions) -> tuple[_CodexRun | None, list[Event]]:
+        """查询受理：拒绝订阅绑定下的包装器、校验参数、核对受控 hook 信任；不受理时返回 (None, 终止事件)。"""
+        session_id, iteration = opts.session_id, opts.iteration
+        if opts.provider_binding is not None and self.command_prefix:
+            return None, error_end_events(
+                "Codex ChatGPT subscription does not support CLI wrappers",
+                session_id=session_id,
+                iteration=iteration,
+                end_reason="rejected_params",
+            )
+        prepared = _validated_codex_run(opts, session_id, iteration)
+        if isinstance(prepared, list):
+            return None, prepared
+        if not prepared.managed_hooks:
+            return prepared, []
+        trust_error = await self._hook_trust_error(opts, prepared)
+        if self._stop_event.is_set():
+            return None, [_proc_exit_event(session_id, iteration)]
+        if trust_error is not None:
+            return None, error_end_events(
+                trust_error, session_id=session_id, iteration=iteration, end_reason="error"
+            )
+        return prepared, []
+
+    async def _hook_trust_error(self, opts: QueryOptions, prepared: _CodexRun) -> str | None:
+        """受控 hook 的信任核对：缺少项目目录或核对失败返回错误文本，通过返回 None。"""
+        try:
+            if not opts.cwd:
+                raise ValueError("Codex managed hooks require an explicit project directory")
+            await self._ensure_hook_trust(
+                prepared.proc_env, Path(opts.cwd).resolve(), prepare=False
+            )
+        except ValueError as exc:
+            return str(exc)
+        return None
 
     async def _check_hook_trust(
         self, env: dict[str, str], project: Path, *, prepare: bool
@@ -724,7 +737,8 @@ class CodexCLIDriver(CLIDriverBase):
         except OSError:
             return _HookTrustFailure.CLI_UNAVAILABLE
         self._proc = proc
-        assert proc.stderr is not None
+        if proc.stderr is None:
+            raise RuntimeError("codex app-server 子进程 stderr 未创建")
         drain = asyncio.create_task(proc.stderr.read())
         try:
             async with asyncio.timeout(_HOOK_TRUST_TIMEOUT):
@@ -924,12 +938,7 @@ class CodexCLIDriver(CLIDriverBase):
                 event_type=EventType.ERROR,
                 data={"error": error},
             )
-        yield Event.create(
-            session_id=session_id,
-            iteration=iteration,
-            event_type=EventType.ITERATION_END,
-            data={"reason": "proc_exit"},
-        )
+        yield _proc_exit_event(session_id, iteration)
 
     async def _teardown_proc(self, proc: asyncio.subprocess.Process) -> None:
         """query 收尾：停 stderr 泵，击杀进程组并解除清理钩子。"""

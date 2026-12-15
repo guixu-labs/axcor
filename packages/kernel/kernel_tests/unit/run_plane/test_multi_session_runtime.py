@@ -33,53 +33,19 @@ from workflow_controller.driver.protocol import SubscriptionBinding
 from workflow_controller.session.events import Event, EventType
 from workflow_controller.session.session import Session, SessionState
 
-
-class _BlockingLoop:
-    def __init__(self) -> None:
-        self._stop_event = asyncio.Event()
-        self._current_session = None
-        self._current_task = None
-        self._running = False
-        self.evaluator = None
-
-    async def take_over(self, session) -> None:
-        self._current_session = session
-        session.loop_status = "yes"
-
-    def configure_for_session(self, session, evaluator) -> None:
-        self.evaluator = evaluator
-
-    async def run(self) -> None:
-        self._running = True
-        await self._stop_event.wait()
-        self._running = False
-
-    def is_current(self, session) -> bool:
-        return self._current_session is session
-
-    def current_session_brief(self):
-        session = self._current_session
-        if session is None:
-            return None
-        return {"id": session.id, "name": session.name}
-
-    async def pause_current(self) -> None:
-        self._current_session.loop_status = "no"
-
-    def request_stop(self) -> None:
-        self._stop_event.set()
+from ._runtime_helpers import BlockingLoop
 
 
 def _blocking_loop_orchestrator(tmp_path, monkeypatch, *, auth_rotator=None) -> Orchestrator:
-    """建 _BlockingLoop 化的 orchestrator（reviewer 关闭，loop 永不自行结束）。"""
+    """建 BlockingLoop 化的 orchestrator（reviewer 关闭，loop 永不自行结束）。"""
     config = AppConfig(project_dir=str(tmp_path), reviewer=ReviewerConfig(enabled=False))
     orchestrator = Orchestrator(config, default_project_dir=tmp_path, auth_rotator=auth_rotator)
-    monkeypatch.setattr(orchestrator, "_new_loop", lambda _sid: _BlockingLoop())
+    monkeypatch.setattr(orchestrator, "_new_loop", lambda _sid: BlockingLoop())
     return orchestrator
 
 
 async def _start_blocking_loop_sessions(orchestrator: Orchestrator, tmp_path, dir_names: list):
-    """按目录名批量建 cwd 并发启动 _BlockingLoop worker 会话。"""
+    """按目录名批量建 cwd 并发启动 BlockingLoop worker 会话。"""
     project_dirs = [tmp_path / name for name in dir_names]
     for project_dir in project_dirs:
         project_dir.mkdir()
@@ -104,10 +70,10 @@ async def test_five_sessions_run_independently_and_targeted_stop_isolated(
     monkeypatch,
 ) -> None:
     orchestrator = _blocking_loop_orchestrator(tmp_path, monkeypatch)
-    loops: list[_BlockingLoop] = []
+    loops: list[BlockingLoop] = []
 
-    def new_loop(_session_id: str) -> _BlockingLoop:
-        loop = _BlockingLoop()
+    def new_loop(_session_id: str) -> BlockingLoop:
+        loop = BlockingLoop()
         loops.append(loop)
         return loop
 
@@ -157,8 +123,8 @@ async def test_running_loop_sessions_reports_watched_sessions_only(
 ) -> None:
     orchestrator = _blocking_loop_orchestrator(tmp_path, monkeypatch)
 
-    def new_loop(_session_id: str) -> _BlockingLoop:
-        return _BlockingLoop()
+    def new_loop(_session_id: str) -> BlockingLoop:
+        return BlockingLoop()
 
     monkeypatch.setattr(orchestrator, "_new_loop", new_loop)
 
@@ -193,7 +159,7 @@ async def test_same_project_sessions_run_concurrently(
     """同目录互斥已取消：第二个 session 在第一个运行中即可恢复，两者并存。"""
     config = AppConfig(project_dir=str(tmp_path), reviewer=ReviewerConfig(enabled=False))
     orchestrator = Orchestrator(config, default_project_dir=tmp_path)
-    monkeypatch.setattr(orchestrator, "_new_loop", lambda _sid: _BlockingLoop())
+    monkeypatch.setattr(orchestrator, "_new_loop", lambda _sid: BlockingLoop())
 
     first = await orchestrator.start_session_with_config(
         SessionConfig(
@@ -231,7 +197,7 @@ async def test_concurrent_same_project_start_keeps_both(
     """同目录并发启动不再择一淘汰：两个 session 都激活成功。"""
     config = AppConfig(project_dir=str(tmp_path), reviewer=ReviewerConfig(enabled=False))
     orchestrator = Orchestrator(config, default_project_dir=tmp_path)
-    monkeypatch.setattr(orchestrator, "_new_loop", lambda _sid: _BlockingLoop())
+    monkeypatch.setattr(orchestrator, "_new_loop", lambda _sid: BlockingLoop())
 
     results = await asyncio.gather(
         *(
@@ -569,7 +535,7 @@ async def test_session_start_fails_when_no_provider_matches_runtime(
     rotator.get_provider_count.return_value = 1
     rotator.ensure_provider_capability = AsyncMock()
     orchestrator = Orchestrator(config, default_project_dir=tmp_path, auth_rotator=rotator)
-    monkeypatch.setattr(orchestrator, "_new_loop", lambda _sid: _BlockingLoop())
+    monkeypatch.setattr(orchestrator, "_new_loop", lambda _sid: BlockingLoop())
 
     with pytest.raises(ValueError, match="no provider matches worker runtime opencode"):
         await orchestrator.start_session_with_config(
@@ -598,7 +564,7 @@ async def test_session_start_allows_env_only_runtime_without_providers(
     rotator.get_provider_count.return_value = 0
     rotator.ensure_provider_capability = AsyncMock()
     orchestrator = Orchestrator(config, default_project_dir=tmp_path, auth_rotator=rotator)
-    monkeypatch.setattr(orchestrator, "_new_loop", lambda _sid: _BlockingLoop())
+    monkeypatch.setattr(orchestrator, "_new_loop", lambda _sid: BlockingLoop())
 
     session = await orchestrator.start_session_with_config(
         SessionConfig(
@@ -628,7 +594,7 @@ async def test_codex_session_requires_explicit_provider_even_when_default_availa
     rotator.get_provider.return_value = MagicMock(model="codex-model")
     rotator.ensure_provider_capability = AsyncMock()
     orchestrator = Orchestrator(config, default_project_dir=tmp_path, auth_rotator=rotator)
-    monkeypatch.setattr(orchestrator, "_new_loop", lambda _sid: _BlockingLoop())
+    monkeypatch.setattr(orchestrator, "_new_loop", lambda _sid: BlockingLoop())
 
     with pytest.raises(ValueError, match="worker runtime codex_cli requires a provider"):
         await orchestrator.start_session_with_config(
@@ -646,17 +612,32 @@ async def test_codex_session_requires_explicit_provider_even_when_default_availa
     rotator.ensure_provider_capability.assert_not_awaited()
 
 
-async def test_codex_subscription_activation_pins_home_for_resume(tmp_path, monkeypatch) -> None:
-    """A restarted worker must still use its original subscription directory."""
-    home = tmp_path / "codex-subscription"
+async def _start_codex_subscription_session(
+    tmp_path,
+    monkeypatch,
+    *,
+    home,
+    provider_count: int = 1,
+    provider_index: int = 0,
+    binding_resolver=None,
+    prepare_execution=None,
+    runtime_lock=None,
+):
+    """装配并启动 codex_cli 订阅 worker 会话，返回编排器、轮换器、驱动与会话。"""
     rotator = MagicMock()
-    rotator.get_provider_count.return_value = 1
+    rotator.get_provider_count.return_value = provider_count
     rotator.get_default_provider_index.return_value = None
-    rotator.resolve_provider_binding.return_value = SubscriptionBinding(home)
+    if binding_resolver is None:
+        rotator.resolve_provider_binding.return_value = SubscriptionBinding(home)
+    else:
+        rotator.resolve_provider_binding.side_effect = binding_resolver
     rotator.ensure_provider_capability = AsyncMock()
     orchestrator = _blocking_loop_orchestrator(tmp_path, monkeypatch, auth_rotator=rotator)
+    if runtime_lock is not None:
+        monkeypatch.setattr(orchestrator, "_runtime_lock", runtime_lock)
     driver = MagicMock(
-        prepare_execution=AsyncMock(), prepare_model_and_env=MagicMock(return_value=("", {}))
+        prepare_execution=prepare_execution or AsyncMock(),
+        prepare_model_and_env=MagicMock(return_value=("", {})),
     )
     monkeypatch.setattr(orchestrator, "_refresh_runtime_hooks", MagicMock(return_value=driver))
     session = await orchestrator.start_session_with_config(
@@ -664,30 +645,17 @@ async def test_codex_subscription_activation_pins_home_for_resume(tmp_path, monk
             name="worker",
             cwd=str(tmp_path),
             runtime="codex_cli",
-            provider_index=0,
+            provider_index=provider_index,
             reviewer=SessionReviewerConfig(enabled=False),
         )
     )
+    return orchestrator, rotator, driver, session
 
-    assert session.config.codex_subscription_home == str(home)
-    driver.prepare_execution.assert_awaited_once()
-    assert driver.prepare_execution.await_args.kwargs["provider_binding"] == (
-        SubscriptionBinding(home)
-    )
-    await orchestrator.stop_session(session.id)
-    rotator.resolve_provider_binding.side_effect = lambda index, *, recorded_home=None: (
-        SubscriptionBinding(home if recorded_home else tmp_path / "shared-codex")
-    )
-    await orchestrator.resume_session(session.id)
-    assert driver.prepare_execution.await_count == 2
-    assert driver.prepare_execution.await_args.kwargs["provider_binding"] == (
-        SubscriptionBinding(home)
-    )
-    rotator.resolve_provider_binding.assert_called_with(0, recorded_home=str(home))
-    assert rotator.ensure_provider_capability.await_args.kwargs["provider_binding"] == (
-        SubscriptionBinding(home)
-    )
-    await orchestrator.stop_session(session.id)
+
+async def _assert_resume_failure_keeps_session_stopped(
+    orchestrator: Orchestrator, session: Session, rotator: MagicMock, driver: MagicMock
+) -> None:
+    """验证准备失败与取消时恢复不会离开停止态或写入提示队列。"""
     driver.prepare_execution.side_effect = ValueError("hook trust required")
     with pytest.raises(ValueError, match="hook trust required"):
         await orchestrator.resume_session(session.id)
@@ -705,6 +673,38 @@ async def test_codex_subscription_activation_pins_home_for_resume(tmp_path, monk
         await orchestrator.resume_session(session.id)
     assert session.state is SessionState.STOPPED
     assert session.config.reviewer.provider_index is None
+
+
+async def test_codex_subscription_activation_pins_home_for_resume(tmp_path, monkeypatch) -> None:
+    """A restarted worker must still use its original subscription directory."""
+    home = tmp_path / "codex-subscription"
+    orchestrator, rotator, driver, session = await _start_codex_subscription_session(
+        tmp_path, monkeypatch, home=home
+    )
+
+    assert session.config.codex_subscription_home == str(home)
+    driver.prepare_execution.assert_awaited_once()
+    assert driver.prepare_execution.await_args.kwargs["provider_binding"] == (
+        SubscriptionBinding(home)
+    )
+    await orchestrator.stop_session(session.id)
+
+    def resolve_recorded_binding(_index, *, recorded_home=None):
+        """优先沿用已记录目录，未记录时指向共享目录。"""
+        return SubscriptionBinding(home if recorded_home else tmp_path / "shared-codex")
+
+    rotator.resolve_provider_binding.side_effect = resolve_recorded_binding
+    await orchestrator.resume_session(session.id)
+    assert driver.prepare_execution.await_count == 2
+    assert driver.prepare_execution.await_args.kwargs["provider_binding"] == (
+        SubscriptionBinding(home)
+    )
+    rotator.resolve_provider_binding.assert_called_with(0, recorded_home=str(home))
+    assert rotator.ensure_provider_capability.await_args.kwargs["provider_binding"] == (
+        SubscriptionBinding(home)
+    )
+    await orchestrator.stop_session(session.id)
+    await _assert_resume_failure_keeps_session_stopped(orchestrator, session, rotator, driver)
 
     rotator.get_default_provider_index.return_value = 4
     driver.prepare_execution.side_effect = None
@@ -746,26 +746,12 @@ async def test_subscription_hook_validation_runs_outside_global_runtime_lock(
         events.append("validate")
 
     home = tmp_path / "codex-subscription"
-    rotator = MagicMock()
-    rotator.get_provider_count.return_value = 1
-    rotator.get_default_provider_index.return_value = None
-    rotator.resolve_provider_binding.return_value = SubscriptionBinding(home)
-    rotator.ensure_provider_capability = AsyncMock()
-    orchestrator = _blocking_loop_orchestrator(tmp_path, monkeypatch, auth_rotator=rotator)
-    orchestrator._runtime_lock = _RecordingLock()
-    driver = MagicMock(
-        prepare_execution=record_validate, prepare_model_and_env=MagicMock(return_value=("", {}))
-    )
-    monkeypatch.setattr(orchestrator, "_refresh_runtime_hooks", MagicMock(return_value=driver))
-
-    session = await orchestrator.start_session_with_config(
-        SessionConfig(
-            name="worker",
-            cwd=str(tmp_path),
-            runtime="codex_cli",
-            provider_index=0,
-            reviewer=SessionReviewerConfig(enabled=False),
-        )
+    orchestrator, _rotator, _driver, session = await _start_codex_subscription_session(
+        tmp_path,
+        monkeypatch,
+        home=home,
+        prepare_execution=record_validate,
+        runtime_lock=_RecordingLock(),
     )
 
     assert events[:2] == ["validate", "lock"]
@@ -778,27 +764,19 @@ async def test_codex_fresh_restart_rebinds_subscription_home(
 ) -> None:
     """A fresh run may change authentication after validation clears the old thread."""
     home = tmp_path / "codex-subscription"
-    rotator = MagicMock()
-    rotator.get_provider_count.return_value = 2
-    rotator.get_default_provider_index.return_value = None
-    rotator.resolve_provider_binding.side_effect = lambda index, *, recorded_home=None: (
-        SubscriptionBinding(home) if index == 1 else None
-    )
-    rotator.ensure_provider_capability = AsyncMock()
-    orchestrator = _blocking_loop_orchestrator(tmp_path, monkeypatch, auth_rotator=rotator)
-    driver = MagicMock(
-        prepare_execution=AsyncMock(), prepare_model_and_env=MagicMock(return_value=("", {}))
-    )
-    monkeypatch.setattr(orchestrator, "_refresh_runtime_hooks", MagicMock(return_value=driver))
+
+    def resolve_indexed_binding(index, *, recorded_home=None):
+        """按 provider 下标决定是否返回订阅绑定。"""
+        return SubscriptionBinding(home) if index == 1 else None
+
     original_index = int(starts_with_subscription)
-    session = await orchestrator.start_session_with_config(
-        SessionConfig(
-            name="worker",
-            cwd=str(tmp_path),
-            runtime="codex_cli",
-            provider_index=original_index,
-            reviewer=SessionReviewerConfig(enabled=False),
-        )
+    orchestrator, rotator, _driver, session = await _start_codex_subscription_session(
+        tmp_path,
+        monkeypatch,
+        home=home,
+        provider_count=2,
+        provider_index=original_index,
+        binding_resolver=resolve_indexed_binding,
     )
     session.native_session_id = "old-codex-thread"
     await orchestrator.apply_session_overrides(session.id, {"provider_index": 1 - original_index})
@@ -827,7 +805,7 @@ async def test_auth_error_switch_clears_native_session_before_next_driver(
     monkeypatch,
 ) -> None:
     config = AppConfig(project_dir=str(tmp_path), reviewer=ReviewerConfig(enabled=False))
-    loop = _BlockingLoop()
+    loop = BlockingLoop()
     monkeypatch.setattr(
         loop,
         "request_auth_switch_now",

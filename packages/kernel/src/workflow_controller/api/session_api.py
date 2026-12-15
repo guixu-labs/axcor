@@ -2126,7 +2126,8 @@ def _append_claude_usage_event(
     event_objs: list[Event], lines: list[dict[str, Any]], oid: str
 ) -> None:
     """尾部 usage 数据 → STEP_FINISH 事件（Phase B 瘦身 RESULT 不带 usage，
-    usage 只在 STEP_FINISH，见 docs/result-event-analysis.md §10 / §11）。"""
+    usage 只在 STEP_FINISH，见 docs/result-event-analysis.md §10 / §11）。
+    """
     import uuid as _uuid
     from datetime import UTC
     from datetime import datetime as _dt

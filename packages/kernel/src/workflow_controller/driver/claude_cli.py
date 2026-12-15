@@ -534,6 +534,14 @@ def _cwd_missing_events(
 
 _WORKSPACE_TRUST_LOCK = threading.Lock()
 _WORKSPACE_PERMISSION = "workspaceTrust"
+# 项目级设置里任一非空即要求工作区受信的键
+_PROJECT_REQUIREMENT_KEYS = (
+    "env",
+    "permissions",
+    "mcpServers",
+    "enabledMcpjsonServers",
+    "enableAllProjectMcpServers",
+)
 
 
 def _read_claude_json(path: Path) -> dict[str, Any]:
@@ -560,67 +568,103 @@ def _claude_workspace_is_trusted(workspace: Path, projects: dict[str, Any]) -> b
     return False
 
 
+def _claude_config_locations(workspace: Path, env: dict[str, str]) -> tuple[Path, Path, Path]:
+    """Resolve the config directory, settings directory and trust config file."""
+    home = Path(env.get("HOME") or Path.home())
+    config_dir_override = env.get("CLAUDE_CONFIG_DIR")
+    config_dir = (
+        (workspace / Path(config_dir_override).expanduser()).resolve()
+        if config_dir_override
+        else home.resolve()
+    )
+    settings_dir = config_dir if config_dir_override else config_dir / ".claude"
+    return config_dir, settings_dir, config_dir / ".claude.json"
+
+
+def _has_project_requirements(settings: list[dict[str, Any]], workspace: Path) -> bool:
+    """Whether any project settings file declares environment, permission or MCP requirements."""
+    for entry in settings:
+        for key in _PROJECT_REQUIREMENT_KEYS:
+            if entry.get(key):
+                return True
+    return bool(_read_claude_json(workspace / ".mcp.json").get("mcpServers"))
+
+
+def _workspace_needs_trust(workspace: Path, settings_dir: Path, managed_hooks: bool) -> bool:
+    """Whether project hooks or project-scoped settings require an accepted trust entry."""
+    settings = [
+        _read_claude_json(workspace / ".claude" / name)
+        for name in ("settings.json", "settings.local.json")
+    ]
+    requires_hooks = managed_hooks or any(entry.get("hooks") for entry in settings)
+    has_project_requirements = _has_project_requirements(settings, workspace)
+    if not requires_hooks:
+        return has_project_requirements
+    settings.append(_read_claude_json(settings_dir / "settings.json"))
+    if any(entry.get("disableAllHooks") is True for entry in settings):
+        raise ValueError("Claude CLI project hooks are disabled")
+    return True
+
+
 def _check_claude_workspace(
     workspace: Path, env: dict[str, str], managed_hooks: bool, *, prepare: bool
 ) -> None:
     """Check workspace trust and apply a permitted first grant during preparation."""
-    home = Path(env.get("HOME") or Path.home())
-    override = env.get("CLAUDE_CONFIG_DIR")
-    config_dir = (workspace / Path(override).expanduser()).resolve() if override else home.resolve()
-    settings_dir = config_dir if override else config_dir / ".claude"
-    config = config_dir / ".claude.json"
+    config_dir, settings_dir, config = _claude_config_locations(workspace, env)
     try:
         with _WORKSPACE_TRUST_LOCK:
-            settings = [
-                _read_claude_json(workspace / ".claude" / name)
-                for name in ("settings.json", "settings.local.json")
-            ]
-            requires_hooks = managed_hooks or any(entry.get("hooks") for entry in settings)
-            has_project_requirements = any(
-                entry.get(key)
-                for entry in settings
-                for key in (
-                    "env",
-                    "permissions",
-                    "mcpServers",
-                    "enabledMcpjsonServers",
-                    "enableAllProjectMcpServers",
-                )
-            ) or _read_claude_json(workspace / ".mcp.json").get("mcpServers")
-            if not requires_hooks and not has_project_requirements:
+            if not _workspace_needs_trust(workspace, settings_dir, managed_hooks):
                 return
-            if requires_hooks:
-                settings.append(_read_claude_json(settings_dir / "settings.json"))
-                if any(entry.get("disableAllHooks") is True for entry in settings):
-                    raise ValueError("Claude CLI project hooks are disabled")
             data = _read_claude_json(config)
             projects = data.setdefault("projects", {})
             if not isinstance(projects, dict):
                 raise ValueError("Claude CLI workspace trust configuration is invalid")
             trusted = _claude_workspace_is_trusted(workspace, projects)
-            if not prepare:
-                if not trusted:
-                    raise ValueError("Claude CLI workspace trust is required")
-                return
-            known = confirmed_authorizations(config_dir, "claude_cli", workspace)
-            if not trusted:
-                if _WORKSPACE_PERMISSION in known:
-                    raise ValueError("Claude CLI workspace trust was removed")
-                projects.setdefault(str(workspace), {})["hasTrustDialogAccepted"] = True
-                _atomic_write_json(config, data)
-                written = _read_claude_json(config).get("projects")
-                written_entry = written.get(str(workspace)) if isinstance(written, dict) else None
-                if (
-                    not isinstance(written_entry, dict)
-                    or written_entry.get("hasTrustDialogAccepted") is not True
-                ):
-                    raise ValueError(
-                        "Claude CLI workspace trust could not be verified after writing"
-                    )
-            if _WORKSPACE_PERMISSION not in known:
-                record_authorizations(config_dir, "claude_cli", workspace, (_WORKSPACE_PERMISSION,))
+            if prepare:
+                _grant_workspace_trust(
+                    config,
+                    data,
+                    projects,
+                    config_dir=config_dir,
+                    workspace=workspace,
+                    trusted=trusted,
+                )
+            elif not trusted:
+                raise ValueError("Claude CLI workspace trust is required")
     except (OSError, sqlite3.Error, UnicodeError, json.JSONDecodeError, KeyError, TypeError) as exc:
         raise ValueError("Could not read or prepare Claude CLI workspace trust") from exc
+
+
+def _grant_workspace_trust(
+    config: Path,
+    data: dict[str, Any],
+    projects: dict[str, Any],
+    *,
+    config_dir: Path,
+    workspace: Path,
+    trusted: bool,
+) -> None:
+    """Preparation path: apply a permitted first grant and remember the confirmation."""
+    known = confirmed_authorizations(config_dir, "claude_cli", workspace)
+    if not trusted:
+        if _WORKSPACE_PERMISSION in known:
+            raise ValueError("Claude CLI workspace trust was removed")
+        projects.setdefault(str(workspace), {})["hasTrustDialogAccepted"] = True
+        _atomic_write_json(config, data)
+        _require_written_trust(config, workspace)
+    if _WORKSPACE_PERMISSION not in known:
+        record_authorizations(config_dir, "claude_cli", workspace, (_WORKSPACE_PERMISSION,))
+
+
+def _require_written_trust(config: Path, workspace: Path) -> None:
+    """Re-read the trust config and fail unless the workspace entry is now accepted."""
+    written = _read_claude_json(config).get("projects")
+    written_entry = written.get(str(workspace)) if isinstance(written, dict) else None
+    if (
+        not isinstance(written_entry, dict)
+        or written_entry.get("hasTrustDialogAccepted") is not True
+    ):
+        raise ValueError("Claude CLI workspace trust could not be verified after writing")
 
 
 def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:

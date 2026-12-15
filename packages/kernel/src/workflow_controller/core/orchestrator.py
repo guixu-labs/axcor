@@ -29,7 +29,6 @@ from workflow_controller.config.settings import (
     DEFAULT_HOOK_SERVER_PORT,
     AppConfig,
     SessionConfig,
-    SessionReviewerConfig,
 )
 from workflow_controller.core._subagent import summarize_subagent_transcript
 from workflow_controller.core.auth_rotator.detector import LimitDetector
@@ -45,11 +44,11 @@ from workflow_controller.core.orchestrator_helpers import (
     SessionFacts as SessionFacts,
 )
 from workflow_controller.core.orchestrator_helpers import (
+    _apply_staged_session_config,
+    _await_loop_task_registration,
     _build_activation_receipt_event,
     _build_file_change_context,
-    _build_file_change_outcome,
     _build_gate_question_event,
-    _build_incomplete_file_change_outcome,
     _build_iteration_boundary_event,
     _build_manual_prompt_event,
     _build_pre_tool_use_denial,
@@ -65,18 +64,38 @@ from workflow_controller.core.orchestrator_helpers import (
     _build_session_started_event,
     _build_session_state_changed_event,
     _build_stop_requested_event,
+    _codex_worker_binding,
+    _decide_stage_feedback,
+    _drain_runtime_tasks,
+    _emit_capture_outcome,
+    _emit_plugin_verdict,
+    _emit_skip_re_review_gate,
+    _emit_stage_gate_checkpoints,
+    _fill_reviewer_snapshot,
+    _fill_worker_snapshot,
     _get_session_config,
     _get_session_facts,
+    _hook_server_startup_error,
     _is_terminal_session,
     _last_assistant_digest,
     _limit_rotation_args,
     _list_project_agent_types,
+    _mark_reviewer_provider_exhausted,
+    _notify_subagent_progress,
+    _persist_reviewer_provider,
+    _pop_file_change_context,
     _preset_resume_session,
+    _reclaim_stranded_runtime_tasks,
+    _release_instance_lock,
     _resolve_evaluator,
+    _reviewer_disabled_by_env,
     _running_loop_sessions,
     _session_has_stages,
     _session_reviewer_mode,
+    _StagedActivation,
+    _subscription_limit_error,
     _unattached_run_id,
+    _wait_with_active_budget,
 )
 from workflow_controller.core.overlay_registry import OverlayRegistry
 from workflow_controller.core.reviewer import HookDecisionEmitter, ReviewerInterceptor
@@ -98,21 +117,19 @@ from workflow_controller.hooks.server import HookServer, HookServerStartupError
 from workflow_controller.plugin.base import IterationGateResult, Plugin, compose_initial_prompt
 from workflow_controller.plugin.file_changes import (
     FileChangeContext,
-    tool_execution_outcome_event,
     tool_will_execute_event,
 )
 from workflow_controller.plugin.registry import PluginRegistry
-from workflow_controller.plugin.stages import artifacts_display
-from workflow_controller.session.events import Event, EventType, outcome_kind_for_reason
+from workflow_controller.session.events import Event, EventType
 from workflow_controller.session.manager import SessionPool
 from workflow_controller.session.session import SessionState
 from workflow_controller.store.event_router import EventStoreRouter
 from workflow_controller.watchdog.core import WatchdogCore
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Iterable, Mapping
+    from collections.abc import Awaitable, Callable, Mapping
 
-    from workflow_controller.core.auth_rotator import AuthRotator
+    from workflow_controller.core.auth_rotator import AuthProvider, AuthRotator
     from workflow_controller.core.evaluator import Evaluator
     from workflow_controller.driver.protocol import Driver, SubscriptionBinding
     from workflow_controller.session.session import Session
@@ -133,36 +150,6 @@ RUNTIME_CANCEL_DRAIN_S = 1.0
 
 class InstanceAlreadyRunningError(RuntimeError):
     """同目录已有 controller 实例运行，拒绝启动。"""
-
-
-def _consume_task_exceptions(tasks: Iterable[asyncio.Task[None]]) -> None:
-    """消费已完成 runtime task 的异常，避免事件循环关闭时重复告警。"""
-    for task in tasks:
-        if not task.cancelled():
-            task.exception()
-
-
-async def _drain_runtime_tasks(
-    tasks: Iterable[asyncio.Task[None]],
-    timeout: float,
-) -> set[asyncio.Task[None]]:
-    """有界等待 runtime task 并消费异常，返回仍未结束的 task。"""
-    task_set = set(tasks)
-    if not task_set:
-        return set()
-    done, pending = await asyncio.wait(task_set, timeout=timeout)
-    _consume_task_exceptions(done)
-    return pending
-
-
-def _release_instance_lock(instance_lock_fd: int | None) -> None:
-    """释放同目录 controller 实例锁。"""
-    if instance_lock_fd is None:
-        return
-    try:
-        fcntl.flock(instance_lock_fd, fcntl.LOCK_UN)
-    finally:
-        os.close(instance_lock_fd)
 
 
 # 等待重试的固定等待窗；可配化属后续任务，不随初版实现
@@ -371,7 +358,7 @@ class Orchestrator:
         # 同目录单实例守卫：flock 排他锁，进程退出（含 SIGKILL）时自动释放
         lock_path = self._default_project_dir / ".workflow-controller" / "controller.lock"
         lock_path.parent.mkdir(parents=True, exist_ok=True)
-        self._instance_lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR)
+        self._instance_lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
         try:
             fcntl.flock(self._instance_lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -387,38 +374,7 @@ class Orchestrator:
         self.bus.observe(EventType.ITERATION_START, self._register_session)
         self.watchdog.start()
         if self.config.hook_server.enabled:
-            self._hook_server = self._build_hook_server()
-            self._plugin_registry.load(self, self._hook_server)
-            try:
-                await self._hook_server.start()
-                self._refresh_runtime_hooks(self.config.runtime, Path(self.config.project_dir))
-            except (Exception, asyncio.CancelledError) as exc:
-                hook_server = self._hook_server
-                host = hook_server.host
-                port = self.effective_hook_server_port
-                self._hook_server = None
-                try:
-                    try:
-                        await hook_server.stop_server()
-                    except Exception as cleanup_exc:
-                        logger.warning(
-                            "Hook Server cleanup failed during startup rollback: %s",
-                            cleanup_exc,
-                        )
-                    self._plugin_registry.unload_all()
-                    await self.bus.stop()
-                finally:
-                    instance_lock_fd = self._instance_lock_fd
-                    self._instance_lock_fd = None
-                    _release_instance_lock(instance_lock_fd)
-                if isinstance(exc, asyncio.CancelledError):
-                    raise
-                message = (
-                    f"Hook Server 启动或 Claude hooks 刷新失败（{host}:{port}），"
-                    f"Workflow Controller 启动失败。{exc}"
-                )
-                logger.error(message)
-                raise HookServerStartupError(message) from exc
+            await self._start_hook_server()
 
         if self.auth_rotator is not None:
             self._limit_detector = LimitDetector(
@@ -452,12 +408,9 @@ class Orchestrator:
             runtime=session.config.runtime or self.config.runtime,
             cwd=session.config.cwd or None,
         )
-        provider = self.auth_rotator.get_provider(replacement)
-        session.config.provider_index = replacement
-        session.native_session_id = None
-        if provider.model:
-            session.config.model = provider.model
-        await self.pool.persist(session)
+        await self._apply_session_provider_replacement(
+            session, self.auth_rotator.get_provider(replacement), replacement
+        )
         loop = self._loops.get(session_id)
         if loop is not None:
             loop.request_auth_switch_now()
@@ -946,7 +899,9 @@ class Orchestrator:
         if session is None:
             return False
 
-        outcome = await self._await_loop_task_registration(session, session_id, deadline, timeout)
+        outcome = await _await_loop_task_registration(
+            session, session_id, deadline, timeout, self._loop_tasks.get
+        )
         if isinstance(outcome, bool):
             return outcome
         task = outcome
@@ -966,7 +921,7 @@ class Orchestrator:
             return await self._shield_wait_outcome(session, task)
 
         interval = getattr(self, "_reconcile_interval", 30.0)
-        return await self._wait_with_active_budget(session_id, task, timeout, interval)
+        return await _wait_with_active_budget(self.pool, session_id, task, timeout, interval)
 
     def running_loop_sessions(self) -> list[dict[str, str]]:
         """各 loop 运行时当前监视中的 session 概要（SSE loop_update 数据源）。
@@ -1205,24 +1160,11 @@ class Orchestrator:
             await self.pool.stop_all()
             # 超时 fallback 后的有界回收：kill 断流后 task 通常毫秒级退出；
             # 若仍有 task 卡在不可中断形态，取消并短回收，无法终结时告警放行
-            if pending:
-                pending = await _drain_runtime_tasks(pending, SESSION_DRAIN_TIMEOUT_S)
-                if pending:
-                    logger.warning(
-                        "%d runtime task(s) remained after %ss drain; cancelling",
-                        len(pending),
-                        SESSION_DRAIN_TIMEOUT_S,
-                    )
-                    for task in pending:
-                        task.cancel()
-                    pending = await _drain_runtime_tasks(pending, RUNTIME_CANCEL_DRAIN_S)
-                    if pending:
-                        logger.warning(
-                            "%d runtime task(s) remained after cancellation and %ss drain; "
-                            "continuing shutdown",
-                            len(pending),
-                            RUNTIME_CANCEL_DRAIN_S,
-                        )
+            await _reclaim_stranded_runtime_tasks(
+                pending,
+                drain_timeout_s=SESSION_DRAIN_TIMEOUT_S,
+                cancel_drain_s=RUNTIME_CANCEL_DRAIN_S,
+            )
             # 4. Unload plugins + stop services
             self._plugin_registry.unload_all()
             if self._reviewer:
@@ -1241,6 +1183,42 @@ class Orchestrator:
             host=self.config.hook_server.host,
         )
         generator.write_settings((project_dir or Path.cwd()).resolve())
+
+    async def _start_hook_server(self) -> None:
+        """启动 hook server 并刷新 runtime hooks；失败时回滚已启动的部分再抛启动错误。"""
+        self._hook_server = self._build_hook_server()
+        self._plugin_registry.load(self, self._hook_server)
+        try:
+            await self._hook_server.start()
+            self._refresh_runtime_hooks(self.config.runtime, Path(self.config.project_dir))
+        except (Exception, asyncio.CancelledError) as exc:
+            hook_server = self._hook_server
+            host = hook_server.host
+            port = self.effective_hook_server_port
+            self._hook_server = None
+            try:
+                await self._roll_back_hook_server_start(hook_server)
+            finally:
+                instance_lock_fd = self._instance_lock_fd
+                self._instance_lock_fd = None
+                _release_instance_lock(instance_lock_fd)
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+            message = _hook_server_startup_error(host, port, exc)
+            logger.error(message)
+            raise HookServerStartupError(message) from exc
+
+    async def _roll_back_hook_server_start(self, hook_server: HookServer) -> None:
+        """启动失败的回滚：停 hook server（再失败只告警）、卸载插件、停总线。"""
+        try:
+            await hook_server.stop_server()
+        except Exception as cleanup_exc:
+            logger.warning(
+                "Hook Server cleanup failed during startup rollback: %s",
+                cleanup_exc,
+            )
+        self._plugin_registry.unload_all()
+        await self.bus.stop()
 
     def _refresh_runtime_hooks(self, runtime: str | None, project_dir: Path) -> Driver:
         """让具体 driver 准备自己的本地 hook 配置。"""
@@ -1350,6 +1328,22 @@ class Orchestrator:
         """
         # Materialize configuration defaults before the runtime starts so
         # global provider/reviewer changes cannot affect this session later.
+        staged = await self._stage_session_activation(session, fresh=fresh)
+
+        # Runtime preparation may spawn a process and must not hold the global lock.
+        await session.prepare_execution(staged.driver, staged.binding, staged.config)
+
+        async with self._runtime_lock:
+            started = await self._start_staged_session(
+                session, staged, prepare=prepare, fresh=fresh
+            )
+        if started:
+            logger.info("Activated independent runtime for session %s", session.id)
+
+    async def _stage_session_activation(
+        self, session: Session, *, fresh: bool
+    ) -> _StagedActivation:
+        """锁外准备段：定格配置默认值、校验 provider 绑定、装配 driver 与会话回调。"""
         original_config = session.config.model_copy(deep=True)
         original_native_id = session.native_session_id
         config = original_config.model_copy(deep=True)
@@ -1359,9 +1353,7 @@ class Orchestrator:
         binding = await self._validate_session_provider_bindings(
             config, original_native_id, fresh=fresh
         )
-        subscription_home = str(binding.home) if binding is not None else None
-        project_dir = Path(config.cwd)
-        driver = self._refresh_runtime_hooks(config.runtime, project_dir)
+        driver = self._refresh_runtime_hooks(config.runtime, Path(config.cwd))
         # 状态迁移事件接线：钩子随激活安装，session 终身有效（去激活后仍可发射）
         session.set_state_change_hook(self._schedule_session_state_event)
         session.set_outcome_emitter(self._emit_session_outcome_event)
@@ -1369,8 +1361,7 @@ class Orchestrator:
         # Set up session
         if self.auth_rotator is not None:
             session.set_auth_rotator(self.auth_rotator)
-        driver_hooks = self.make_driver_hooks(session.id)
-        session.set_driver_hooks(driver_hooks)
+        session.set_driver_hooks(self.make_driver_hooks(session.id))
         session.set_provider_change_callback(
             lambda provider_index, model: self._persist_session_provider(
                 session,
@@ -1378,55 +1369,60 @@ class Orchestrator:
                 model,
             ),
         )
+        return _StagedActivation(
+            config, original_config, original_native_id, binding, driver, snapshots_changed
+        )
 
-        # Runtime preparation may spawn a process and must not hold the global lock.
-        await session.prepare_execution(driver, binding, config)
+    async def _start_staged_session(
+        self,
+        session: Session,
+        staged: _StagedActivation,
+        *,
+        prepare: Callable[[], Awaitable[None]] | None,
+        fresh: bool,
+    ) -> bool:
+        """锁内启动段：复查准备期上下文未变，落快照后拉起 loop 任务并记账。
 
-        async with self._runtime_lock:
-            existing = self._loop_tasks.get(session.id)
-            if existing is not None and not existing.done():
-                return
-            if session.config != original_config or session.native_session_id != original_native_id:
-                raise ValueError(
-                    "Session execution context changed during preparation. Retry activation."
-                )
-            if snapshots_changed:
-                session.config.provider_index = config.provider_index
-                session.config.model = config.model
-                session.config.reviewer = config.reviewer
-            if prepare is not None:
-                await prepare()
-            if fresh:
-                session.reset()
-            if fresh or session.config.codex_subscription_home != subscription_home:
-                session.config.codex_subscription_home = subscription_home
-                if subscription_home:
-                    session.config.runtime = "codex_cli"
-                snapshots_changed = True
-            if snapshots_changed:
-                await self.pool.persist(session)
-            await self._ensure_session_reviewer(session)
-            loop = self._new_loop(session.id)
-            evaluator = self._resolve_evaluator(session.config)
-            loop.configure_for_session(session, evaluator)
-            await loop.take_over(session)
-            from workflow_controller.support.tasks import spawn
-
-            task = spawn(
-                self._run_session_runtime(session.id, loop),
-                name=f"workflow-controller-session-{session.id}",
+        返回 False 表示已有在跑的 runtime（并发重复激活），本次未启动。
+        """
+        existing = self._loop_tasks.get(session.id)
+        if existing is not None and not existing.done():
+            return False
+        if (
+            session.config != staged.original_config
+            or session.native_session_id != staged.original_native_id
+        ):
+            raise ValueError(
+                "Session execution context changed during preparation. Retry activation."
             )
-            self._loops[session.id] = loop
-            self._loop_tasks[session.id] = task
-            self._single_loop = loop
-            # 显式归属锁内落账：激活成功才记账，且不给「已运行不在记录」留窗口
-            if session.config.run_id is not None and self._post_attach_hook is not None:
-                await self._post_attach_hook(session)
-            # 激活回执：本次激活运行时就绪且归属已落账的观测点
-            # （并发重复激活不重发；pause 后 play/resume/restart 是重激活，每次都发）
-            await self._emit_activation_receipt(session)
+        changed = await _apply_staged_session_config(session, staged, prepare=prepare, fresh=fresh)
+        if changed:
+            await self.pool.persist(session)
+        await self._ensure_session_reviewer(session)
+        loop = self._new_loop(session.id)
+        evaluator = self._resolve_evaluator(session.config)
+        loop.configure_for_session(session, evaluator)
+        await loop.take_over(session)
+        self._register_session_runtime(session, loop)
+        # 显式归属锁内落账：激活成功才记账，且不给「已运行不在记录」留窗口
+        if session.config.run_id is not None and self._post_attach_hook is not None:
+            await self._post_attach_hook(session)
+        # 激活回执：本次激活运行时就绪且归属已落账的观测点
+        # （并发重复激活不重发；pause 后 play/resume/restart 是重激活，每次都发）
+        await self._emit_activation_receipt(session)
+        return True
 
-        logger.info("Activated independent runtime for session %s", session.id)
+    def _register_session_runtime(self, session: Session, loop: SingleLoopEngine) -> None:
+        """拉起 runtime 任务并登记进 loop/任务注册表。"""
+        from workflow_controller.support.tasks import spawn
+
+        task = spawn(
+            self._run_session_runtime(session.id, loop),
+            name=f"workflow-controller-session-{session.id}",
+        )
+        self._loops[session.id] = loop
+        self._loop_tasks[session.id] = task
+        self._single_loop = loop
 
     def _schedule_session_state_event(
         self,
@@ -1537,51 +1533,19 @@ class Orchestrator:
         from workflow_controller.driver.factory import resolve_runtime
 
         config = staged if staged is not None else session.config
-        changed = False
         runtime = resolve_runtime(config.runtime or self.config.runtime)
         if not fresh and config.codex_subscription_home and runtime != "codex_cli":
             raise ValueError("Codex subscription session requires the Codex CLI runtime")
-        if (
-            config.provider_index is None
-            and self.auth_rotator is not None
-            and runtime != "codex_cli"
-        ):
-            config.provider_index = self.auth_rotator.get_default_provider_index(
-                runtime,
-            )
-            if config.provider_index is not None and not config.model:
-                provider = self.auth_rotator.get_provider(config.provider_index)
-                config.model = provider.model
-            changed = True
-        if config.reviewer is None:
-            rc = self.config.reviewer
-            reviewer_provider = (
-                self.auth_rotator.get_default_provider_index(capability="reviewer")
-                if self.auth_rotator is not None
-                else None
-            )
-            config.reviewer = SessionReviewerConfig(
-                enabled=rc.enabled,
-                mode=self._reviewer_mode,
-                model=rc.model,
-                provider_index=reviewer_provider,
-                timeout_seconds=rc.timeout_seconds,
-                thinking_mode=rc.thinking_mode,
-                thinking_budget_tokens=rc.thinking_budget_tokens,
-                max_tokens=rc.max_tokens,
-                task_goal=str((config.criteria or {}).get("task_goal") or rc.task_goal),
-            )
-            changed = True
-        elif config.reviewer.provider_index is None and self.auth_rotator is not None:
-            config.reviewer.provider_index = self.auth_rotator.get_default_provider_index(
-                capability="reviewer"
-            )
-            if config.reviewer.provider_index is not None and not config.reviewer.model:
-                provider = self.auth_rotator.get_provider(
-                    config.reviewer.provider_index,
-                )
-                config.reviewer.model = provider.model or ""
-            changed = True
+        worker_changed = _fill_worker_snapshot(
+            config, runtime=runtime, auth_rotator=self.auth_rotator
+        )
+        reviewer_changed = _fill_reviewer_snapshot(
+            config,
+            default_reviewer=self.config.reviewer,
+            reviewer_mode=self._reviewer_mode,
+            auth_rotator=self.auth_rotator,
+        )
+        changed = worker_changed or reviewer_changed
         if changed and staged is None:
             await self.pool.persist(session)
         return changed
@@ -1606,23 +1570,9 @@ class Orchestrator:
                 raise ValueError(f"no provider matches worker runtime {runtime}")
         else:
             if runtime == "codex_cli":
-                if not 0 <= config.provider_index < rotator.get_provider_count():
-                    raise ValueError(f"invalid Codex provider index: {config.provider_index}")
-                binding = rotator.resolve_provider_binding(
-                    config.provider_index,
-                    recorded_home=None if fresh else config.codex_subscription_home,
+                binding = _codex_worker_binding(
+                    rotator, config, native_session_id=native_session_id, fresh=fresh
                 )
-                subscription_home = str(binding.home) if binding is not None else None
-                if (
-                    not fresh
-                    and (native_session_id or config.codex_subscription_home)
-                    and config.codex_subscription_home != subscription_home
-                ):
-                    raise ValueError(
-                        "Codex session belongs to a different authentication configuration"
-                    )
-                if subscription_home and config.cli_wrapper:
-                    raise ValueError("Codex ChatGPT subscription does not support CLI wrappers")
             await rotator.ensure_provider_capability(
                 config.provider_index,
                 "worker",
@@ -1630,6 +1580,13 @@ class Orchestrator:
                 cwd=config.cwd or None,
                 provider_binding=binding,
             )
+        await self._ensure_reviewer_capability(config, rotator)
+        return binding
+
+    async def _ensure_reviewer_capability(
+        self, config: SessionConfig, rotator: AuthRotator
+    ) -> None:
+        """启用且已绑定 provider 的 reviewer 须经能力校验；其余跳过。"""
         reviewer = config.reviewer
         if reviewer is not None and reviewer.enabled and reviewer.provider_index is not None:
             await rotator.ensure_provider_capability(
@@ -1637,7 +1594,6 @@ class Orchestrator:
                 "reviewer",
                 cwd=config.cwd or None,
             )
-        return binding
 
     def _unattached_run_id(self, session: Session) -> str | None:
         """失败回执的直补 run 戳：显式 run 激活前未挂靠（缓存无条目），
@@ -1683,31 +1639,12 @@ class Orchestrator:
         runtime = _build_reviewer_runtime_config(
             Path(session.config.cwd or self.config.project_dir), snapshot
         )
-
-        async def _persist_reviewer_provider(provider_index: int, model: str) -> None:
-            current = session.config.reviewer
-            if current is None:
-                return
-            current.provider_index = provider_index
-            current.model = model
-            runtime.model = model
-            await self.pool.persist(session)
-
-        async def _mark_reviewer_provider_exhausted() -> None:
-            session.last_error = "Reviewer has no available provider"
-            session.loop_status = "no"
-            session.stop_reason = "error"
-            await self.pool.persist(session)
-            # 直写终态先于引擎翻牌，loop 侧 was_terminal 守卫会抑制其重发——结局由本点独占发射
-            await session.emit_outcome(outcome_kind_for_reason(session.stop_reason))
-            loop = self._loops.get(session.id)
-            if loop is not None:
-                loop.request_stop()
-
         runner = DriverReviewerRunner(
             snapshot.provider_index,
-            on_provider_change=_persist_reviewer_provider,
-            on_provider_exhausted=_mark_reviewer_provider_exhausted,
+            on_provider_change=partial(_persist_reviewer_provider, self.pool, session, runtime),
+            on_provider_exhausted=partial(
+                _mark_reviewer_provider_exhausted, self.pool, session, self._request_loop_stop
+            ),
         )
         if self.auth_rotator is not None:
             runner.set_auth_rotator(self.auth_rotator)
@@ -1719,6 +1656,12 @@ class Orchestrator:
         )
         await reviewer.start()
         self._session_reviewers[session.id] = reviewer
+
+    def _request_loop_stop(self, session_id: str) -> None:
+        """请求该会话的 loop 停止；无在跑 loop 时无事发生。"""
+        loop = self._loops.get(session_id)
+        if loop is not None:
+            loop.request_stop()
 
     def _resolve_evaluator(self, session_config: SessionConfig) -> Evaluator:
         return _resolve_evaluator(
@@ -1737,16 +1680,7 @@ class Orchestrator:
             return False
         scope, reset_at, error_source = self._limit_rotation_args(event)
         rotator = self.auth_rotator
-        binding = rotator.resolve_provider_binding(
-            session.config.provider_index,
-            recorded_home=session.config.codex_subscription_home,
-        )
-        binding_changed = (str(binding.home) if binding is not None else None) != (
-            session.config.codex_subscription_home
-        )
-        uses_default_binding = binding is None or binding == rotator.resolve_provider_binding(
-            session.config.provider_index
-        )
+        binding_changed, uses_default_binding = self._limit_binding_state(rotator, session)
         replacement = None
         if not binding_changed and uses_default_binding:
             replacement = rotator.rotate_bound_provider(
@@ -1758,34 +1692,13 @@ class Orchestrator:
             )
             replacement = await self._ensure_replacement_provider(rotator, session, replacement)
         if replacement is None:
-            error = "No available provider after rate limit"
-            if binding_changed:
-                error = "Codex session belongs to a different authentication configuration"
-            elif session.config.codex_subscription_home:
-                raw_error = event.data.get("raw")
-                if isinstance(raw_error, str) and raw_error:
-                    error = raw_error
-                else:
-                    error = (
-                        "Run codex login for the configured ChatGPT subscription"
-                        if scope == "auth_error"
-                        else "ChatGPT subscription usage limit reached"
-                    )
-            await session.stop(reason="auth_error")
-            if session.id in self._loops:
-                await self.deactivate_session(session, pause=False)
-            session.last_error = error
-            session.state = SessionState.FAILED
-            session.loop_status = "no"
-            session.stop_reason = "error"
-            await self.pool.persist(session)
+            await self._fail_session_after_limit(
+                session, event, scope=scope, binding_changed=binding_changed
+            )
             return True
-        session.config.provider_index = replacement
-        session.native_session_id = None
-        provider = rotator.get_provider(replacement)
-        if provider.model:
-            session.config.model = provider.model
-        await self.pool.persist(session)
+        await self._apply_session_provider_replacement(
+            session, rotator.get_provider(replacement), replacement
+        )
         loop = self._loops.get(session.id)
         if loop is not None:
             loop.request_auth_switch_now()
@@ -1796,6 +1709,48 @@ class Orchestrator:
             scope,
         )
         return True
+
+    def _limit_binding_state(self, rotator: AuthRotator, session: Session) -> tuple[bool, bool]:
+        """限额事件的绑定状态：(记录的订阅家目录是否已变, 是否仍用默认绑定)。"""
+        binding = rotator.resolve_provider_binding(
+            session.config.provider_index,
+            recorded_home=session.config.codex_subscription_home,
+        )
+        binding_changed = (str(binding.home) if binding is not None else None) != (
+            session.config.codex_subscription_home
+        )
+        uses_default_binding = binding is None or binding == rotator.resolve_provider_binding(
+            session.config.provider_index
+        )
+        return binding_changed, uses_default_binding
+
+    async def _fail_session_after_limit(
+        self, session: Session, event: Event, *, scope: str, binding_changed: bool
+    ) -> None:
+        """无可轮换 provider：按限额来源落失败原因，停运行时并直写终态。"""
+        error = "No available provider after rate limit"
+        if binding_changed:
+            error = "Codex session belongs to a different authentication configuration"
+        elif session.config.codex_subscription_home:
+            error = _subscription_limit_error(event, scope)
+        await session.stop(reason="auth_error")
+        if session.id in self._loops:
+            await self.deactivate_session(session, pause=False)
+        session.last_error = error
+        session.state = SessionState.FAILED
+        session.loop_status = "no"
+        session.stop_reason = "error"
+        await self.pool.persist(session)
+
+    async def _apply_session_provider_replacement(
+        self, session: Session, provider: AuthProvider, replacement: int
+    ) -> None:
+        """把轮换到的 provider 写回会话绑定并持久化（原生会话随之作废）。"""
+        session.config.provider_index = replacement
+        session.native_session_id = None
+        if provider.model:
+            session.config.model = provider.model
+        await self.pool.persist(session)
 
     async def _ensure_replacement_provider(
         self, rotator: AuthRotator, session: Session, replacement: int | None
@@ -1828,12 +1783,7 @@ class Orchestrator:
         rc = self.config.reviewer
         if not rc.enabled:
             return
-        if os.environ.get("WORKFLOW_CONTROLLER_REVIEWER_DISABLED", "").strip() not in (
-            "",
-            "0",
-            "false",
-            "False",
-        ):
+        if _reviewer_disabled_by_env():
             logger.info("reviewer disabled via WORKFLOW_CONTROLLER_REVIEWER_DISABLED")
             return
 
@@ -2031,7 +1981,8 @@ class Orchestrator:
             if agent_id:
                 self._cli_to_workflow_controller_session[agent_id] = mig_session_id
             await self._subagents.on_start(mig_session_id, data)
-            await self._notify_subagent_progress(
+            await _notify_subagent_progress(
+                self.pool,
                 mig_session_id,
                 str(data.get("agent_id") or ""),
                 started=True,
@@ -2042,7 +1993,8 @@ class Orchestrator:
         mig_session_id = await self._resolve_hook_session(session_id)
         if not mig_session_id:
             return
-        await self._notify_subagent_progress(
+        await _notify_subagent_progress(
+            self.pool,
             mig_session_id,
             str(data.get("agent_id") or ""),
             started=False,
@@ -2053,24 +2005,6 @@ class Orchestrator:
         data["content"] = content
         data["total_tokens"] = total_tokens
         await self._subagents.on_stop(mig_session_id, data)
-
-    async def _notify_subagent_progress(
-        self,
-        session_id: str,
-        child_thread_id: str,
-        *,
-        started: bool,
-    ) -> None:
-        """经会话桥把 Subagent 生命周期对账给当前进度监视器。"""
-        session = self.pool.get(session_id)
-        hooks = session.driver_hooks if session is not None else None
-        bridge = hooks.subagent_progress_bridge if hooks is not None else None
-        if bridge is None:
-            return
-        if started:
-            await bridge.notify_started(child_thread_id)
-        else:
-            await bridge.notify_stopped(child_thread_id)
 
     def _register_reviewer_interceptors(self) -> None:
         """Construct + register the reviewer control-event interceptor.
@@ -2146,14 +2080,13 @@ class Orchestrator:
             # 看到重复行). Mirrors _decide_stop (翻译/副作用分层：副作用层归
             # 框架，但 plugin vs reviewer 的可见事件各自 owns).
             if result.source:
-                await self._hook_decision_emitter.emit(
+                await _emit_plugin_verdict(
+                    self._hook_decision_emitter,
                     session_id,
                     "stop_hook_plugin",
-                    {
-                        "action": result.action,
-                        "feedback": result.feedback,
-                        "rationale": result.reason or f"gate:{result.action}",
-                    },
+                    result.action,
+                    result.feedback,
+                    result.reason or f"gate:{result.action}",
                 )
             return IterationGateResult(
                 action=result.action,  # type: ignore[arg-type]
@@ -2183,14 +2116,23 @@ class Orchestrator:
         if not isinstance(last_idx, int):
             last_idx = -1
         if done_index <= last_idx:
-            return await self._emit_skip_re_review_gate(
-                mig_session_id, done, nxt, done_index, last_idx
+            return await _emit_skip_re_review_gate(
+                self._hook_decision_emitter,
+                mig_session_id,
+                done,
+                nxt,
+                done_index,
+                last_idx,
             )
 
         session_obj.mark_stage_reviewed(done_index)
 
-        feedback, rationale, reviewer, reviewer_mode = await self._decide_stage_feedback(
-            session_obj, done, nxt
+        feedback, rationale, llm_reviewed = await _decide_stage_feedback(
+            done,
+            nxt,
+            last_worker_text=session_obj.last_worker_text,
+            reviewer=self.reviewer_for(session_obj.id),
+            reviewer_mode=self.get_reviewer_mode(session_obj.id),
         )
 
         # Per-stage 检查点：先发门禁结构通过（stop_hook_plugin），再发
@@ -2198,120 +2140,16 @@ class Orchestrator:
         # gate_pass 放 review_stage 之后 emit，让两个检查点成对出现在同一
         # timestamp，避免 13s 的 LLM 调用把两者割裂（gate_pass 假早、reviewer
         # 真晚，前端看到脱节的两个事件）。
-        await self._emit_stage_gate_checkpoints(
-            session_obj,
+        await _emit_stage_gate_checkpoints(
+            self._hook_decision_emitter,
+            mig_session_id,
             done,
             nxt,
             feedback,
             rationale,
-            reviewer is not None and reviewer_mode != "manual",
+            llm_reviewed,
         )
         return IterationGateResult(action="block", feedback=feedback, reason=rationale)
-
-    async def _emit_skip_re_review_gate(
-        self,
-        mig_session_id: str,
-        done: dict[str, Any],
-        nxt: dict[str, Any],
-        done_index: int,
-        last_idx: int,
-    ) -> IterationGateResult:
-        """已审过的阶段免重审：发 skip 检查点并返回继续推进的 block 结果。"""
-        skipped = (
-            f"✓「{done['name']}」阶段已审，继续等待产出「{nxt['name']}」阶段"
-            f"（产出 {artifacts_display(nxt)}），做完停下汇报，不要连做后面的阶段。"
-        )
-        logger.info(
-            "reviewer: skip re-review for %s (done_index=%d <= last_reviewed=%d)",
-            done["name"],
-            done_index,
-            last_idx,
-        )
-        # 审查 block 同步 await（非 fire-and-forget），确保它在 gate 返回、
-        # loop 进入下一轮发 User Message 之前 emit——否则审查事件会晚于
-        # User Message 出现（与下面 advance 路径的 reviewer verdict 对称）。
-        await self._hook_decision_emitter.emit(
-            mig_session_id,
-            "stop_hook_plugin",
-            {
-                "action": "block",
-                "feedback": skipped,
-                "rationale": f"stage:{done['name']}->skip",
-            },
-        )
-        return IterationGateResult(
-            action="block", feedback=skipped, reason=f"stage:{done['name']}->skip"
-        )
-
-    async def _decide_stage_feedback(
-        self,
-        session_obj: Session,
-        done: dict[str, Any],
-        nxt: dict[str, Any],
-    ) -> tuple[str, str, ReviewerService | None, str]:
-        """per-stage 语义判定（manual 模式或无 reviewer 时直通）。
-
-        返回 (feedback, rationale, reviewer, reviewer_mode)；reviewer/mode
-        取判定前的读数（与原实现一致，事件命名不受判定期间换挡影响）。
-        """
-        reviewer = self.reviewer_for(session_obj.id)
-        reviewer_mode = self.get_reviewer_mode(session_obj.id)
-        if reviewer_mode == "manual" or reviewer is None:
-            feedback = (
-                f"✓「{done['name']}」阶段通过门禁。现在做「{nxt['name']}」阶段"
-                f"（产出 {artifacts_display(nxt)}），做完停下汇报，不要连做后面的阶段。"
-            )
-            rationale = f"stage:{done['name']}->advance(manual)"
-        else:
-            decision = await reviewer.review_stage(
-                session_obj.last_worker_text,
-                done,
-                nxt,
-            )
-            if not decision.feedback:
-                feedback = (
-                    f"✓「{done['name']}」阶段通过审查。现在做「{nxt['name']}」阶段"
-                    f"（产出 {artifacts_display(nxt)}），做完停下汇报，不要连做后面的阶段。"
-                )
-                rationale = decision.rationale or f"stage:{done['name']}->advance"
-            else:
-                feedback = decision.feedback
-                rationale = decision.rationale or f"stage:{done['name']}->redo"
-        return feedback, rationale, reviewer, reviewer_mode
-
-    async def _emit_stage_gate_checkpoints(
-        self,
-        session_obj: Session,
-        done: dict[str, Any],
-        nxt: dict[str, Any],
-        feedback: str,
-        rationale: str,
-        llm_reviewed: bool,
-    ) -> None:
-        """per-stage 检查点对：门禁结构通过 + 语义判定（llm_reviewed 决定事件名）。"""
-        mig_session_id = session_obj.id
-        await self._hook_decision_emitter.emit(
-            mig_session_id,
-            "stop_hook_plugin",
-            {
-                "action": "gate_pass",
-                "feedback": "交 reviewer 审语义",
-                "rationale": f"门禁 ✓「{done['name']}」结构通过",
-            },
-        )
-        logger.info(
-            "reviewer: per-stage %s for %s (next=%s)",
-            done["name"],
-            mig_session_id[:12],
-            nxt["name"],
-        )
-        # 审查 block 同步 await（非 create_task fire-and-forget），确保它在 gate 返回、
-        # loop 进入下一轮发 User Message 之前 emit——否则审查事件会晚于 User Message 出现。
-        await self._hook_decision_emitter.emit(
-            mig_session_id,
-            "stop_hook_llm" if llm_reviewed else "stop_hook_plugin",
-            {"action": "block", "feedback": feedback, "rationale": rationale},
-        )
 
     async def _handle_pre_tool_use_request(
         self,
@@ -2402,22 +2240,14 @@ class Orchestrator:
         data: dict[str, Any],
     ) -> None:
         tool_use_id = str(data.get("tool_use_id") or "")
-        context = self._file_change_contexts.pop((session_id, tool_use_id), None)
-        if context is None:
-            candidates = [
-                key
-                for key, value in self._file_change_contexts.items()
-                if key[0] == session_id and value.tool_name == data.get("tool_name")
-            ]
-            if len(candidates) == 1:
-                context = self._file_change_contexts.pop(candidates[0])
+        context = _pop_file_change_context(
+            self._file_change_contexts, session_id, tool_use_id, data.get("tool_name")
+        )
         if context is None:
             return
-        outcome = _build_file_change_outcome(data, context)
-        try:
-            await self.bus.emit(tool_execution_outcome_event(context, outcome))
-        except Exception:
-            logger.exception("file-change post capture failed open")
+        await _emit_capture_outcome(
+            self.bus, context, data, failure_log="file-change post capture failed open"
+        )
 
     async def _close_file_change_contexts(self, session_id: str) -> None:
         pending = [
@@ -2426,11 +2256,9 @@ class Orchestrator:
             if key[0] == session_id
         ]
         for context in pending:
-            try:
-                outcome = _build_incomplete_file_change_outcome(context)
-                await self.bus.emit(tool_execution_outcome_event(context, outcome))
-            except Exception:
-                logger.exception("file-change session cleanup failed open")
+            await _emit_capture_outcome(
+                self.bus, context, None, failure_log="file-change session cleanup failed open"
+            )
 
     async def _decide_pre_tool_use(
         self,
@@ -2592,39 +2420,6 @@ class Orchestrator:
             _build_session_auto_event(session_id, action, config, resume_native_session_id)
         )
 
-    async def _await_loop_task_registration(
-        self,
-        session: Session,
-        session_id: str,
-        deadline: float | None,
-        timeout: float | None,
-    ) -> asyncio.Task[None] | bool | None:
-        """等 runtime task 注册（resume 窗口防护）。
-
-        返回 task（含 None：有界轮询耗尽仍未注册）交调用方继续；返回
-        bool 表示已有提前结论（真停止=已 drain，deadline 到点=未 drain）。
-        """
-        budget = 150 if timeout is not None else 600
-        polled = 0
-        while True:
-            task = self._loop_tasks.get(session_id)
-            if task is not None:
-                return task
-            if session.loop_status != "yes":
-                # 真停止（非 resume 窗口），无 runtime = 已 drain（含直接
-                # stop 的 session：loop_status=no 且从未注册过 task）。
-                return True
-            if deadline is not None:
-                remaining = deadline - asyncio.get_running_loop().time()
-                if remaining <= 0:
-                    return False
-                await asyncio.sleep(min(0.1, remaining))
-                continue
-            if polled >= budget:
-                return None
-            await asyncio.sleep(0.1)
-            polled += 1
-
     async def _shield_wait_outcome(self, session: Session, task: asyncio.Task[None]) -> bool:
         """无预算等待：shield 依附 task；取消/异常按 loop_status 下结论。"""
         try:
@@ -2632,36 +2427,3 @@ class Orchestrator:
             return True
         except (asyncio.CancelledError, Exception):
             return session.loop_status != "yes"
-
-    async def _wait_with_active_budget(
-        self,
-        session_id: str,
-        task: asyncio.Task[None],
-        timeout: float,
-        interval: float,
-    ) -> bool:
-        """按实际运行时长核对预算的等待：每轮先查余额再等待（暂停不计时）。
-
-        已用时长经 active_elapsed() 实时含进行中运行段（挂死的 query 没人
-        settle，只看累计值会让预算永不耗尽）。暂停期间 active_seconds 冻结
-        （loop 记账），余额不减、继续等。
-        """
-        while True:
-            if task.done():
-                return True
-            s = self.pool.get(session_id)
-            if s is None:
-                return False
-            if s.state.value == "idle" and s.stop_reason == "user_pause":
-                wait = interval  # 暂停中：不计时，等恢复
-            else:
-                budget_left = timeout - s.active_elapsed()
-                if budget_left <= 0:
-                    return False
-                wait = min(interval, budget_left)
-            try:
-                await asyncio.wait_for(asyncio.shield(task), timeout=wait)
-                return True
-            except TimeoutError:
-                if task.done():
-                    return True

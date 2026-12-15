@@ -36,15 +36,16 @@ __all__ = [
 
 import asyncio
 import json
-import sqlite3
 import threading
 from dataclasses import asdict, dataclass
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 
 from workflow_controller.core.workspace.scope_tree import ScopeKind
+from workflow_controller.support.sqlite import open_sqlite_connection
 
 if TYPE_CHECKING:
+    import sqlite3
     from pathlib import Path
 
 
@@ -172,15 +173,16 @@ def _tree_scope_ids(conn: sqlite3.Connection, root_scope_id: str) -> set[str]:
     frontier = [root_scope_id]
     while frontier:
         placeholders = ",".join("?" for _ in frontier)
-        children = [
-            str(row[0])
-            for row in conn.execute(
-                "SELECT DISTINCT scope_id FROM scope_checkpoints"
-                f" WHERE parent_scope_id IN ({placeholders})",
-                frontier,
-            ).fetchall()
-            if str(row[0]) not in known
-        ]
+        rows = conn.execute(
+            "SELECT DISTINCT scope_id FROM scope_checkpoints"
+            f" WHERE parent_scope_id IN ({placeholders})",
+            frontier,
+        ).fetchall()
+        children: list[str] = []
+        for row in rows:
+            scope_id = str(row[0])
+            if scope_id not in known:
+                children.append(scope_id)
         known.update(children)
         frontier = children
     return known
@@ -402,16 +404,7 @@ class CheckpointStore:
     def _connect(self) -> sqlite3.Connection:
         """懒开复用连接；首次访问核对检查点表已在库（本模块不建表）。"""
         if self._conn is None:
-            self.db_path.parent.mkdir(parents=True, exist_ok=True)
-            conn = sqlite3.connect(
-                self.db_path,
-                timeout=5.0,
-                isolation_level=None,
-                check_same_thread=False,
-            )
-            conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA busy_timeout=5000")
-            self._conn = conn
+            self._conn = open_sqlite_connection(self.db_path)
         if not self._schema_checked:
             self._require_scope_checkpoints_table(self._conn)
             self._schema_checked = True

@@ -307,13 +307,6 @@ class GraphPlugin(Plugin):
         self._register_driver(run.run_id, driver)
         return driver
 
-    def _register_driver(self, run_id: str, driver: GraphDriver) -> None:
-        """登记驱动并按插入序裁剪超出容量的陈旧条目。"""
-        self._drivers[run_id] = driver
-        if len(self._drivers) > _DRIVER_CACHE_LIMIT:
-            for stale in list(self._drivers)[:-_DRIVER_CACHE_LIMIT]:
-                del self._drivers[stale]
-
     def reload_definition(self, run: Any, driver: GraphDriver, source: Path) -> dict[str, Any]:
         """重读工作流源并翻译为换装 payload：读文件在本层，换装决策在驱动侧。
 
@@ -331,6 +324,13 @@ class GraphPlugin(Plugin):
             "program": program,
             "subgraph_plans": self._reload_subgraph_plans(driver, program),
         }
+
+    def _register_driver(self, run_id: str, driver: GraphDriver) -> None:
+        """登记驱动并按插入序裁剪超出容量的陈旧条目。"""
+        self._drivers[run_id] = driver
+        if len(self._drivers) > _DRIVER_CACHE_LIMIT:
+            for stale in list(self._drivers)[:-_DRIVER_CACHE_LIMIT]:
+                del self._drivers[stale]
 
     def _reload_subgraph_plans(
         self, driver: GraphDriver, program: translator.GraphProgram

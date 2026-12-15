@@ -31,29 +31,35 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import functools
-import hashlib
-import json
 import logging
-import re
 import shutil
-import tempfile
 import threading
-import time
-from collections import deque
-from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass, field
-from enum import StrEnum
-from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
-import yaml
-
+from workflow_controller.core import run_coordinator_helpers as _rc_helpers
 from workflow_controller.core.checkpoints import (
     CheckpointStore,
     CheckpointTrigger,
     checkpoint_to_dict,
 )
-from workflow_controller.core.run_export import RunExportService
+from workflow_controller.core.run_coordinator_helpers import (
+    LoopState as LoopState,
+)
+from workflow_controller.core.run_coordinator_helpers import (
+    RunConfig as RunConfig,
+)
+from workflow_controller.core.run_coordinator_helpers import (
+    RunRuntime as RunRuntime,
+)
+from workflow_controller.core.run_coordinator_helpers import (
+    _DriverError as _DriverError,
+)
+from workflow_controller.core.run_coordinator_helpers import (
+    _Reconciler,
+)
+from workflow_controller.core.run_coordinator_helpers import (
+    next_loop_state as next_loop_state,
+)
 from workflow_controller.core.run_host import KILL_GRACE_S as KILL_GRACE_S
 from workflow_controller.core.run_host import STOP_DRAIN_TIMEOUT_S as STOP_DRAIN_TIMEOUT_S
 from workflow_controller.core.run_host import RunHost
@@ -94,30 +100,20 @@ from workflow_controller.core.workspace.tree_runtime import WorkspaceTreeRuntime
 from workflow_controller.plugin.run_driver import (
     START_LIKE_ACTIONS,
     AllSessionsTerminal,
-    ArmTimer,
-    AwaitSessions,
     CancelTimer,
     ControlKind,
     ControlNotification,
-    DiscardSession,
     EmitEvent,
     FinishRun,
-    KillProcesses,
     OpRequest,
-    PauseRun,
     PersistDriverState,
-    ReadArtifact,
-    ReplaySessionOutcome,
     RestartSession,
     RunAction,
     RunNotification,
-    RunOccupiedError,
     RunSessionInfo,
     RunWorld,
-    SessionActivated,
     SessionControlApplied,
     SessionOutcomeNotification,
-    SessionOutcomeReplayed,
     StartProcess,
     StartSession,
 )
@@ -125,20 +121,13 @@ from workflow_controller.plugin.workspace import (
     AbandonScope,
     CommitScopeTerminal,
     IntegrateScope,
-    IntegrationLineRetracted,
     PrepareScopeWorkspace,
     RestoreCommitted,
     RetractIntegrationLine,
-    ScopeAbandoned,
-    ScopeIntegrated,
-    ScopeIntegrationRejected,
-    ScopeTerminalCommitted,
-    ScopeWorkspacePrepared,
-    WorkspaceActionFailed,
     WorkspaceScopeKind,
     WorkspaceTreeConfig,
 )
-from workflow_controller.session.events import Event, EventType, SessionOutcome
+from workflow_controller.session.events import EventType, SessionOutcome
 from workflow_controller.watchdog.fault import (
     SCOPE_QUIESCE_FAILED_RULE,
     WORKSPACE_CONFLICT_RULE,
@@ -147,14 +136,16 @@ from workflow_controller.watchdog.fault import (
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping
+    from concurrent.futures import Future, ThreadPoolExecutor
+    from pathlib import Path
 
     from workflow_controller.core.orchestrator import Orchestrator, SessionFacts
+    from workflow_controller.core.run_export import RunExportService
     from workflow_controller.core.runs import RunRecord, RunStore, SessionRunAffiliationRecord
     from workflow_controller.core.session_run_affiliation import (
         SessionRunAffiliation,
         SessionRunAffiliationService,
     )
-    from workflow_controller.core.workspace.integration import IntegrationConflict
     from workflow_controller.core.workspace.manager import BackgroundDrainHook
     from workflow_controller.core.workspace.scope_tree import ScopeRecord
     from workflow_controller.event.event_bus import EventBus
@@ -177,248 +168,6 @@ _FINAL_PROJECTION_TIMEOUT_S = (
     10.0  # 收尾投影档：与代办快照同界（宽于投影短超时、紧于 decide 守护），不因卡死驱动拖住任务退出
 )
 _DECIDE_POOL_PER_FORMAT = 2  # 每 format 分片的 decide 线程池 worker 数
-# 暂停轮维护 decide 交给驱动的回滚链回执：其余通知（成员事件、建区/集成等
-# 生命周期回执）滞留 FIFO 到 resume 后一并进 decide
-_ROLLBACK_RECEIPTS = (ScopeAbandoned, IntegrationLineRetracted, WorkspaceActionFailed)
-# 暂停轮直接派发的动作：回滚链动作与会话停止、事件、持久化；建区、出生等
-# 其余动作挂起到 resume 后补放
-_PAUSED_ROUND_ACTIONS = (
-    AbandonScope,
-    RetractIntegrationLine,
-    RestoreCommitted,
-    AwaitSessions,
-    DiscardSession,
-    CancelTimer,
-    EmitEvent,
-    PersistDriverState,
-)
-_FROZEN_ENTRY_MARKER = (
-    ".workflow-controller-entry"  # 冻结面入口清单文件名（内容 = 入口程序文件名一行）
-)
-_LAYR_CONFIG_NAME = (
-    "layr.yaml"  # layr 程序的组件面配置（从程序目录向上找，同名同序镜像 layr 侧 find_layr_config）
-)
-_RUN_ID_RE = re.compile(r"[0-9a-f]{12}")  # 与 RunStore.mint 的 uuid4().hex[:12] 同格式
-
-
-def _find_layr_config(start_dir: Path) -> Path | None:
-    """从目录向上逐级找最近的 layr.yaml（与 layr 侧的查找结构一致）。"""
-    for cand in (start_dir, *start_dir.parents):
-        p = cand / _LAYR_CONFIG_NAME
-        if p.is_file():
-            return p
-    return None
-
-
-def _copy_md_tree(src: Path, dest: Path) -> None:
-    """组件源目录里的 *.md 按源内相对结构拷贝（组件是 md 文件，其余不冻）。"""
-    for md in sorted(src.rglob("*.md")):
-        if not md.is_file():
-            continue
-        target = dest / md.relative_to(src)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(md, target)
-
-
-def _freeze_program_tree(dest: Path, program: Path) -> Path:
-    """冻结面树拷贝共享工事：程序目录全树 + 组件面，返回 dest 内入口路径。"""
-    manifest = program.parent / "manifest.json"
-    # .workflow-controller / .git 永不进冻结面：程序目录在 run 根祖先上时防自递归，
-    # 宿主状态与版本库也不是程序资产；manifest.json 不进（vendor 校验路
-    # 假设版本目录在仓库三层结构内，见 _freeze_vendor_face）
-    shutil.copytree(
-        program.parent,
-        dest,
-        dirs_exist_ok=True,
-        ignore=shutil.ignore_patterns(".workflow-controller", ".git", "manifest.json"),
-    )
-    if manifest.is_file():
-        _freeze_vendor_face(manifest, dest)
-    else:
-        _freeze_scan_face(program.parent, dest)
-    return dest / program.name
-
-
-def _freeze_scan_face(program_dir: Path, dest: Path) -> None:
-    """无 manifest 的程序：向上找 layr.yaml，scan 各源目录拷进冻结面。
-
-    源在配置目录内 → 保持相对名落位（examples 的 ./components 原样可用）；
-    逃出配置目录或扫描配置目录本身 → 落 _frozen_scan/{i}。yaml 的 scan 路径
-    改写为冻结面内相对位置，其余键原样；解析不了就原样拷（装载报错由驱动带出）。
-    """
-    cfg = _find_layr_config(program_dir)
-    if cfg is None:
-        return
-    raw_text = cfg.read_text(encoding="utf-8")
-    try:
-        raw = yaml.safe_load(raw_text)
-    except yaml.YAMLError:
-        shutil.copy2(cfg, dest / _LAYR_CONFIG_NAME)
-        return
-    if not isinstance(raw, dict) or not isinstance(raw.get("scan"), list):
-        shutil.copy2(cfg, dest / _LAYR_CONFIG_NAME)
-        return
-    base = cfg.parent
-    for i, item in enumerate(raw["scan"]):
-        if not (isinstance(item, dict) and isinstance(item.get("path"), str)):
-            continue
-        spath = Path(item["path"]).expanduser()
-        src = spath if spath.is_absolute() else base / spath
-        if not src.is_dir():
-            continue
-        if src != base and src.is_relative_to(base):
-            rel = src.relative_to(base)
-        else:
-            rel = Path(f"_frozen_scan/{i}")
-        _copy_md_tree(src, dest / rel)
-        item["path"] = f"./{rel.as_posix()}"
-    (dest / _LAYR_CONFIG_NAME).write_text(
-        yaml.safe_dump(raw, sort_keys=False, allow_unicode=True), encoding="utf-8"
-    )
-
-
-def _freeze_vendor_face(manifest_file: Path, dest: Path) -> None:
-    """manifest 程序（目录仓库版本目录）的组件面：resolved 记录逐个从仓库
-    vendor 区取文件（sha256 核对）落冻结面 components/，并写最小 layr.yaml
-    把扫描面指过去。冻结面没有 {root}/programs/{name}/{version} 的三层深度，
-    vendor 校验路（parents[2] 找仓库根）在这里走不通——组件改走扫描面。
-    """
-    try:
-        data = json.loads(manifest_file.read_text(encoding="utf-8"))
-        resolved = data["resolved"]
-    except (OSError, ValueError, KeyError, TypeError) as e:
-        raise ValueError(f"manifest.json 读不出解析记录：{manifest_file}（{e}）") from e
-    if not isinstance(resolved, list) or not resolved:
-        return
-    root = manifest_file.parent.parents[2]  # {root}/programs/{name}/{version} → 仓库根
-    for rec in resolved:
-        if not isinstance(rec, dict):
-            raise ValueError(f"manifest resolved 记录不是映射：{rec!r}")
-        ref, ver, sha = rec.get("ref"), rec.get("resolved_version"), rec.get("sha256")
-        if not (isinstance(ref, str) and isinstance(ver, str) and isinstance(sha, str)):
-            raise ValueError(f"manifest resolved 记录缺 ref/resolved_version/sha256：{rec!r}")
-        # ref 形如 type/[来源:]名字@版本区间——来源前缀去后按 type/name 落（与
-        # 驱动侧 vendor 落位同约定）
-        type_part, _, rest = ref.partition("/")
-        name_part = rest.rsplit("@", 1)[0].rsplit(":", 1)[-1]
-        src = root / "components" / type_part / name_part / f"{ver}.md"
-        if not src.is_file():
-            raise ValueError(f"vendor 组件缺文件：{src}")
-        blob = src.read_bytes()
-        if hashlib.sha256(blob).hexdigest() != sha:
-            raise ValueError(f"vendor 组件校验不过（sha256 不符）：{src}")
-        target = dest / "components" / type_part / name_part / f"{ver}.md"
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(blob)
-    (dest / _LAYR_CONFIG_NAME).write_text(
-        "scan:\n  - { name: vendor, path: ./components }\n", encoding="utf-8"
-    )
-
-
-@dataclass(frozen=True)
-class RunConfig:
-    """显式 run 的创建参数面（format 为 None 表示纯容器）。"""
-
-    format: str | None = None
-    params: dict[str, str] = field(default_factory=dict)
-    labels: dict[str, str] = field(default_factory=dict)
-    program_ref: str = ""
-    work_dir: str | None = None
-    max_parallel: int | None = None
-
-
-class LoopState(StrEnum):
-    """run 任务的显式状态机（决策循环内部）。"""
-
-    BOOTING = "booting"
-    RUNNING = "running"
-    PAUSED = "paused"  # 入口谓词：用户暂停档
-    DRAINING = "draining"  # 入口动作：终态收尾轮
-    EXITED = "exited"
-
-
-def next_loop_state(state: LoopState, *, user_paused: bool, terminal: bool) -> LoopState:
-    """循环状态迁移表单点；FinishRun 落账由调用方直接退出，不经本表。"""
-    return _LOOP_TRANSITIONS[(state, bool(user_paused), bool(terminal))]
-
-
-_LOOP_TRANSITIONS: dict[tuple[LoopState, bool, bool], LoopState] = {
-    (LoopState.BOOTING, False, False): LoopState.RUNNING,
-    (LoopState.BOOTING, True, False): LoopState.PAUSED,
-    (LoopState.BOOTING, False, True): LoopState.DRAINING,
-    (LoopState.BOOTING, True, True): LoopState.DRAINING,
-    (LoopState.RUNNING, False, False): LoopState.RUNNING,
-    (LoopState.RUNNING, True, False): LoopState.PAUSED,
-    (LoopState.RUNNING, False, True): LoopState.DRAINING,
-    (LoopState.RUNNING, True, True): LoopState.DRAINING,
-    (LoopState.PAUSED, False, False): LoopState.RUNNING,
-    (LoopState.PAUSED, True, False): LoopState.PAUSED,
-    (LoopState.PAUSED, False, True): LoopState.DRAINING,
-    (LoopState.PAUSED, True, True): LoopState.DRAINING,
-    (LoopState.DRAINING, False, False): LoopState.EXITED,
-    (LoopState.DRAINING, False, True): LoopState.EXITED,
-    (LoopState.DRAINING, True, False): LoopState.EXITED,
-    (LoopState.DRAINING, True, True): LoopState.EXITED,
-    (LoopState.EXITED, False, False): LoopState.EXITED,
-    (LoopState.EXITED, False, True): LoopState.EXITED,
-    (LoopState.EXITED, True, False): LoopState.EXITED,
-    (LoopState.EXITED, True, True): LoopState.EXITED,
-}
-
-
-class _DriverError(Exception):
-    """驱动失败已收口（账面已落 failed），循环应退出。"""
-
-
-@dataclass
-class RunRuntime:
-    """per-run 运行时（仅 workflow run 有）；paused 是账面状态的派生缓存。"""
-
-    run_id: str
-    format: str
-    driver: RunDriver
-    max_parallel: int | None = None  # 准入上限（None = 不限）
-    wake: asyncio.Event = field(
-        default_factory=asyncio.Event
-    )  # 通知入队即 set；挂起等待复用同一事件
-    notifications: deque[RunNotification] = field(
-        default_factory=deque
-    )  # 通知 FIFO，排空后进 decide
-    deferred: deque[RunAction] = field(
-        default_factory=deque
-    )  # 派发点冻结/准入挂起的动作，驱动不感知
-    deferred_starts: int = 0  # 挂起队列中的 Start 类计数（容量判定用）
-    in_flight: int = 0  # 在途 Start 类（含挂起，与 world 口径一致），回执为界回收
-    in_flight_contexts: set[str] = field(
-        default_factory=set
-    )  # 在途出生的 context 集（world 成员 in_flight 标记）
-    in_flight_sessions: set[str] = field(default_factory=set)  # 在途重启的成员集（同上）
-    session_ids: set[str] = field(
-        default_factory=set
-    )  # 出生成功（回执 ok）的 session 成员集；失败出生不入
-    paused: bool = False  # 账面 status/pause_reason 的派生缓存（K 唯一写者，spawn 回灌/boot 重建）
-    pause_reason: str | None = None  # 冻结谓词仅认 'user' 档；auth 挂起不冻结决策循环
-    pause_synced: bool = (
-        False  # 派生缓存已同步（组控直写置位；任务起始恢复据此跳过，防恢复覆盖直写）
-    )
-    stopping: bool = False  # 仅两处置位：终态控制收尾后 / FinishRun 落账后
-    terminal_accepted: bool = False  # 终态裁决权已归控制侧：其后驱动 FinishRun 不落账
-    poisoned: bool = False  # 驱动实例中毒弃用（超时/异常后不再调用）
-    checkpoint_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-    # 工作区树建树互斥：run 任务的建区与查询面并发到场只建一次
-    workspace_tree_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-    amt_injected: bool = False  # AllSessionsTerminal 已注入（防重复；新派发复位）
-    rounds: int = 0  # decide 轮次（超时/异常报错点名用）
-    await_tasks: set[asyncio.Task[None]] = field(default_factory=set)  # 在途 session 等待任务
-    driver_calls: set[Future[Any]] = field(
-        default_factory=set
-    )  # 在途池提交（线程退出即完成；关停代办路径的单写者依据）
-    # 暂停轮维护 decide 待跑：进入暂停态（含重启恢复到暂停态）时置位，
-    # 让崩溃前登记的回滚链在恢复后继续推进，跑过一轮即清
-    rollback_maintenance_due: bool = False
-    # 驱动已确认暂停语境（PAUSED 控制已送达，或重启恢复时工厂已按持久化状态恢复）：
-    # 维护 decide 只在确认后运行，否则驱动会按运行态调度
-    pause_acknowledged: bool = False
 
 
 class _GroupControlEngine:
@@ -706,29 +455,6 @@ class _TerminalSequencer:
         return await coord.finish_run(run_id, finish_status)
 
 
-class _Reconciler:
-    """幂等重入对账骨架：逐项隔离失败（单项告警留痕不阻断其余），整轮可重放。"""
-
-    def __init__(self, name: str, key: Callable[[Any], str] = str) -> None:
-        self._name = name
-        self._key = key
-
-    async def reconcile(
-        self, items: Iterable[Any], handle: Callable[[Any], Awaitable[None]]
-    ) -> None:
-        """逐项执行对账；单项异常告警留痕后继续。"""
-        for item in items:
-            try:
-                await handle(item)
-            except Exception:
-                logger.warning(
-                    "%s：%s 对账失败，留待下次重入",
-                    self._name,
-                    self._key(item),
-                    exc_info=True,
-                )
-
-
 class _RecoveryService:
     """boot 恢复对账组件序列：名册成员对账 → 分类判定 → 驱动重建 → 续跑拉起。
 
@@ -838,25 +564,6 @@ _WORKSPACE_SCOPE_KINDS = {
 }
 
 
-def _node_id_of_context(context: str | None) -> str | None:
-    """节点归属上下文（node=<id> 或 node=<id>/<相位>）里的节点 id；不是节点上下文返回 None。"""
-    if not context or not context.startswith("node="):
-        return None
-    return context.removeprefix("node=").partition("/")[0]
-
-
-def _workspace_conflict_payload(conflict: IntegrationConflict) -> dict[str, Any]:
-    """集成冲突的 run 键事件 payload：路径、双方身份、双侧提交与共同基准。"""
-    return {
-        "scope_id": conflict.writer_scope_id,
-        "parent_scope_id": conflict.parent_scope_id,
-        "conflict_paths": list(conflict.conflict_paths),
-        "base_commit": conflict.base_commit,
-        "writer_head": conflict.writer_head,
-        "parent_head": conflict.parent_head,
-    }
-
-
 class RunCoordinator:
     """run 平面协调器：run 生命周期、成员编排与决策循环宿主。
 
@@ -908,16 +615,12 @@ class RunCoordinator:
         )
         self._export_service: RunExportService | None = None
         self._export_service_guard = threading.Lock()
-        self._runtimes: dict[str, RunRuntime] = {}  # run_id → 运行时（仅 workflow run）
-        self._tasks: dict[str, asyncio.Task[None]] = {}  # run_id → run 任务（唯一 spawn 口登记）
-        self._workspace_trees: dict[
-            str, WorkspaceTreeRuntime
-        ] = {}  # run_id → 工作区树运行时（首个工作区动作惰性建立）
-        self._decide_pools: dict[
-            str, ThreadPoolExecutor
-        ] = {}  # format → decide 线程子池（惰性创建）
-        self._decide_pools_guard = threading.Lock()
-        self._run_kinds: dict[str, str] = {}  # run_id → kind 懒缓存（kind 不可变）
+        self._runtimes: dict[str, RunRuntime] = {}
+        self._tasks: dict[str, asyncio.Task[None]] = {}
+        self._workspace_trees: dict[str, WorkspaceTreeRuntime] = {}
+        # format → decide 线程子池（惰性创建），驱动调用与工厂调用共用
+        self._driver_pools = _rc_helpers.DriverCallPools()
+        self._run_kinds: dict[str, str] = {}
         # 重载定义串行锁：冻结/换装/入口清单推进为一次原子序列，防并发
         # 重载把对方尚未换装完成的冻结面当陈旧面清走
         self._reload_lock = asyncio.Lock()
@@ -929,56 +632,12 @@ class RunCoordinator:
 
     # ── 生命周期 ────────────────────────────────────────────────
 
-    @staticmethod
-    def _user_paused(rt: RunRuntime) -> bool:
-        """冻结谓词：仅用户暂停档冻结决策循环。"""
-        return rt.paused and rt.pause_reason == "user"
-
-    @staticmethod
-    def _idle(rt: RunRuntime) -> bool:
-        """挂起与在途不算活跃：推进条件是回执/容量事件（必 set wake），不是轮询。"""
-        return not rt.notifications
-
-    @staticmethod
-    def _drain_notifications(rt: RunRuntime) -> list[RunNotification]:
-        """整批取走 FIFO 内全部通知。"""
-        notes = list(rt.notifications)
-        rt.notifications.clear()
-        return notes
-
-    @staticmethod
-    def _drain_controls(
-        rt: RunRuntime,
-    ) -> tuple[list[ControlNotification], list[OpRequest]]:
-        """取走控制通知与应答请求，其余保序滞留 FIFO（暂停期专用，成员事件不丢失）。"""
-        ctrls: list[ControlNotification] = []
-        ops: list[OpRequest] = []
-        rest: deque[RunNotification] = deque()
-        while rt.notifications:
-            n = rt.notifications.popleft()
-            if isinstance(n, ControlNotification):
-                ctrls.append(n)
-            elif isinstance(n, OpRequest):
-                ops.append(n)
-            else:
-                rest.append(n)
-        rt.notifications.extend(rest)
-        return ctrls, ops
-
-    @staticmethod
-    def _settle_op_reply(op: OpRequest, outcome: dict[str, Any] | BaseException) -> None:
-        """回填应答；调用方已超时离场时留痕（结果未送达，操作照常落账）。"""
-        if op.reply.done():
-            logger.warning(
-                "驱动操作 %s 应答晚于调用方等待上界：结果未送达（操作仍会落账）: %r",
-                op.op,
-                outcome,
-            )
-            return
-        if isinstance(outcome, BaseException):
-            op.reply.set_exception(outcome)
-        else:
-            op.reply.set_result(outcome)
+    _user_paused = staticmethod(_rc_helpers.user_paused)
+    _idle = staticmethod(_rc_helpers.runtime_idle)
+    _drain_notifications = staticmethod(_rc_helpers.drain_notifications)
+    _drain_controls = staticmethod(_rc_helpers.drain_controls)
+    _settle_op_reply = staticmethod(_rc_helpers.settle_op_reply)
+    _drain_rollback_receipts = staticmethod(_rc_helpers.drain_rollback_receipts)
 
     def runs_data_root(self) -> Path:
         """项目级 run 数据根（各 run 根的父级）。"""
@@ -993,45 +652,10 @@ class RunCoordinator:
 
         mint 后任一步失败立即 finish(failed)，不留 pending 残行。
         """
-        fmt = config.format or ""
-        factory = self._driver_factories.get(fmt)
-        if factory is None:
-            registered = ", ".join(sorted(self._driver_factories)) or "无"
-            raise ValueError(
-                f"格式 {fmt} 没有驱动工厂（已登记：{registered}）——"
-                "工厂由插件经 get_run_driver_factories 登记"
-            )
-        program = Path(program_path)
-        params = dict(config.params)
-        run = await self._run_store.create(
-            config.program_ref,
-            fmt,
-            labels=dict(config.labels),
-            params=params,
-            status=RunStatus.PENDING,
-            kind=RunKind.WORKFLOW,
-            work_dir=config.work_dir,
-            max_parallel=config.max_parallel,
+        run, fmt, driver = await _rc_helpers.prepare_workflow_run(
+            self._run_store, self._driver_factories, self._freeze_program, config, program_path
         )
-        try:
-            frozen = self._freeze_program(run.run_id, program)
-            driver = factory.create(run, frozen, dict(config.params))
-            await self._run_store.update_status(run.run_id, RunStatus.RUNNING)
-        except RunOccupiedError as e:
-            # 占用拒绝不是启动崩溃：显式落占用原因，不贴 crash_during_start
-            await self._run_store.finish(run.run_id, RunStatus.FAILED, error=str(e))
-            raise
-        except Exception as e:
-            await self._run_store.finish(
-                run.run_id, RunStatus.FAILED, error=f"crash_during_start: {e}"
-            )
-            raise
-        self._spawn(
-            run.run_id,
-            fmt,
-            driver,
-            max_parallel=config.max_parallel,
-        )
+        self._spawn(run.run_id, fmt, driver, max_parallel=config.max_parallel)
         return await self.get_run(run.run_id)
 
     async def create_run(
@@ -1064,56 +688,18 @@ class RunCoordinator:
     async def run_state(self, run_id: str) -> dict[str, Any]:
         """通用面：run 记录 + session 表 + 进程表 + 驱动投影透传。"""
         run = await self._run_store.get(run_id)
-        sessions = [
-            {
-                "session_id": m.session_id,
-                "role": m.role,
-                "context": m.context,
-                "state": m.state,
-                "stop_reason": m.stop_reason,
-                "in_flight": m.in_flight,
-            }
-            for m in await self.list_run_sessions(run_id)
-        ]
+        session_infos = await self.list_run_sessions(run_id)
         driver: dict[str, Any] | None = None
         if run.kind == RunKind.WORKFLOW:
-            if run_id in self._runtimes:
-                with contextlib.suppress(Exception):
-                    driver = await self.driver_projection(
-                        run_id, timeout_s=STATE_PROJECTION_TIMEOUT_S
-                    )
-            # 投影应答不可用（任务忙超时 / runtime 已退出）降级：优先终态收尾
-            # 落盘的最终投影（消费面要的投影形状）；未落盘（忙时窗 / 收尾投影
-            # 软失败 / v4 前旧 run）回落盘上最新快照，快照亦缺保持 None
-            if driver is None:
-                with contextlib.suppress(Exception):
-                    driver = await self._run_store.load_driver_projection(run_id)
-            if driver is None:
-                with contextlib.suppress(Exception):
-                    driver = await self._run_store.load_driver_state(run_id)
-        rt = self._runtimes.get(run_id)
-        metrics: dict[str, Any] | None = None
-        if rt is not None:
-            metrics = {
-                "rounds": rt.rounds,
-                "queue_depth": len(rt.notifications),
-                "deferred": len(rt.deferred),
-                "in_flight": rt.in_flight,
-            }
-        return {
-            "run_id": run.run_id,
-            "status": run.status,
-            "kind": run.kind,
-            "format": run.format,
-            "sessions": sessions,
-            "processes": [
-                {"proc_id": p.proc_id, "context": p.context, "returncode": p.returncode}
-                for p in self._host.process_infos(run_id)
-            ],
-            "driver": driver,
-            "metrics": metrics,
-            "root": str(self.run_data_root(run_id)),
-        }
+            driver = await self._load_run_state_driver_view(run_id)
+        return _rc_helpers.build_run_state_payload(
+            run,
+            session_infos,
+            self._host.process_infos(run_id),
+            driver,
+            self._runtimes.get(run_id),
+            self.run_data_root(run_id),
+        )
 
     async def export_run(
         self,
@@ -1130,14 +716,13 @@ class RunCoordinator:
             # check-then-set，防两线程各建实例、同 run 串行锁被绕过。
             with self._export_service_guard:
                 if self._export_service is None:
-                    self._export_service = RunExportService(
-                        run_store=self._run_store,
-                        event_store=self._orch.event_router.default_store,
-                        run_root=self.run_data_root,
-                        factory_lookup=self._driver_factories.get,
-                        guarded_call=self._guarded_factory_call,
-                        default_runtime=getattr(self._orch.config, "runtime", "") or "",
-                        scan_user_homes=getattr(self._orch.config, "claude_scan_user_homes", False),
+                    self._export_service = _rc_helpers.build_export_service(
+                        self._run_store,
+                        self._orch.event_router.default_store,
+                        self.run_data_root,
+                        self._driver_factories.get,
+                        self._guarded_factory_call,
+                        self._orch.config,
                     )
         return await self._export_service.export_run(
             run_id,
@@ -1193,24 +778,12 @@ class RunCoordinator:
         新目录。
         """
         run = await self._run_store.get(run_id)
-        if run.kind != RunKind.WORKFLOW:
-            raise ValueError(f"run {run_id} 是 {run.kind} 形态，不支持重载定义")
-        if run.status in TERMINAL_STATUSES:
-            raise ValueError(f"run {run_id} 已终态（{run.status}），重载定义需在暂停态进行")
         rt = self._runtimes.get(run_id)
-        if rt is None or rt.poisoned:
-            raise RuntimeError(f"run {run_id} 无可用驱动运行时，重载定义需在暂停态进行")
-        if run.status != RunStatus.PAUSED:
-            raise ValueError(f"run {run_id} 运行中（{run.status}），重载定义仅暂停态受理，请先暂停")
-        factory = self._driver_factories.get(run.format)
-        reloader = getattr(factory, "reload_definition", None) if factory is not None else None
-        if not callable(reloader):
-            raise ValueError(f"格式 {run.format} 的驱动工厂不支持重载定义")
-        source = Path(program_path).expanduser() if program_path else Path(run.program_ref)
-        if not source.is_file():
-            raise ValueError(f"工作流源文件不存在：{source}")
+        reloader, source, driver = _rc_helpers.validate_reload_preconditions(
+            run, rt, self._driver_factories.get(run.format), program_path
+        )
         try:
-            payload = await self._guarded_factory_call(run.format, reloader, run, rt.driver, source)
+            payload = await self._guarded_factory_call(run.format, reloader, run, driver, source)
         except Exception as e:
             # 翻译/校验失败统一包装为可读错误（保留原因）；此时零改动，
             # run 保持原定义原状态
@@ -1276,24 +849,7 @@ class RunCoordinator:
         if tree is None:
             return []
         return [
-            {
-                "scope_id": record.scope_id,
-                "parent_scope_id": record.parent_scope_id,
-                "scope_kind": record.scope_kind.value,
-                "owner_ref": record.owner_ref,
-                "workspace_ref": record.workspace_ref,
-                "workspace_path": (record.workspace_ref.rpartition("|")[0] or record.workspace_ref)
-                if record.workspace_ref
-                else None,
-                "scope_base_commit": record.scope_base_commit,
-                "integration_base_commit": record.integration_base_commit,
-                "scope_epoch": record.scope_epoch,
-                "root_epoch": record.root_epoch,
-                "gate_state": record.gate_state.value,
-                "state": record.state.value,
-                "created_at": record.created_at,
-            }
-            for record in await tree.manager.list_scopes()
+            _rc_helpers.scope_record_to_dict(record) for record in await tree.manager.list_scopes()
         ]
 
     async def list_run_checkpoints(
@@ -1323,17 +879,13 @@ class RunCoordinator:
         """成员级恢复：清暂停记账 + 驱动通知。"""
         await self._require_run_session(run_id, session_id)
         run = await self._run_store.get(run_id)
-        if run.kind == RunKind.WORKFLOW:
-            if (
-                run.status != RunStatus.RUNNING
-                or run_id not in self._runtimes
-                or run_id in self._stop_marked
-            ):
-                if run.status == RunStatus.PAUSED:
-                    raise MemberResumeDeniedError(f"run {run_id} 已暂停，请先恢复整个 Run")
-                raise MemberResumeDeniedError(f"run {run_id} 已结束，请重新启动整个 Run")
-            if not self._orch.is_resumable(session_id):
-                raise MemberResumeDeniedError(f"session {session_id} 不是可恢复的用户暂停成员")
+        _rc_helpers.validate_member_resume(
+            run,
+            session_id,
+            in_runtimes=run_id in self._runtimes,
+            stop_marked=run_id in self._stop_marked,
+            is_resumable=self._orch.is_resumable,
+        )
         await self._orch.resume_session(session_id)
         await self._run_store.set_session_paused_by(run_id, session_id, None)
         self._notify_session_control_applied(run_id, session_id, "resume")
@@ -1435,28 +987,9 @@ class RunCoordinator:
     # ── 驱动通道 ────────────────────────────────────────────────
 
     async def shutdown(self) -> None:
-        """关停步骤位：各 run 并发收尾（单 run 有界，多 run 不串行累加）；账面保持非终态。
-
-        不落终态——下次 boot 恢复链接续（可恢复性优于标记 stopped）；收尾
-        经终态序列停成员、杀掉 run 键进程，decide 线程池随关停收敛。
-        """
-        runtimes = list(self._runtimes.items())
-        if runtimes:
-            # 各 run 的 FIFO/任务/进程注册表彼此隔离，并发收尾把 run 平面的
-            # 耗时上界限制为单个卡死 run 的完整收尾时长，不随 run 数累加而超出
-            # 调用方的全局关停预算
-            results = await asyncio.gather(
-                *(self._shutdown_run(run_id, rt) for run_id, rt in runtimes),
-                return_exceptions=True,
-            )
-            for (run_id, _), result in zip(runtimes, results, strict=True):
-                if isinstance(result, Exception):
-                    logger.warning("run %s 关停收尾异常", run_id, exc_info=result)
-        for pool in self._decide_pools.values():
-            # 卡死驱动的线程不可杀：取消排队项后不等待在途调用，等待会把
-            # 整个关停挂死在它身上；被弃调用的迟到结果本就无人消费
-            pool.shutdown(wait=False, cancel_futures=True)
-        self._decide_pools.clear()
+        """关停步骤位：各 run 并发收尾（单 run 有界，多 run 不串行累加）；记录保持非终态。"""
+        await _rc_helpers.shutdown_run_runtimes(list(self._runtimes.items()), self._shutdown_run)
+        self._driver_pools.shutdown()
 
     # ── 组件服务面（模块内组件类经此访问协调器状态与成员原语）──
 
@@ -1558,28 +1091,37 @@ class RunCoordinator:
             run_id, finish_status=finish_status, drain_timeout=drain_timeout
         )
 
+    async def _load_run_state_driver_view(self, run_id: str) -> dict[str, Any] | None:
+        """workflow run 的驱动投影：应答不可用时逐级降级读盘。"""
+        driver: dict[str, Any] | None = None
+        if run_id in self._runtimes:
+            with contextlib.suppress(Exception):
+                driver = await self.driver_projection(run_id, timeout_s=STATE_PROJECTION_TIMEOUT_S)
+        # 投影应答不可用（任务忙超时 / runtime 已退出）降级：优先终态收尾
+        # 落盘的最终投影（消费面要的投影形状）；未落盘（忙时窗 / 收尾投影
+        # 软失败 / v4 前旧 run）回落盘上最新快照，快照亦缺保持 None
+        if driver is None:
+            with contextlib.suppress(Exception):
+                driver = await self._run_store.load_driver_projection(run_id)
+        if driver is None:
+            with contextlib.suppress(Exception):
+                driver = await self._run_store.load_driver_state(run_id)
+        return driver
+
     def _deletable_run_root(self, run_id: str) -> Path | None:
         """物理删除目标：run_id 须为 12 位十六进制格式且解析后仍是 runs 根的严格子路径，否则 None。"""
-        if not _RUN_ID_RE.fullmatch(run_id):
-            return None
-        root = self.run_data_root(run_id).resolve()
-        runs_root = self.runs_data_root()
-        if root == runs_root or not root.is_relative_to(runs_root):
-            return None
-        return root
+        return _rc_helpers.deletable_run_root(
+            self.runs_data_root(), self.run_data_root(run_id), run_id
+        )
 
     def _freeze_program(self, run_id: str, program: Path) -> Path:
         """程序冻结进 run 根 program/：run 的执行不随外部文件漂移。
 
         拷贝范围是程序目录全树（多文件程序：SKILL.md、prompt_file 伴生文件）
         加组件面（manifest 程序走 vendor 记录、其余走 layr.yaml 扫描面，见
-        _freeze_vendor_face / _freeze_scan_face）；入口文件名记 .workflow-controller-entry。
+        _rc_helpers._freeze_vendor_face / _freeze_scan_face）；入口文件名记 .workflow-controller-entry。
         """
-        dest = self.run_data_root(run_id) / "program"
-        dest.mkdir(parents=True, exist_ok=True)
-        entry = _freeze_program_tree(dest, program)
-        (dest / _FROZEN_ENTRY_MARKER).write_text(f"{program.name}\n", encoding="utf-8")
-        return entry
+        return _rc_helpers.freeze_program(self.run_data_root(run_id), program)
 
     def _freeze_reload_program(self, run_id: str, program: Path) -> tuple[Path, str]:
         """重载定义冻结到 program/ 下唯一新目录：旧入口与伴生树零改写。
@@ -1587,90 +1129,42 @@ class RunCoordinator:
         返回（入口路径, 清单相对值）；换装 op 发出前新内容已落盘，驱动
         快照指向的入口不随后续崩溃漂移回旧定义。
         """
-        program_dir = self.run_data_root(run_id) / "program"
-        program_dir.mkdir(parents=True, exist_ok=True)
-        staging = Path(tempfile.mkdtemp(prefix="reload-", dir=program_dir))
-        entry = _freeze_program_tree(staging, program)
-        return entry, f"{staging.name}/{program.name}"
+        return _rc_helpers.freeze_reload_program(self.run_data_root(run_id), program)
 
     def _promote_reload_entry(self, run_id: str, marker_value: str) -> None:
         """换装成功后的冻结面收尾：入口清单指向新入口并清走陈旧重载面。"""
-        program_dir = self.run_data_root(run_id) / "program"
-        (program_dir / _FROZEN_ENTRY_MARKER).write_text(f"{marker_value}\n", encoding="utf-8")
-        current_dir = marker_value.split("/", 1)[0]
-        for stale in program_dir.glob("reload-*"):
-            if stale.is_dir() and stale.name != current_dir:
-                shutil.rmtree(stale, ignore_errors=True)
+        _rc_helpers.promote_reload_entry(self.run_data_root(run_id), marker_value)
 
     # ── 恢复与关停 ──────────────────────────────────────────────
 
     async def _restore_workflow_run(self, run: RunRecord) -> RunDriver:
         """终态重开的驱动重建：优先快照 restore，缺快照回退冻结程序 re-create。"""
-        factory = self._driver_factories.get(run.format)
-        if factory is None:
-            error = f"格式 {run.format} 没有驱动工厂，无法重开 run {run.run_id}"
-            await self._run_store.finish(run.run_id, RunStatus.FAILED, error=error)
-            raise ValueError(error)
-        sessions = await self.list_run_sessions(run.run_id)
-        try:
-            blob = await self._run_store.load_driver_state(run.run_id)
-            if blob is not None:
-                return cast(
-                    "RunDriver",
-                    await self._guarded_factory_call(
-                        run.format, factory.restore, run, blob, list(sessions)
-                    ),
-                )
-            return cast(
-                "RunDriver",
-                await self._guarded_factory_call(
-                    run.format,
-                    factory.create,
-                    run,
-                    self._frozen_program(run.run_id),
-                    dict(run.params),
-                ),
-            )
-        except Exception as e:
-            await self._run_store.finish(run.run_id, RunStatus.FAILED, error=f"unrecoverable: {e}")
-            raise
+        return await _rc_helpers.restore_workflow_driver(
+            run,
+            run_store=self._run_store,
+            driver_factories=self._driver_factories,
+            list_sessions=self.list_run_sessions,
+            guarded_call=self._guarded_factory_call,
+            frozen_program_fn=self._frozen_program,
+        )
 
     def _frozen_program(self, run_id: str) -> Path:
         """run 根冻结程序入口（.workflow-controller-entry 记录的入口文件名——目录内排序
         取首文件会错选 README.md / SKILL.md 这类伴生文件）。
         """
-        program_dir = self.run_data_root(run_id) / "program"
-        marker = program_dir / _FROZEN_ENTRY_MARKER
-        if not marker.is_file():
-            raise FileNotFoundError(f"run {run_id} 无驱动快照且 run 根无冻结程序清单（{marker}）")
-        entry = program_dir / marker.read_text(encoding="utf-8").strip()
-        if not entry.is_file():
-            raise FileNotFoundError(f"run {run_id} 冻结程序清单指向的入口不在：{entry}")
-        return entry
+        return _rc_helpers.resolve_frozen_program(self.run_data_root(run_id), run_id)
 
     async def _guarded_factory_call(self, fmt: str, fn: Any, *args: Any) -> Any:
         """工厂调用相同有界线程池 + 超时守护（与驱动调用一致）。"""
         loop = asyncio.get_running_loop()
         return await asyncio.wait_for(
-            loop.run_in_executor(self._decide_pool(fmt), functools.partial(fn, *args)),
+            loop.run_in_executor(self._driver_pools.pool(fmt), functools.partial(fn, *args)),
             timeout=self._decide_timeout_s,
         )
 
     async def _broadcast_session_delete(self, session_id: str) -> None:
         """成员的 session_delete 清理通知：只分发、不落库——成员事件行已随删除事务清零。"""
-        event = Event.create(
-            session_id=session_id,
-            iteration=0,
-            event_type="session_delete",
-            data={
-                "session_id": session_id,
-                # run × traceback 特性叠加未开发：不带谱系payload，agent_traceback
-                # 按自身回退链处理（fork_root 由 boot reaper 回退）。
-                "birth_traceback": None,
-                "clean_reconstruct": None,
-            },
-        )
-        await self._bus.emit_ephemeral(event)
+        await self._bus.emit_ephemeral(_rc_helpers.build_session_delete_event(session_id))
 
     async def _halt_run_activities(self, run: RunRecord) -> None:
         """删除前的运行面停机：已停的跳过，失败不阻断——记录以删除事务为准。"""
@@ -1685,21 +1179,8 @@ class RunCoordinator:
 
     def _run_session_info(self, row: Any, rt: RunRuntime | None) -> RunSessionInfo:
         """记录归属行叠池内实时态，组装 world/API 共用的 RunSessionInfo。"""
-        facts = self._orch.get_session_facts(row.session_id)
-        in_flight = bool(
-            rt
-            and (
-                row.session_id in rt.in_flight_sessions
-                or (row.context is not None and row.context in rt.in_flight_contexts)
-            )
-        )
-        return RunSessionInfo(
-            session_id=row.session_id,
-            role=row.role,
-            context=row.context,
-            state=facts.state if facts else "",
-            stop_reason=facts.stop_reason if facts else None,
-            in_flight=in_flight,
+        return _rc_helpers.build_run_session_info(
+            row, self._orch.get_session_facts(row.session_id), rt
         )
 
     async def _require_run_session(self, run_id: str, session_id: str) -> None:
@@ -1767,34 +1248,16 @@ class RunCoordinator:
         （撕裂内存落盘成唯一恢复源，不如无快照——boot 恢复落确定性 failed，
         留痕可查）；快照超时/落盘失败同样留痕放弃。
         """
-        task.cancel()
-        if not await self._wait_task_exit(task, TASK_CANCEL_EXIT_TIMEOUT_S):
-            logger.warning(
-                "run %s 代办快照放弃：任务取消后 %ss 内未退出",
-                run_id,
-                TASK_CANCEL_EXIT_TIMEOUT_S,
-            )
-            return
-        if not await self._drain_driver_calls(rt, SURROGATE_THREAD_DRAIN_S):
-            logger.warning(
-                "run %s 代办快照放弃：%ss 内在途驱动线程未退出",
-                run_id,
-                SURROGATE_THREAD_DRAIN_S,
-            )
-            return
-        try:
-            blob = await asyncio.wait_for(
-                self._call_driver_soft(rt, "snapshot"),
-                timeout=SURROGATE_SNAPSHOT_TIMEOUT_S,
-            )
-            await self._host.persist_driver_state(run_id, blob)
-        except Exception as e:
-            logger.warning(
-                "run %s 代办快照放弃（%s: %s）",
-                run_id,
-                type(e).__name__,
-                e,
-            )
+        await _rc_helpers.run_surrogate_snapshot(
+            run_id,
+            rt,
+            task,
+            cancel_exit_timeout_s=TASK_CANCEL_EXIT_TIMEOUT_S,
+            thread_drain_s=SURROGATE_THREAD_DRAIN_S,
+            snapshot_timeout_s=SURROGATE_SNAPSHOT_TIMEOUT_S,
+            call_driver_soft=self._call_driver_soft,
+            persist_driver_state=self._host.persist_driver_state,
+        )
 
     def _spawn(
         self,
@@ -1819,24 +1282,7 @@ class RunCoordinator:
             driver=driver,
             max_parallel=max_parallel,
         )
-        bind_checkpoint = getattr(driver, "bind_checkpoint", None)
-        if callable(bind_checkpoint):
-            loop = asyncio.get_running_loop()
-
-            def emit_checkpoint(action: PersistDriverState) -> None:
-                # 驱动线程等宿主提交；SQLite I/O 留在 Run 平面，事件循环不阻塞。
-                try:
-                    caller_loop = asyncio.get_running_loop()
-                except RuntimeError:
-                    caller_loop = None
-                if caller_loop is loop:
-                    raise RuntimeError("驱动 checkpoint 不得在宿主事件循环线程执行")
-                asyncio.run_coroutine_threadsafe(
-                    self._commit_checkpoint(rt, action),
-                    loop,
-                ).result()
-
-            bind_checkpoint(emit_checkpoint)
+        _rc_helpers.bind_driver_checkpoint(driver, rt, self._commit_checkpoint)
         rt.session_ids = set(session_ids)
         self._runtimes[run_id] = rt
         task = asyncio.create_task(self._run_loop(rt), name=f"run:{run_id}")
@@ -1870,18 +1316,12 @@ class RunCoordinator:
         rt = self._runtimes.get(run_id)
         if rt is None:
             return
-        if isinstance(notification, SessionActivated):
-            rt.in_flight = max(0, rt.in_flight - 1)
-            rt.in_flight_contexts.discard(notification.context or "")
-            rt.in_flight_sessions.discard(notification.session_id)
-            if notification.ok:
-                rt.session_ids.add(notification.session_id)
-                rt.amt_injected = False
+        _rc_helpers.apply_session_activated(rt, notification)
         rt.notifications.append(notification)
         rt.wake.set()
 
     async def _on_session_outcome_event(self, event: Any) -> None:
-        """终态事件路由：按归属进通知 FIFO，再做 run 态对账。"""
+        """终态事件路由：按归属进通知 FIFO，再做 run 态核对。"""
         aff = self._affiliation.resolve(event.session_id)
         if aff is not None and aff.run_id in self._runtimes:
             try:
@@ -1946,16 +1386,8 @@ class RunCoordinator:
                 await self._run_store.finish(run_id, RunStatus.COMPLETED)
 
     def _ghost_final(self, sid: str) -> bool:
-        """boot 重算的成员终态谓词：ghost 无活 runtime——state 非 running 即不再
-        产生结局，loop_status 沿用的 'yes' 是崩溃残留；idle+user_pause 是可恢复
-        断点（与 is_terminal 的暂停豁免语义相同），不计终态。
-        """
-        facts = self._orch.get_session_facts(sid)
-        if facts is None:
-            return True
-        if facts.state == "running":
-            return False
-        return not (facts.state == "idle" and facts.stop_reason == "user_pause")
+        """boot 重算的成员终态谓词：ghost 无活运行时，非 running 且非用户暂停即计终态。"""
+        return _rc_helpers.is_ghost_final(self._orch.get_session_facts(sid))
 
     async def _apply_pause_state(
         self,
@@ -1965,23 +1397,17 @@ class RunCoordinator:
         pause_reason: str | None,
     ) -> None:
         """档位落账 + 派生缓存同步（缓存先置使冻结即时生效，账面写失败回滚）。"""
-        if rt is None:
-            await self._run_store.update_pause_state(run_id, status, pause_reason)
-            return
-        prev = (rt.paused, rt.pause_reason)
-        rt.paused, rt.pause_reason = status == RunStatus.PAUSED, pause_reason
-        rt.pause_synced = True
-        try:
-            await self._run_store.update_pause_state(run_id, status, pause_reason)
-        except BaseException:
-            rt.paused, rt.pause_reason = prev
-            raise
+        await _rc_helpers.apply_pause_state_transition(
+            self._run_store, run_id, rt, status, pause_reason
+        )
 
     def _all_sessions_terminal(self, rt: RunRuntime) -> bool:
         """全员终态谓词：无在途/挂起且成员全终态；首轮后零成员（真空为真）防挂死。"""
         # 首轮 decide 前不注入（驱动还没派发机会）；其后零成员（全员出生
         # 失败，失败回执不进 session_ids）同属全员终态，防 run 无 wake 源挂死
-        if rt.in_flight or rt.deferred or not (rt.session_ids or rt.rounds >= 1):
+        has_in_flight_or_deferred = bool(rt.in_flight) or bool(rt.deferred)
+        no_members_before_first_round = not rt.session_ids and rt.rounds < 1
+        if has_in_flight_or_deferred or no_members_before_first_round:
             return False
         return all(self._orch.is_terminal(sid) for sid in rt.session_ids)
 
@@ -2002,59 +1428,70 @@ class RunCoordinator:
             # rt 缺席窗口（mint→spawn / 重开 restore→spawn）受理的组控只落账面：拉起即回灌；
             # 期间组控直写已同步过（pause_synced），回灌让位不覆盖
             await self._resync_pause_from_ledger(rt)
-            while state is not LoopState.EXITED:
-                if rt.poisoned:
-                    break  # 失败收尾已落账（含异常被吞的路径），不再推进
-                terminal_pending = bool(carried) or any(
-                    isinstance(n, ControlNotification) and n.is_terminal() for n in rt.notifications
+            while state is not LoopState.EXITED and not rt.poisoned:
+                # 失败收尾已落账（含异常被吞的路径），不再推进
+                state, first, carried, finished = await self._step_run_loop(
+                    rt, state, first, carried
                 )
-                prev_state = state
-                state = next_loop_state(
-                    state,
-                    user_paused=self._user_paused(rt),
-                    terminal=terminal_pending,
-                )
-                if state is LoopState.PAUSED:
-                    if prev_state is not LoopState.PAUSED:
-                        # 进入暂停态：崩溃前登记的回滚链（恢复已退回登记态）
-                        # 与暂停前未完成的链都由首个暂停轮的维护 decide 推进
-                        rt.rollback_maintenance_due = True
-                    # 暂停期排空控制通知与应答请求；成员事件滞留 FIFO，恢复后一并
-                    # 进 decide。应答通道不属 decide 冻结面——投影等只读请求被一并
-                    # 冻结会把 /state 饿到超时，降级读到快照形状而非投影形状
-                    carried = await self._run_paused_round(rt)
-                    continue
-                notes, ctrls, op_changed = await self._drain_round_notifications(rt)
-                terminal = await self._settle_round_terminality(rt, carried, ctrls)
-                carried = []
-                if not notes and not rt.amt_injected and self._all_sessions_terminal(rt):
-                    rt.amt_injected = True
-                    notes = [AllSessionsTerminal()]
-                # 改变了驱动状态的操作（如登记回滚）算本轮活动，不等无关事件即跑 decide
-                has_round_activity = bool(notes or ctrls or terminal or op_changed)
-                ran_decide = has_round_activity or first
-                # decide 轮与首轮合并判定：FinishRun 落账即整循环退出（finally 清注册表）
-                finish_requested = ran_decide and await self._run_decide_round(rt, notes, terminal)
-                if finish_requested:
+                if finished:
                     return
-                if ran_decide:
-                    first = False
-                if terminal:
-                    state = await self._finish_terminal_round(rt)
-                    continue
-                if not self._idle(rt) or rt.stopping:
-                    continue
-                if await self._wait_idle_round(rt):
-                    continue  # 最后一条结局使全员终态：不挂起，回顶注入防挂起通知
         except _DriverError:
             pass  # 账面已收口
         except Exception as e:
             logger.exception("run %s 决策循环异常退出", rt.run_id)
             await self._fail_run(rt, "run_loop_error", f"{type(e).__name__}: {e}")
         finally:
-            async with rt.checkpoint_lock:
-                if self._runtimes.get(rt.run_id) is rt:
-                    self._runtimes.pop(rt.run_id, None)
+            await self._detach_runtime(rt)
+
+    async def _step_run_loop(
+        self,
+        rt: RunRuntime,
+        state: LoopState,
+        first: bool,
+        carried: list[ControlNotification],
+    ) -> tuple[LoopState, bool, list[ControlNotification], bool]:
+        """推进决策循环单步：处理暂停轮或常规决策轮，返回 (新状态, first, carried, 是否退出)。"""
+        terminal_pending = _rc_helpers.has_terminal_control(carried, rt.notifications)
+        prev_state = state
+        state = next_loop_state(
+            state,
+            user_paused=self._user_paused(rt),
+            terminal=terminal_pending,
+        )
+        if state is LoopState.PAUSED:
+            if prev_state is not LoopState.PAUSED:
+                # 进入暂停态：崩溃前登记的回滚链（恢复已退回登记态）
+                # 与暂停前未完成的链都由首个暂停轮的维护 decide 推进
+                rt.rollback_maintenance_due = True
+            # 暂停期排空控制通知与应答请求；成员事件滞留 FIFO，恢复后一并
+            # 进 decide。应答通道不属 decide 冻结面——投影等只读请求被一并
+            # 冻结会把 /state 饿到超时，降级读到快照形状而非投影形状
+            return state, first, await self._run_paused_round(rt), False
+        notes, ctrls, op_changed = await self._drain_round_notifications(rt)
+        terminal = await self._settle_round_terminality(rt, carried, ctrls)
+        if not notes and not rt.amt_injected and self._all_sessions_terminal(rt):
+            rt.amt_injected = True
+            notes = [AllSessionsTerminal()]
+        # 改变了驱动状态的操作（如登记回滚）算本轮活动，不等无关事件即跑 decide
+        has_round_activity = bool(notes or ctrls or terminal or op_changed)
+        ran_decide = has_round_activity or first
+        # decide 轮与首轮合并判定：FinishRun 落账即整循环退出（finally 清注册表）
+        if ran_decide and await self._run_decide_round(rt, notes, terminal):
+            return state, first, [], True
+        if ran_decide:
+            first = False
+        if terminal:
+            return await self._finish_terminal_round(rt), first, [], False
+        if self._idle(rt) and not rt.stopping:
+            # 挂起前落快照；全员终态且未注入时不挂起、回顶注入防挂起通知
+            await self._wait_idle_round(rt)
+        return state, first, [], False
+
+    async def _detach_runtime(self, rt: RunRuntime) -> None:
+        """run 任务退出时在检查点锁内摘除运行时登记。"""
+        async with rt.checkpoint_lock:
+            if self._runtimes.get(rt.run_id) is rt:
+                self._runtimes.pop(rt.run_id, None)
 
     async def _resync_pause_from_ledger(self, rt: RunRuntime) -> None:
         """拉起时按存储的暂停记录恢复状态（组控已同步过则让位不覆盖）。
@@ -2085,16 +1522,11 @@ class RunCoordinator:
         间被 resume 则不再跑，交给主路径的完整 decide。
         """
         ctrls, ops = self._drain_controls(rt)
-        for c in ctrls:
-            await self._call_control(rt, c)
-            if c.kind is ControlKind.PAUSED:
-                rt.pause_acknowledged = True
-            elif c.kind is ControlKind.RESUMED:
-                rt.pause_acknowledged = False
+        await _rc_helpers.apply_paused_controls(rt, ctrls, self._call_control)
         changed = await self._serve_ops(rt, ops)
         due = rt.rollback_maintenance_due or changed
         if not due:
-            due = any(isinstance(n, _ROLLBACK_RECEIPTS) for n in rt.notifications)
+            due = any(isinstance(n, _rc_helpers.ROLLBACK_RECEIPTS) for n in rt.notifications)
         rt.rollback_maintenance_due = due
         if due and rt.pause_acknowledged and self._user_paused(rt):
             rt.rollback_maintenance_due = False
@@ -2112,33 +1544,16 @@ class RunCoordinator:
         """暂停轮的维护 decide：回滚链动作与事件直接派发，其余动作挂起到 resume。"""
         actions = await self._decide(rt, receipts)
         for act in actions:
-            if isinstance(act, _PAUSED_ROUND_ACTIONS):
+            if isinstance(act, _rc_helpers.PAUSED_ROUND_ACTIONS):
                 await self._dispatch(rt, act)
             else:
                 self._admission.defer(rt, act)
-
-    @staticmethod
-    def _drain_rollback_receipts(rt: RunRuntime) -> list[RunNotification]:
-        """取走回滚链回执（保序），其余通知保序滞留 FIFO。"""
-        receipts: list[RunNotification] = []
-        rest: deque[RunNotification] = deque()
-        while rt.notifications:
-            note = rt.notifications.popleft()
-            if isinstance(note, _ROLLBACK_RECEIPTS):
-                receipts.append(note)
-            else:
-                rest.append(note)
-        rt.notifications.extend(rest)
-        return receipts
 
     async def _drain_round_notifications(
         self, rt: RunRuntime
     ) -> tuple[list[RunNotification], list[ControlNotification], bool]:
         """排空通知 FIFO：控制类即时处理、应答类服务，返回成员事件、控制通知及驱动状态是否变更。"""
-        notes = self._drain_notifications(rt)
-        ctrls = [n for n in notes if isinstance(n, ControlNotification)]
-        ops = [n for n in notes if isinstance(n, OpRequest)]
-        notes = [n for n in notes if not isinstance(n, (ControlNotification, OpRequest))]
+        notes, ctrls, ops = _rc_helpers.split_round_notifications(self._drain_notifications(rt))
         for c in ctrls:
             await self._call_control(rt, c)
         op_changed = await self._serve_ops(rt, ops)
@@ -2213,46 +1628,19 @@ class RunCoordinator:
             await self._dispatch(rt, act)
 
     async def _serve_ops(self, rt: RunRuntime, ops: list[OpRequest]) -> bool:
-        """消费 OpRequest：run 任务内调驱动方法并回填 Future（异常转应答错误）。
-
-        操作异常只回错误应答、不中毒 run——操作是外部请求（如未知 op 名），
-        不构成驱动失效；中毒语义留给 decide/snapshot 这类决策面失败。
-        返回是否有操作改变了驱动状态（暂停轮据此触发维护 decide）。
-        """
-        changed = False
-        for op in ops:
-            try:
-                result, op_changed = await self._execute_op(rt, op)
-            except _DriverError:
-                self._settle_op_reply(op, RuntimeError(f"驱动 {rt.format} 不可用"))
-            except Exception as e:
-                self._settle_op_reply(op, e)
-            else:
-                self._settle_op_reply(op, result)
-                changed = changed or op_changed
-        return changed
+        """消费 OpRequest：run 任务内调驱动方法并回填 Future（异常转应答错误）。"""
+        return await _rc_helpers.serve_driver_ops(rt, ops, self._execute_op)
 
     async def _execute_op(self, rt: RunRuntime, op: OpRequest) -> tuple[Any, bool]:
-        """单个操作的执行体：projection / world op / 普通 op 三分支。
-
-        返回 (应答, 是否改变了驱动状态)；无 world 面的驱动按未改变计。
-        """
-        if op.op == "__projection__":
-            return await self._call_driver_soft(rt, "projection"), False
-        world_handler = getattr(rt.driver, "handle_world_op", None)
-        if not callable(world_handler):
-            return await self._call_driver_soft(rt, "handle_op", op.op, dict(op.args)), False
-        result, changed, events = await self._call_driver_soft(
+        """单个操作的执行体：projection / world op / 普通 op 三分支。"""
+        return await _rc_helpers.execute_driver_op(
             rt,
-            "handle_world_op",
-            await self._world(rt),
-            op.op,
-            dict(op.args),
+            op,
+            call_driver_soft=self._call_driver_soft,
+            world=self._world,
+            persist_snapshot=self._persist_snapshot,
+            dispatch_op_events=self._dispatch_op_events,
         )
-        if changed:
-            await self._persist_snapshot(rt)
-        await self._dispatch_op_events(rt, events)
-        return result, changed
 
     async def _dispatch_op_events(self, rt: RunRuntime, events: list[RunAction]) -> None:
         """应答通道只派发事件与定时器回收，不借读路径出生成员。"""
@@ -2280,75 +1668,23 @@ class RunCoordinator:
 
     async def _dispatch_session_action(self, rt: RunRuntime, action: RunAction) -> bool:
         """成员类动作派发；返回 False 表示 action 不属本组。"""
-        if isinstance(action, StartSession):
-            rt.amt_injected = False
-            self._host.start_run_session(rt.run_id, action.spec, action.role, action.context)
-        elif isinstance(action, RestartSession):
-            rt.amt_injected = False
-            self._host.restart_run_session(
-                rt.run_id,
-                action.session_id,
-                action.policy,
-                spec_override=action.spec_override,
-                context_override=action.context_override,
-            )
-        elif isinstance(action, AwaitSessions):
-            task = asyncio.create_task(
-                self._await_sessions_task(rt, action),
-                name=f"run-await:{rt.run_id}",
-            )
-            rt.await_tasks.add(task)
-            task.add_done_callback(rt.await_tasks.discard)
-        elif isinstance(action, ReplaySessionOutcome):
-            event = await asyncio.to_thread(
-                self._orch.event_router.get_latest_session_outcome_sync,
-                action.session_id,
-            )
-            outcome = None
-            if event is not None:
-                with contextlib.suppress(TypeError, ValueError):
-                    outcome = SessionOutcome(**event.data)
-            self._notify(rt.run_id, SessionOutcomeReplayed(action.session_id, outcome))
-        elif isinstance(action, DiscardSession):
-            await self._host.discard_run_session(rt.run_id, action.session_id)
-        else:
-            return False
-        return True
+        return await _rc_helpers.dispatch_session_action(
+            self._host,
+            self._orch,
+            self._notify,
+            rt,
+            action,
+        )
 
     async def _dispatch_process_action(self, rt: RunRuntime, action: RunAction) -> bool:
         """进程/定时器/事件/持久化类动作派发；返回 False 表示 action 不属本组。"""
-        if isinstance(action, StartProcess):
-            self._host.start_process(
-                rt.run_id,
-                action.cmd,
-                action.cwd,
-                env=dict(action.env) if action.env else None,
-                context=action.context,
-                stream=action.stream,
-            )
-        elif isinstance(action, KillProcesses):
-            await self._host.kill_processes(rt.run_id, action.context)
-        elif isinstance(action, ArmTimer):
-            self._host.arm_timer(rt.run_id, action.timer_id, action.delay_s)
-        elif isinstance(action, CancelTimer):
-            self._host.cancel_timer(rt.run_id, action.timer_id)
-        elif isinstance(action, ReadArtifact):
-            base_dir = await self._artifact_base_dir(rt, action.context)
-            await self._host.read_artifact(
-                rt.run_id, action.path, action.field, action.context, base_dir=base_dir
-            )
-        elif isinstance(action, EmitEvent):
-            await self._host.emit_run_event(
-                rt.run_id, action.event_type, action.data or {}, context=action.context
-            )
-        elif isinstance(action, PersistDriverState):
-            await self._host.persist_driver_state(rt.run_id, dict(action.blob), history=False)
-        elif isinstance(action, PauseRun):
-            # 驱动自暂停：不杀在途的受理分道（手动路杀在途、回执带 manual）
-            await self._group_control.driver_pause_run(rt.run_id, action.reason)
-        else:
-            return False
-        return True
+        return await _rc_helpers.dispatch_process_action(
+            self._host,
+            self._group_control.driver_pause_run,
+            self._artifact_base_dir,
+            rt,
+            action,
+        )
 
     async def _dispatch_workspace_action(self, rt: RunRuntime, action: RunAction) -> bool:
         """工作区类动作派发：经每 run 工作区树执行，结果以通知回投。"""
@@ -2424,62 +1760,69 @@ class RunCoordinator:
             return None
         return await self._ensure_workspace_tree(rt)
 
+    async def _require_workspace_tree(
+        self,
+        rt: RunRuntime,
+        action: (CommitScopeTerminal | IntegrateScope | AbandonScope | RetractIntegrationLine),
+    ) -> WorkspaceTreeRuntime | None:
+        """取本 run 的工作区树；缺失时直接回投失败通知并返回 None。"""
+        tree = await self._ensure_workspace_tree(rt)
+        if tree is None:
+            self._notify(
+                rt.run_id,
+                _rc_helpers.build_workspace_action_failed(action, f"run {rt.run_id} 无工作区树"),
+            )
+            return None
+        return tree
+
     async def _execute_workspace_prepare(
         self, rt: RunRuntime, action: PrepareScopeWorkspace
     ) -> None:
-        """执行建区：首动作惰性建树（基线导入 + 根作用域），再建子工作区。
-
-        持久化顺序：编排状态版本先落 → 建区文件提交（闸门内）→ scope_start
-        检查点行 → 建区回执发布；任一步失败按动作失败回执，不发布半成品。
-        """
+        """执行建区：首动作惰性建树，再建子工作区并落 scope_start 检查点。"""
         try:
-            tree = await self._ensure_workspace_tree(rt, action.config)
-            orchestration_ref = await self._persist_orchestration_ref(rt)
-            scope_kind = _WORKSPACE_SCOPE_KINDS.get(action.scope_kind)
-            if scope_kind is None:
-                raise ValueError(f"未知作用域种类：{action.scope_kind!r}")
-            claims = tuple(action.writes)
-            prepared = await tree.manager.prepare_scope_workspace(
-                CorePrepareScopeWorkspace(
-                    parent_scope_id=(
-                        tree.root_scope_id
-                        if action.parent_scope_id is None
-                        else action.parent_scope_id
-                    ),
-                    scope_key=action.scope_key,
-                    spec=CoreScopeWorkspaceSpec(
-                        scope_kind=scope_kind,
-                        owner_ref=action.owner_ref,
-                        claims=claims,
-                    ),
-                    client_op_id=action.client_op_id,
-                )
-            )
-            scope = await tree.manager.get_scope(prepared.scope_id)
-            if scope is None:
-                raise RuntimeError(f"建区后作用域记录缺行：{prepared.scope_id}")
-            await tree.record_lifecycle_checkpoint(
-                scope=scope,
-                trigger=CheckpointTrigger.SCOPE_START,
-                workspace_commit=prepared.base_commit,
-                integration_commit=prepared.integration_base_commit,
-                orchestration_state_ref=orchestration_ref,
-                claims=claims,
-            )
+            prepared = await self._prepare_scope_and_checkpoint(rt, action)
         except Exception as e:
             await self._reply_workspace_failure(rt, action, error=e)
             return
         self._notify(
-            rt.run_id,
-            ScopeWorkspacePrepared(
-                scope_id=prepared.scope_id,
-                scope_epoch=prepared.scope_epoch,
-                base_commit=prepared.base_commit,
-                integration_base_commit=prepared.integration_base_commit,
-                workspace_path=prepared.workspace_path,
-                context=action.context,
-            ),
+            rt.run_id, _rc_helpers.build_scope_workspace_prepared(prepared, action.context)
         )
+
+    async def _prepare_scope_and_checkpoint(
+        self, rt: RunRuntime, action: PrepareScopeWorkspace
+    ) -> Any:
+        """建区执行体：先落编排状态版本，再建工作区并写 scope_start 检查点。"""
+        tree = await self._ensure_workspace_tree(rt, action.config)
+        orchestration_ref = await self._persist_orchestration_ref(rt)
+        scope_kind = _WORKSPACE_SCOPE_KINDS.get(action.scope_kind)
+        if scope_kind is None:
+            raise ValueError(f"未知作用域种类：{action.scope_kind!r}")
+        claims = tuple(action.writes)
+        parent_scope_id = (
+            tree.root_scope_id if action.parent_scope_id is None else action.parent_scope_id
+        )
+        prepared = await tree.manager.prepare_scope_workspace(
+            CorePrepareScopeWorkspace(
+                parent_scope_id=parent_scope_id,
+                scope_key=action.scope_key,
+                spec=CoreScopeWorkspaceSpec(
+                    scope_kind=scope_kind, owner_ref=action.owner_ref, claims=claims
+                ),
+                client_op_id=action.client_op_id,
+            )
+        )
+        scope = await tree.manager.get_scope(prepared.scope_id)
+        if scope is None:
+            raise RuntimeError(f"建区后作用域记录缺行：{prepared.scope_id}")
+        await tree.record_lifecycle_checkpoint(
+            scope=scope,
+            trigger=CheckpointTrigger.SCOPE_START,
+            workspace_commit=prepared.base_commit,
+            integration_commit=prepared.integration_base_commit,
+            orchestration_state_ref=orchestration_ref,
+            claims=claims,
+        )
+        return prepared
 
     async def _reply_workspace_failure(
         self,
@@ -2499,14 +1842,7 @@ class RunCoordinator:
             await self._emit_run_event_best_effort(
                 rt,
                 WORKSPACE_CLAIM_REJECTED_EVENT,
-                {
-                    "scope_key": error.scope_key,
-                    "claims": list(error.claims),
-                    "conflicts": [
-                        {"holder_scope_id": holder, "claims": list(overlapped)}
-                        for holder, overlapped in error.conflicts
-                    ],
-                },
+                _rc_helpers.claim_rejected_payload(error),
                 context=action.context,
             )
         elif isinstance(error, ScopeQuiesceFailedError):
@@ -2518,12 +1854,7 @@ class RunCoordinator:
             )
         self._notify(
             rt.run_id,
-            WorkspaceActionFailed(
-                action=type(action).__name__,
-                client_op_id=action.client_op_id,
-                error=f"{type(error).__name__}: {error}",
-                context=action.context,
-            ),
+            _rc_helpers.build_workspace_action_failed(action, f"{type(error).__name__}: {error}"),
         )
 
     async def _emit_run_event_best_effort(
@@ -2543,22 +1874,9 @@ class RunCoordinator:
     async def _execute_workspace_terminal(
         self, rt: RunRuntime, action: CommitScopeTerminal
     ) -> None:
-        """执行终态提交：闸门内提交执行态并落 terminal 检查点后回执。
-
-        持久化顺序与建区同构：编排状态版本 → 文件终态提交 → 检查点行 →
-        发布；回执到达前编排层不得启动验收单元。
-        """
-        tree = await self._ensure_workspace_tree(rt)
+        """执行终态提交：闸门内提交执行态并落 terminal 检查点后回执。"""
+        tree = await self._require_workspace_tree(rt, action)
         if tree is None:
-            self._notify(
-                rt.run_id,
-                WorkspaceActionFailed(
-                    action="CommitScopeTerminal",
-                    client_op_id=action.client_op_id,
-                    error=f"run {rt.run_id} 无工作区树",
-                    context=action.context,
-                ),
-            )
             return
         try:
             orchestration_ref = await self._persist_orchestration_ref(rt)
@@ -2579,27 +1897,15 @@ class RunCoordinator:
             return
         self._notify(
             rt.run_id,
-            ScopeTerminalCommitted(
-                scope_id=action.scope_id,
-                commit=commit,
-                checkpoint_id=checkpoint_id,
-                context=action.context,
+            _rc_helpers.build_scope_terminal_committed(
+                action.scope_id, commit, checkpoint_id, action.context
             ),
         )
 
     async def _execute_workspace_integrate(self, rt: RunRuntime, action: IntegrateScope) -> None:
         """执行集成：父闸门内串行集成，成功默认释放工作区，冲突显式拒绝。"""
-        tree = await self._ensure_workspace_tree(rt)
+        tree = await self._require_workspace_tree(rt, action)
         if tree is None:
-            self._notify(
-                rt.run_id,
-                WorkspaceActionFailed(
-                    action="IntegrateScope",
-                    client_op_id=action.client_op_id,
-                    error=f"run {rt.run_id} 无工作区树",
-                    context=action.context,
-                ),
-            )
             return
         try:
             outcome = await tree.manager.integrate_scope(
@@ -2612,46 +1918,39 @@ class RunCoordinator:
         except Exception as e:
             await self._reply_workspace_failure(rt, action, error=e)
             return
+        await self._report_integration_outcome(rt, tree, action, outcome)
+
+    async def _report_integration_outcome(
+        self,
+        rt: RunRuntime,
+        tree: WorkspaceTreeRuntime,
+        action: IntegrateScope,
+        outcome: Any,
+    ) -> None:
+        """根据集成结果释放工作区并回投成功或冲突通知。"""
         if isinstance(outcome, CoreScopeIntegrated):
-            if not tree.retain_after_merge:
-                try:
-                    await tree.manager.release_scope(action.scope_id)
-                except Exception:
-                    logger.warning(
-                        "作用域 %s 集成后释放失败，工作区暂时保留",
-                        action.scope_id,
-                        exc_info=True,
-                    )
-            self._notify(
-                rt.run_id,
-                ScopeIntegrated(
-                    scope_id=outcome.scope_id,
-                    parent_scope_id=outcome.parent_scope_id,
-                    new_parent_head=outcome.new_parent_head,
-                    integrated_paths=outcome.integrated_paths,
-                    context=action.context,
-                ),
-            )
+            await self._release_integrated_scope(tree, action.scope_id)
+            self._notify(rt.run_id, _rc_helpers.build_scope_integrated(outcome, action.context))
             return
         conflict = outcome.conflict
         await self._emit_run_event_best_effort(
             rt,
             fault_event_type(WORKSPACE_CONFLICT_RULE),
-            _workspace_conflict_payload(conflict),
+            _rc_helpers.workspace_conflict_payload(conflict),
             context=action.context,
         )
         self._notify(
-            rt.run_id,
-            ScopeIntegrationRejected(
-                scope_id=conflict.writer_scope_id,
-                parent_scope_id=conflict.parent_scope_id,
-                conflict_paths=conflict.conflict_paths,
-                base_commit=conflict.base_commit,
-                writer_head=conflict.writer_head,
-                parent_head=conflict.parent_head,
-                context=action.context,
-            ),
+            rt.run_id, _rc_helpers.build_scope_integration_rejected(conflict, action.context)
         )
+
+    async def _release_integrated_scope(self, tree: WorkspaceTreeRuntime, scope_id: str) -> None:
+        """未开启合并后保留时释放已集成作用域，释放失败仅留告警日志。"""
+        if tree.retain_after_merge:
+            return
+        try:
+            await tree.manager.release_scope(scope_id)
+        except Exception:
+            logger.warning("作用域 %s 集成后释放失败，工作区暂时保留", scope_id, exc_info=True)
 
     async def _persist_orchestration_ref(self, rt: RunRuntime) -> str:
         """先落编排状态快照再取其版本引用（检查点持久化顺序的第一步）。"""
@@ -2666,17 +1965,8 @@ class RunCoordinator:
 
     async def _execute_workspace_abandon(self, rt: RunRuntime, action: AbandonScope) -> None:
         """执行废弃：移除作用域及后代工作区并各自换代。"""
-        tree = await self._ensure_workspace_tree(rt)
+        tree = await self._require_workspace_tree(rt, action)
         if tree is None:
-            self._notify(
-                rt.run_id,
-                WorkspaceActionFailed(
-                    action="AbandonScope",
-                    client_op_id=action.client_op_id,
-                    error=f"run {rt.run_id} 无工作区树",
-                    context=action.context,
-                ),
-            )
             return
         try:
             abandoned = await tree.manager.abandon_scope(
@@ -2689,59 +1979,17 @@ class RunCoordinator:
         except Exception as e:
             await self._reply_workspace_failure(rt, action, error=e)
             return
-        self._notify(
-            rt.run_id,
-            ScopeAbandoned(
-                scope_id=abandoned.scope_id,
-                new_scope_epoch=abandoned.new_scope_epoch,
-                abandoned_descendants=abandoned.abandoned_descendants,
-                context=action.context,
-            ),
-        )
+        self._notify(rt.run_id, _rc_helpers.build_scope_abandoned(abandoned, action.context))
 
     async def _execute_integration_retract(
         self, rt: RunRuntime, action: RetractIntegrationLine
     ) -> None:
-        """执行集成线回退：逐目标核验检查点后先校验后 reset 回退。
-
-        每个目标须为其作用域的 scope_start 行（建区时的集成头即该目标
-        建区基线提交）；回退点由线上有集成提交的目标建区基线在首父链
-        上的最早者决定（空集成目标不参与，目标集全为空集成时线不动），
-        回退结果以失效/保留划分回投，编排层据此重排失效集并保留
-        保留者。
-        """
-        tree = await self._ensure_workspace_tree(rt)
+        """执行集成线回退：逐目标核验检查点后先校验后 reset 回退。"""
+        tree = await self._require_workspace_tree(rt, action)
         if tree is None:
-            self._notify(
-                rt.run_id,
-                WorkspaceActionFailed(
-                    action="RetractIntegrationLine",
-                    client_op_id=action.client_op_id,
-                    error=f"run {rt.run_id} 无工作区树",
-                    context=action.context,
-                ),
-            )
             return
         try:
-            targets: list[RetractTarget] = []
-            for entry in action.targets:
-                checkpoint = await tree.checkpoints.get(entry.checkpoint_id)
-                if checkpoint is None:
-                    raise ValueError(f"回退目标检查点未在作用域记录登记：{entry.checkpoint_id}")
-                if checkpoint.trigger is not CheckpointTrigger.SCOPE_START:
-                    raise ValueError(f"回退目标须为 scope_start 检查点：{entry.checkpoint_id}")
-                if checkpoint.scope_id != entry.scope_id:
-                    raise ValueError(
-                        f"检查点不属于回退目标作用域：{entry.checkpoint_id}（{checkpoint.scope_id}）"
-                    )
-                if not checkpoint.integration_commit:
-                    raise ValueError(f"检查点缺少集成提交引用：{entry.checkpoint_id}")
-                targets.append(
-                    RetractTarget(
-                        scope_id=entry.scope_id,
-                        base_commit=checkpoint.integration_commit,
-                    )
-                )
+            targets = await self._collect_retract_targets(tree, action.targets)
             result = await tree.manager.retract_integration_line(
                 targets=targets,
                 expected_root_epoch=action.expected_root_epoch,
@@ -2751,16 +1999,33 @@ class RunCoordinator:
             await self._reply_workspace_failure(rt, action, error=e)
             return
         self._notify(
-            rt.run_id,
-            IntegrationLineRetracted(
-                new_root_head=result.new_root_head,
-                new_root_epoch=result.new_root_epoch,
-                target_commit=result.target_commit,
-                invalidated=result.invalidated,
-                preserved=result.preserved,
-                context=action.context,
-            ),
+            rt.run_id, _rc_helpers.build_integration_line_retracted(result, action.context)
         )
+
+    async def _collect_retract_targets(
+        self, tree: WorkspaceTreeRuntime, entries: Iterable[Any]
+    ) -> list[RetractTarget]:
+        """校验各回退目标对应的 scope_start 检查点并组装回退目标清单。"""
+        targets: list[RetractTarget] = []
+        for entry in entries:
+            checkpoint = await tree.checkpoints.get(entry.checkpoint_id)
+            if checkpoint is None:
+                raise ValueError(f"回退目标检查点未在作用域记录登记：{entry.checkpoint_id}")
+            if checkpoint.trigger is not CheckpointTrigger.SCOPE_START:
+                raise ValueError(f"回退目标须为 scope_start 检查点：{entry.checkpoint_id}")
+            if checkpoint.scope_id != entry.scope_id:
+                raise ValueError(
+                    f"检查点不属于回退目标作用域：{entry.checkpoint_id}（{checkpoint.scope_id}）"
+                )
+            if not checkpoint.integration_commit:
+                raise ValueError(f"检查点缺少集成提交引用：{entry.checkpoint_id}")
+            targets.append(
+                RetractTarget(
+                    scope_id=entry.scope_id,
+                    base_commit=checkpoint.integration_commit,
+                )
+            )
+        return targets
 
     async def _active_scope_of_node(
         self, tree: WorkspaceTreeRuntime, node_id: str
@@ -2791,7 +2056,7 @@ class RunCoordinator:
         未开启工作区隔离、树重建不出、节点没有活动作用域（产物已集成释放）
         都回落根检出。读取是只读动作，树的问题只留痕、不中断 run。
         """
-        node_id = _node_id_of_context(context)
+        node_id = _rc_helpers.node_id_of_context(context)
         if not node_id:
             return None
         try:
@@ -2811,14 +2076,6 @@ class RunCoordinator:
                 e,
             )
             return None
-
-    async def _await_sessions_task(self, rt: RunRuntime, action: AwaitSessions) -> None:
-        """session 等待后台任务：等待完成（超时已保证停 session）后仅唤醒循环。"""
-        try:
-            await self._host.await_sessions(rt.run_id, list(action.ids), action.timeout_s)
-        except Exception:
-            logger.exception("run %s 成员等待异常", rt.run_id)
-        rt.wake.set()
 
     async def _apply_driver_finish(self, rt: RunRuntime, action: FinishRun) -> None:
         """驱动终态收口：先快照再扫掠、落账（与 stop/失败收尾同序）。
@@ -2851,93 +2108,35 @@ class RunCoordinator:
         await self._host.persist_driver_state(rt.run_id, blob)
 
     async def _persist_final_projection(self, rt: RunRuntime) -> None:
-        """终态最终投影：run 任务退出前把 projection() 落盘——终态后 /state 的
-        降级首选读源（快照是恢复形状，消费面不可渲染）。软守护：失败/中毒
-        不拦收尾，降级读自然回落快照。
-        """
-        if rt.poisoned:
-            return
-        try:
-            projection = await asyncio.wait_for(
-                self._call_driver_soft(rt, "projection"),
-                timeout=_FINAL_PROJECTION_TIMEOUT_S,
-            )
-        except Exception:
-            logger.debug("终态投影读取失败，回落快照读源", exc_info=True)
-        else:
-            if isinstance(projection, dict):
-                await self._run_store.save_driver_projection(rt.run_id, projection)
+        """终态最终投影：run 任务退出前把 projection() 落盘。"""
+        await _rc_helpers.persist_final_projection(
+            rt,
+            timeout_s=_FINAL_PROJECTION_TIMEOUT_S,
+            call_driver_soft=self._call_driver_soft,
+            save_driver_projection=self._run_store.save_driver_projection,
+        )
 
     async def _call_driver(self, rt: RunRuntime, method: str, *args: Any) -> Any:
         """有界线程池 + 超时守护；超时/异常即中毒弃用并按驱动失败收尾。"""
-        if rt.poisoned:
-            raise _DriverError(rt.format)
-        fn = getattr(rt.driver, method)
-        try:
-            return await asyncio.wait_for(
-                asyncio.wrap_future(self._submit_driver_call(rt, fn, *args)),
-                timeout=self._decide_timeout_s,
-            )
-        except TimeoutError:
-            await self._fail_run(
-                rt,
-                f"driver_{method}_timeout",
-                f"驱动 {rt.format} 第 {rt.rounds} 轮 {method} 超时（>{self._decide_timeout_s}s）",
-            )
-            raise _DriverError(rt.format) from None
-        except Exception as e:
-            await self._fail_run(
-                rt,
-                f"driver_{method}_error",
-                f"驱动 {rt.format} 第 {rt.rounds} 轮 {method} 异常：{e}",
-            )
-            raise _DriverError(rt.format) from e
+        return await _rc_helpers.call_driver_guarded(
+            rt,
+            method,
+            args,
+            decide_timeout_s=self._decide_timeout_s,
+            submit_call=self._submit_driver_call,
+            fail_run=self._fail_run,
+        )
 
     def _decide_pool(self, fmt: str) -> ThreadPoolExecutor:
-        """按 format 分片的有界线程池：单驱动故障只废自己的分片。
-
-        后台导出线程（每任务独立线程）经 guarded_call 会到达这里；check-then-set
-        以线程锁守卫，防两个并发首导各建一个池、输家从 _decide_pools 脱落泄漏。
-        """
-        pool = self._decide_pools.get(fmt)
-        if pool is None:
-            with self._decide_pools_guard:
-                pool = self._decide_pools.get(fmt)
-                if pool is None:
-                    pool = ThreadPoolExecutor(
-                        max_workers=_DECIDE_POOL_PER_FORMAT, thread_name_prefix=f"decide:{fmt}"
-                    )
-                    self._decide_pools[fmt] = pool
-        return pool
+        """按 format 分片的有界线程池（驱动调用与工厂调用共用）。"""
+        return self._driver_pools.pool(fmt)
 
     def _submit_driver_call(self, rt: RunRuntime, fn: Any, *args: Any) -> Future[Any]:
         """驱动调用入 format 分片池并登记在途：cf.Future 完成即线程已返回。"""
-        fut = self._decide_pool(rt.format).submit(fn, *args)
+        fut = self._driver_pools.submit(rt.format, fn, *args)
         rt.driver_calls.add(fut)
         fut.add_done_callback(rt.driver_calls.discard)
         return fut
-
-    async def _drain_driver_calls(self, rt: RunRuntime, timeout_s: float) -> bool:
-        """有界等待该 run 在途驱动线程退出；超时返回 False（卡死线程等不到）。"""
-        deadline = time.monotonic() + timeout_s
-        while rt.driver_calls:
-            if time.monotonic() >= deadline:
-                return False
-            await asyncio.sleep(0.05)
-        return True
-
-    async def _wait_task_exit(self, task: asyncio.Task[None], timeout_s: float) -> bool:
-        """有界等待已取消的 run 任务退出；取消被收尾路径吸收（任务不退出）时返回 False。"""
-        try:
-            await asyncio.wait_for(asyncio.shield(task), timeout_s)
-        except TimeoutError:
-            return False
-        except asyncio.CancelledError:
-            if not task.cancelled():
-                raise  # 被取消的是等待方自身：保住外层取消语义
-        except Exception:
-            return True  # 任务带着自身异常退出：已死即可，异常面由运行环留痕
-        return True
 
     async def _fail_run(self, rt: RunRuntime, code: str, detail: str) -> None:
         """驱动失败收尾：实例中毒弃用 + 成员尽力扫掠 + run 落 failed + run 事件留痕。"""

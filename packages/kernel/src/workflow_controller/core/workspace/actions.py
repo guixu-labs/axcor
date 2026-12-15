@@ -21,16 +21,6 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import TYPE_CHECKING
-
-if TYPE_CHECKING:
-    from pathlib import Path
-
-    from workflow_controller.core.workspace.integration import IntegrationConflict
-    from workflow_controller.core.workspace.manifest import InheritBinding
-    from workflow_controller.core.workspace.scope_tree import ScopeKind
-
 __all__ = [
     "AbandonScope",
     "IntegrateScope",
@@ -42,6 +32,16 @@ __all__ = [
     "ScopeWorkspacePrepared",
     "ScopeWorkspaceSpec",
 ]
+
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from workflow_controller.core.workspace.integration import IntegrationConflict
+    from workflow_controller.core.workspace.manifest import InheritBinding
+    from workflow_controller.core.workspace.scope_tree import ScopeKind
 
 
 @dataclass(frozen=True)

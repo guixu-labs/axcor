@@ -38,10 +38,11 @@ async def test_continue_session_prompt_uses_feedback_queue_without_manual_event(
         orchestrator.pool.inject_feedback.assert_not_awaited()
         await prepare()
 
-    orchestrator._activate_session = AsyncMock(side_effect=activate_session)
+    activate_mock = AsyncMock(side_effect=activate_session)
+    setattr(orchestrator, "_activate_session", activate_mock)
     await orchestrator.continue_session("session-1", "继续执行剩余工作")
 
-    orchestrator._activate_session.assert_awaited_once()
+    activate_mock.assert_awaited_once()
     orchestrator.pool.resume.assert_awaited_once_with("session-1")
     orchestrator.pool.inject_feedback.assert_awaited_once_with("session-1", "继续执行剩余工作")
     orchestrator.bus.emit.assert_not_awaited()

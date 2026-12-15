@@ -25,18 +25,6 @@
 
 from __future__ import annotations
 
-import asyncio
-import json
-import os
-from dataclasses import dataclass, replace
-from datetime import UTC, datetime
-from enum import StrEnum
-from pathlib import Path
-from typing import TYPE_CHECKING
-
-if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Mapping
-
 __all__ = [
     "OPLOG_FILENAME",
     "CommitFacts",
@@ -48,6 +36,18 @@ __all__ = [
     "SagaOplog",
     "operation_marker",
 ]
+
+import asyncio
+import json
+import os
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime
+from enum import StrEnum
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable, Mapping
 
 # 操作日志文件名（住仓树目录内）
 OPLOG_FILENAME = "oplog.json"
@@ -128,6 +128,29 @@ class SagaOplog:
         self._operations: dict[str, SagaOperation] = {}
         self._loaded = False
         self._load_lock = asyncio.Lock()
+
+    @staticmethod
+    def _require_text(value: str, field_name: str) -> None:
+        """必填字符串不得为空。"""
+        if not value:
+            raise OplogError(f"{field_name} 不能为空")
+
+    @staticmethod
+    def _serialize(operation: SagaOperation) -> dict[str, object]:
+        """操作行转为可 JSON 落盘的字典。"""
+        return {
+            "client_op_id": operation.client_op_id,
+            "op_kind": operation.op_kind,
+            "expected_old_head": operation.expected_old_head,
+            "scope_epoch": operation.scope_epoch,
+            "root_epoch": operation.root_epoch,
+            "metadata": operation.metadata,
+            "phase": operation.phase.value,
+            "actual_new_head": operation.actual_new_head,
+            "result": operation.result,
+            "created_at": operation.created_at,
+            "updated_at": operation.updated_at,
+        }
 
     async def begin(
         self,
@@ -307,12 +330,6 @@ class SagaOplog:
             raise OplogError(f"操作不存在：{client_op_id}")
         return operation
 
-    @staticmethod
-    def _require_text(value: str, field_name: str) -> None:
-        """必填字符串不得为空。"""
-        if not value:
-            raise OplogError(f"{field_name} 不能为空")
-
     def _replace_operation(self, operation: SagaOperation, **changes: object) -> SagaOperation:
         """替换操作行字段、落盘并返回新快照。"""
         updated = replace(operation, updated_at=_now_iso(), **changes)
@@ -364,20 +381,3 @@ class SagaOplog:
             )
             operations[operation.client_op_id] = operation
         return operations
-
-    @staticmethod
-    def _serialize(operation: SagaOperation) -> dict[str, object]:
-        """操作行转为可 JSON 落盘的字典。"""
-        return {
-            "client_op_id": operation.client_op_id,
-            "op_kind": operation.op_kind,
-            "expected_old_head": operation.expected_old_head,
-            "scope_epoch": operation.scope_epoch,
-            "root_epoch": operation.root_epoch,
-            "metadata": operation.metadata,
-            "phase": operation.phase.value,
-            "actual_new_head": operation.actual_new_head,
-            "result": operation.result,
-            "created_at": operation.created_at,
-            "updated_at": operation.updated_at,
-        }

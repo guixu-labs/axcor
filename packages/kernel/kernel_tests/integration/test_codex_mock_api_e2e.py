@@ -27,11 +27,11 @@ codex 不在 PATH 时跳过；CI 由 ``backend`` job 安装固定版本的 codex
 from __future__ import annotations
 
 import http.server
+import importlib
 import json
 import shutil
 import sys
 import threading
-import tomllib
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock
 
@@ -60,15 +60,17 @@ from workflow_controller.session.session import Session, SessionState
 if TYPE_CHECKING:
     from pathlib import Path
 
+tomllib = importlib.import_module("tomllib")
+
 requires_real_codex = pytest.mark.skipif(
     shutil.which("codex") is None,
     reason="codex CLI not found in PATH",
 )
 
 
-def _build_canned_sse_stream() -> bytes:
-    """构造极简 SSE 流模拟 OpenAI Responses API 一次完整回复."""
-    events: list[tuple[str, dict]] = [
+def _canned_response_start_events() -> list[tuple[str, dict]]:
+    """构造罐头 SSE 流前半段（创建响应与内容块）。"""
+    return [
         (
             "response.created",
             {
@@ -103,6 +105,12 @@ def _build_canned_sse_stream() -> bytes:
                 "part": {"type": "output_text", "text": ""},
             },
         ),
+    ]
+
+
+def _canned_response_text_events() -> list[tuple[str, dict]]:
+    """构造罐头 SSE 流中段（文本增量与文本段完成）。"""
+    return [
         (
             "response.output_text.delta",
             {
@@ -123,6 +131,12 @@ def _build_canned_sse_stream() -> bytes:
                 "part": {"type": "output_text", "text": "OK"},
             },
         ),
+    ]
+
+
+def _canned_response_finish_events() -> list[tuple[str, dict]]:
+    """构造罐头 SSE 流尾段（输出项完成与响应完成）。"""
+    return [
         (
             "response.output_item.done",
             {
@@ -153,6 +167,15 @@ def _build_canned_sse_stream() -> bytes:
             },
         ),
     ]
+
+
+def _build_canned_sse_stream() -> bytes:
+    """构造极简 SSE 流模拟 OpenAI Responses API 一次完整回复."""
+    events = [
+        *_canned_response_start_events(),
+        *_canned_response_text_events(),
+        *_canned_response_finish_events(),
+    ]
     chunks: list[bytes] = []
     for event_type, data in events:
         chunks.append(f"event: {event_type}\n".encode())
@@ -165,15 +188,16 @@ class _MockResponsesHandler(http.server.BaseHTTPRequestHandler):
 
     protocol_version = "HTTP/1.1"
 
-    def do_POST(self) -> None:
+    def handle_post(self) -> None:
+        """处理 POST 请求并记录请求头与请求体。"""
         if self.path != "/v1/responses":
             self.send_error(404)
             return
         length = int(self.headers.get("Content-Length", 0))
         body = self.rfile.read(length)
-        server = self.server
-        if hasattr(server, "_captured_requests"):
-            server._captured_requests.append(
+        captured = getattr(self.server, "captured_requests", None)
+        if isinstance(captured, list):
+            captured.append(
                 {
                     "path": self.path,
                     "headers": dict(self.headers),
@@ -192,13 +216,32 @@ class _MockResponsesHandler(http.server.BaseHTTPRequestHandler):
         pass
 
 
+setattr(_MockResponsesHandler, "do_POST", _MockResponsesHandler.handle_post)
+
+
+class _MockHTTPServer(http.server.ThreadingHTTPServer):
+    """携带请求记录列表的测试 HTTP 服务。"""
+
+    def __init__(self, server_address: tuple[str, int]) -> None:
+        super().__init__(server_address, _MockResponsesHandler)
+        self.captured_requests: list[dict] = []
+
+
 class _MockServer:
     """mock Responses API HTTP server (临时端口, 上下文管理)."""
 
     def __init__(self) -> None:
-        self._server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _MockResponsesHandler)
-        self._server._captured_requests: list[dict] = []
+        self._server = _MockHTTPServer(("127.0.0.1", 0))
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+
+    def __enter__(self) -> _MockServer:
+        self._thread.start()
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+        self._thread.join(timeout=5)
 
     @property
     def port(self) -> int:
@@ -210,16 +253,7 @@ class _MockServer:
 
     @property
     def captured_requests(self) -> list[dict]:
-        return self._server._captured_requests
-
-    def __enter__(self) -> _MockServer:
-        self._thread.start()
-        return self
-
-    def __exit__(self, *_exc: object) -> None:
-        self._server.shutdown()
-        self._server.server_close()
-        self._thread.join(timeout=5)
+        return self._server.captured_requests
 
 
 def _write_model_catalog(path: Path) -> None:
@@ -271,7 +305,8 @@ def _assert_config_preserved(codex_home: Path, original_text: str) -> None:
     """driver 不改写 config.toml：原内容逐字节保留，真实 codex 只允许在末尾追加项目信任条目。"""
     text = (codex_home / "config.toml").read_text(encoding="utf-8")
     assert text.startswith(original_text)
-    appended = tomllib.loads(text[len(original_text) :])
+    prefix_len = len(original_text)
+    appended = tomllib.loads(text[prefix_len:])
     assert set(appended) <= {"projects"}
     assert all(set(entry) == {"trust_level"} for entry in appended.get("projects", {}).values())
 
@@ -405,6 +440,92 @@ async def test_real_codex_mock_api_preserves_codex_home(
     _assert_config_preserved(tmp_path / ".codex", config_text)
 
 
+def _extract_stop_trusted_hash(config_text: str) -> str:
+    """提取 config.toml 中 Stop hook 的 trusted_hash。"""
+    return next(
+        entry["trusted_hash"]
+        for key, entry in tomllib.loads(config_text)["hooks"]["state"].items()
+        if ":stop:" in key
+    )
+
+
+def _prepare_python_aliases(tmp_path: Path) -> Path:
+    """在临时目录创建 python 与 python3 软链指向当前解释器。"""
+    bin_dir = tmp_path / "venv" / "bin"
+    bin_dir.mkdir(parents=True)
+    for alias in ("python", "python3"):
+        (bin_dir / alias).symlink_to(sys.executable)
+    return bin_dir
+
+
+async def _run_standalone_codex_prepare(monkeypatch: pytest.MonkeyPatch, options: dict) -> None:
+    """验证独立驱动调用 prepare_and_query 的首次准备路径。"""
+    direct = CodexCLIDriver()
+    execute = AsyncMock(return_value=(None, []))
+    monkeypatch.setattr(direct, "_spawn_codex_proc", execute)
+    plain_options = {**options, "hooks": DriverHooks(session_id="worker")}
+    initial = [event async for event in direct.prepare_and_query("hello", **plain_options)]
+    assert all(event.event_type.value != "error" for event in initial)
+    execute.assert_awaited_once()
+    execute.reset_mock()
+    initial = [event async for event in direct.prepare_and_query("hello", **options)]
+    assert all(event.event_type.value != "error" for event in initial)
+    execute.assert_awaited_once()
+
+
+async def _assert_revoked_stop_rejected(
+    monkeypatch: pytest.MonkeyPatch,
+    config: Path,
+    original: str,
+    options: dict,
+    project: Path,
+) -> None:
+    """撤销 Stop hook 信任后，查询与准备入口均必须拒绝且不改写配置。"""
+    stop_hash = _extract_stop_trusted_hash(original)
+    driver = CodexCLIDriver()
+    spawn = AsyncMock()
+    monkeypatch.setattr(driver, "_spawn_codex_proc", spawn)
+    hash_line = f'trusted_hash = "{stop_hash}"'
+    revoked_variants = (
+        original.replace(hash_line, f"{hash_line}\nenabled = false"),
+        original.replace(hash_line, ""),
+    )
+    for revoked in revoked_variants:
+        config.write_text(revoked)
+        events = [event async for event in driver.query("hello", **options)]
+        assert events[-1].data["reason"] == "error"
+        spawn.assert_not_awaited()
+        with pytest.raises(ValueError, match="hook trust"):
+            await CodexCLIDriver().prepare_execution(
+                project,
+                env=options["env"],
+                hooks=options["hooks"],
+                provider_binding=options["provider_binding"],
+            )
+        assert config.read_text() == revoked
+
+
+async def _start_and_stop_codex_worker(
+    config: AppConfig, rotator: AuthRotator, tmp_path: Path
+) -> Session:
+    """启动原始编排器、创建并停止 codex worker 会话后关停编排器。"""
+    original = Orchestrator(config, auth_rotator=rotator)
+    await original.start()
+    try:
+        session = await original.start_session_with_config(
+            SessionConfig(
+                name="worker",
+                cwd=str(tmp_path),
+                runtime="codex_cli",
+                provider_index=0,
+            )
+        )
+        await original.stop_session(session.id)
+        return session
+    finally:
+        await original.shutdown()
+
+
 @requires_real_codex
 @pytest.mark.e2e
 @pytest.mark.asyncio
@@ -422,10 +543,7 @@ async def test_codex_rejects_revoked_stop_on_query_and_preparation(
         if subscription
         else {"ANTHROPIC_API_KEY": "mock", "ANTHROPIC_BASE_URL": "http://127.0.0.1:1"}
     )
-    bin_dir = tmp_path / "venv" / "bin"
-    bin_dir.mkdir(parents=True)
-    for alias in ("python", "python3"):
-        (bin_dir / alias).symlink_to(sys.executable)
+    bin_dir = _prepare_python_aliases(tmp_path)
     monkeypatch.setattr(sys, "executable", str(bin_dir / "python3"))
     CodexHookConfigWriter().prepare(project)
     hooks_file = project / ".codex" / "hooks.json"
@@ -439,17 +557,7 @@ async def test_codex_rejects_revoked_stop_on_query_and_preparation(
         cwd=str(project), model="gpt-test", env=env, hooks=hooks, provider_binding=binding
     )
     if standalone:
-        direct = CodexCLIDriver()
-        execute = AsyncMock(return_value=(None, []))
-        monkeypatch.setattr(direct, "_spawn_codex_proc", execute)
-        plain_options = {**options, "hooks": DriverHooks(session_id="worker")}
-        initial = [event async for event in direct.prepare_and_query("hello", **plain_options)]
-        assert all(event.event_type.value != "error" for event in initial)
-        execute.assert_awaited_once()
-        execute.reset_mock()
-        initial = [event async for event in direct.prepare_and_query("hello", **options)]
-        assert all(event.event_type.value != "error" for event in initial)
-        execute.assert_awaited_once()
+        await _run_standalone_codex_prepare(monkeypatch, options)
     else:
         await CodexCLIDriver().prepare_execution(
             project, env=env, hooks=hooks, provider_binding=binding
@@ -463,28 +571,7 @@ async def test_codex_rejects_revoked_stop_on_query_and_preparation(
     )
     assert hooks_file.read_bytes() == original_hooks
     assert config.read_text() == original
-    stop = next(
-        entry["trusted_hash"]
-        for key, entry in tomllib.loads(original)["hooks"]["state"].items()
-        if ":stop:" in key
-    )
-    driver = CodexCLIDriver()
-    spawn = AsyncMock()
-    monkeypatch.setattr(driver, "_spawn_codex_proc", spawn)
-    hash_line = f'trusted_hash = "{stop}"'
-    for revoked in (
-        original.replace(hash_line, f"{hash_line}\nenabled = false"),
-        original.replace(hash_line, ""),
-    ):
-        config.write_text(revoked)
-        events = [event async for event in driver.query("hello", **options)]
-        assert events[-1].data["reason"] == "error"
-        spawn.assert_not_awaited()
-        with pytest.raises(ValueError, match="hook trust"):
-            await CodexCLIDriver().prepare_execution(
-                project, env=env, hooks=hooks, provider_binding=binding
-            )
-        assert config.read_text() == revoked
+    await _assert_revoked_stop_rejected(monkeypatch, config, original, options, project)
 
 
 @requires_real_codex
@@ -507,28 +594,11 @@ async def test_restored_session_rejects_revoked_codex_hook(tmp_path, monkeypatch
         hook_server=HookServerConfig(enabled=True),
         reviewer=ReviewerConfig(enabled=False),
     )
-    original = Orchestrator(config, auth_rotator=rotator)
-    await original.start()
-    try:
-        session = await original.start_session_with_config(
-            SessionConfig(
-                name="worker",
-                cwd=str(tmp_path),
-                runtime="codex_cli",
-                provider_index=0,
-            )
-        )
-        await original.stop_session(session.id)
-    finally:
-        await original.shutdown()
+    session = await _start_and_stop_codex_worker(config, rotator, tmp_path)
 
     settings_path = home / "config.toml"
     settings = settings_path.read_text()
-    stop_hash = next(
-        entry["trusted_hash"]
-        for key, entry in tomllib.loads(settings)["hooks"]["state"].items()
-        if ":stop:" in key
-    )
+    stop_hash = _extract_stop_trusted_hash(settings)
     revoked = settings.replace(f'trusted_hash = "{stop_hash}"', "")
     settings_path.write_text(revoked)
 

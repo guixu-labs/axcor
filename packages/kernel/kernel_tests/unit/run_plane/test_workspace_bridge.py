@@ -95,19 +95,26 @@ class ProbeDriver:
         self._plan = plan
         self.notes: list[RunNotification] = []
 
+    @staticmethod
+    def on_control(control: Any) -> None:
+        return None
+
+    @staticmethod
+    def projection() -> dict[str, Any]:
+        return {"schema_version": 1}
+
+    @staticmethod
+    def snapshot() -> dict[str, Any]:
+        return {"schema_version": 1, "state": {}, "pending_timers": []}
+
     def decide(self, world: Any, notifications: Any) -> list[RunAction]:
         self.notes.extend(notifications)
         actions = self._plan(self)
         return actions if actions is not None else [FinishRun(FinishOutcome.COMPLETED)]
 
-    def on_control(self, control: Any) -> None:
-        return None
-
-    def projection(self) -> dict[str, Any]:
-        return {"schema_version": 1}
-
-    def snapshot(self) -> dict[str, Any]:
-        return {"schema_version": 1, "state": {}, "pending_timers": []}
+    def set_plan(self, plan: Callable[[ProbeDriver], list[RunAction] | None]) -> None:
+        """替换当前探针计划函数。"""
+        self._plan = plan
 
 
 class OpProbeDriver(ProbeDriver):
@@ -212,6 +219,88 @@ def _notes_of(driver: ProbeDriver, kind: type) -> list[Any]:
     return [n for n in driver.notes if isinstance(n, kind)]
 
 
+def _prepare_action(
+    config_or_root: WorkspaceTreeConfig | Path,
+    scope_key: str = "node-a",
+    client_op_id: str = "op-1",
+    *,
+    context: str = "node=a",
+    writes: tuple[str, ...] = (),
+    owner_ref: str | None = None,
+) -> PrepareScopeWorkspace:
+    """构造建区动作，默认采用工作区根对应的树配置。"""
+    config = _tree_config(config_or_root) if isinstance(config_or_root, Path) else config_or_root
+    return PrepareScopeWorkspace(
+        config=config,
+        scope_key=scope_key,
+        client_op_id=client_op_id,
+        writes=writes,
+        owner_ref=owner_ref,
+        context=context,
+    )
+
+
+def _two_writer_conflict_plan(
+    config_or_root: WorkspaceTreeConfig | Path,
+    target_file: str,
+    contents: tuple[str, str],
+) -> Callable[[ProbeDriver], list[RunAction] | None]:
+    """双写者改写同一路径并依次集成的计划，用于触发冲突拒绝或故障事件。"""
+
+    def plan(driver: ProbeDriver) -> list[RunAction] | None:
+        if _notes_of(driver, ScopeIntegrationRejected):
+            return None
+        prepared = _notes_of(driver, ScopeWorkspacePrepared)
+        if _notes_of(driver, ScopeIntegrated):
+            return [
+                IntegrateScope(scope_id=prepared[1].scope_id, client_op_id="op-4", context="node=b")
+            ]
+        if len(prepared) == 1:
+            return [_prepare_action(config_or_root, "node-b", "op-2", context="node=b")]
+        if len(prepared) == 2:
+            for note, content in zip(prepared, contents, strict=True):
+                (Path(note.workspace_path) / target_file).write_text(content, encoding="utf-8")
+            return [
+                IntegrateScope(scope_id=prepared[0].scope_id, client_op_id="op-3", context="node=a")
+            ]
+        return [_prepare_action(config_or_root)]
+
+    return plan
+
+
+def _commit_and_hold_plan(
+    work_root: Path, gate: dict[str, bool]
+) -> Callable[[ProbeDriver], list[RunAction] | None]:
+    """建区并完成终态提交后保持 run 运行，直到 gate 置位结束。"""
+
+    def plan(driver: ProbeDriver) -> list[RunAction] | None:
+        if gate["finish"]:
+            return None
+        prepared = _notes_of(driver, ScopeWorkspacePrepared)
+        if not prepared:
+            return [_prepare_action(work_root)]
+        if not _notes_of(driver, ScopeTerminalCommitted):
+            (Path(prepared[0].workspace_path) / "work.txt").write_text("done\n", encoding="utf-8")
+            return [
+                CommitScopeTerminal(
+                    scope_id=prepared[0].scope_id, client_op_id="op-2", context="node=a"
+                )
+            ]
+        return []
+
+    return plan
+
+
+async def _wait_for_note(driver: ProbeDriver, kind: type, timeout_msg: str) -> None:
+    """等待探针驱动收到指定类型的回执通知。"""
+    deadline = asyncio.get_running_loop().time() + 30.0
+    while asyncio.get_running_loop().time() < deadline:
+        if _notes_of(driver, kind):
+            return
+        await asyncio.sleep(0.02)
+    raise AssertionError(timeout_msg)
+
+
 async def test_prepare_builds_real_workspace_and_replies(tmp_path: Path) -> None:
     """建区动作触发基线导入与真实建区，回执携带路径与基线提交。"""
     work_root = tmp_path / "root"
@@ -222,14 +311,7 @@ async def test_prepare_builds_real_workspace_and_replies(tmp_path: Path) -> None
     def plan(driver: ProbeDriver) -> list[RunAction] | None:
         if _notes_of(driver, ScopeWorkspacePrepared):
             return None
-        return [
-            PrepareScopeWorkspace(
-                config=_tree_config(work_root),
-                scope_key="node-a",
-                client_op_id="op-1",
-                context="node=a",
-            )
-        ]
+        return [_prepare_action(work_root)]
 
     h = BridgeHarness(tmp_path, plan)
     run_id = await h.start_and_finish()
@@ -254,14 +336,7 @@ async def test_duplicate_scope_key_replies_failure(tmp_path: Path) -> None:
     def plan(driver: ProbeDriver) -> list[RunAction] | None:
         if _notes_of(driver, WorkspaceActionFailed):
             return None
-        return [
-            PrepareScopeWorkspace(
-                config=_tree_config(work_root),
-                scope_key="node-a",
-                client_op_id=f"op-{len(driver.notes) + 1}",
-                context="node=a",
-            )
-        ]
+        return [_prepare_action(work_root, client_op_id=f"op-{len(driver.notes) + 1}")]
 
     h = BridgeHarness(tmp_path, plan)
     await h.start_and_finish()
@@ -290,14 +365,7 @@ async def test_abandon_removes_workspace_and_bumps_epoch(tmp_path: Path) -> None
                     context="node=a",
                 )
             ]
-        return [
-            PrepareScopeWorkspace(
-                config=_tree_config(work_root),
-                scope_key="node-a",
-                client_op_id="op-1",
-                context="node=a",
-            )
-        ]
+        return [_prepare_action(work_root)]
 
     h = BridgeHarness(tmp_path, plan)
     await h.start_and_finish()
@@ -324,20 +392,9 @@ async def test_integrate_merges_writer_output_and_releases(tmp_path: Path) -> No
                 "writer-a\n", encoding="utf-8"
             )
             return [
-                IntegrateScope(
-                    scope_id=prepared[0].scope_id,
-                    client_op_id="op-2",
-                    context="node=a",
-                )
+                IntegrateScope(scope_id=prepared[0].scope_id, client_op_id="op-2", context="node=a")
             ]
-        return [
-            PrepareScopeWorkspace(
-                config=_tree_config(work_root),
-                scope_key="node-a",
-                client_op_id="op-1",
-                context="node=a",
-            )
-        ]
+        return [_prepare_action(work_root)]
 
     h = BridgeHarness(tmp_path, plan)
     await h.start_and_finish()
@@ -358,48 +415,9 @@ async def test_integration_conflict_replies_rejection(tmp_path: Path) -> None:
     work_root.mkdir()
     config = WorkspaceTreeConfig(root_dir=str(work_root), conflict_policy="strict")
 
-    def plan(driver: ProbeDriver) -> list[RunAction] | None:
-        if _notes_of(driver, ScopeIntegrationRejected):
-            return None
-        prepared = _notes_of(driver, ScopeWorkspacePrepared)
-        if _notes_of(driver, ScopeIntegrated):
-            return [
-                IntegrateScope(
-                    scope_id=prepared[1].scope_id,
-                    client_op_id="op-4",
-                    context="node=b",
-                )
-            ]
-        if len(prepared) == 1:
-            return [
-                PrepareScopeWorkspace(
-                    config=config,
-                    scope_key="node-b",
-                    client_op_id="op-2",
-                    context="node=b",
-                )
-            ]
-        if len(prepared) == 2:
-            # 双方建区完毕（同一集成头基线）再各自写入同一路径
-            for note, content in zip(prepared, ("from-a\n", "from-b\n"), strict=True):
-                (Path(note.workspace_path) / "out.txt").write_text(content, encoding="utf-8")
-            return [
-                IntegrateScope(
-                    scope_id=prepared[0].scope_id,
-                    client_op_id="op-3",
-                    context="node=a",
-                )
-            ]
-        return [
-            PrepareScopeWorkspace(
-                config=config,
-                scope_key="node-a",
-                client_op_id="op-1",
-                context="node=a",
-            )
-        ]
-
-    h = BridgeHarness(tmp_path, plan)
+    h = BridgeHarness(
+        tmp_path, _two_writer_conflict_plan(config, "out.txt", ("from-a\n", "from-b\n"))
+    )
     await h.start_and_finish()
 
     rejected = _notes_of(h.driver, ScopeIntegrationRejected)
@@ -424,19 +442,10 @@ async def test_terminal_commit_records_checkpoints(tmp_path: Path) -> None:
             (Path(prepared[0].workspace_path) / "work.txt").write_text("done\n", encoding="utf-8")
             return [
                 CommitScopeTerminal(
-                    scope_id=prepared[0].scope_id,
-                    client_op_id="op-2",
-                    context="node=a",
+                    scope_id=prepared[0].scope_id, client_op_id="op-2", context="node=a"
                 )
             ]
-        return [
-            PrepareScopeWorkspace(
-                config=_tree_config(work_root),
-                scope_key="node-a",
-                client_op_id="op-1",
-                context="node=a",
-            )
-        ]
+        return [_prepare_action(work_root)]
 
     h = BridgeHarness(tmp_path, plan)
     await h.start_and_finish()
@@ -492,23 +501,9 @@ async def test_claims_enforce_rejects_overlapping_birth_with_event(tmp_path: Pat
         if _notes_of(driver, WorkspaceActionFailed):
             return None
         if not _notes_of(driver, ScopeWorkspacePrepared):
-            return [
-                PrepareScopeWorkspace(
-                    config=config,
-                    scope_key="node-a",
-                    client_op_id="op-1",
-                    writes=("op/src/**",),
-                    context="node=a",
-                )
-            ]
+            return [_prepare_action(config, "node-a", "op-1", writes=("op/src/**",))]
         return [
-            PrepareScopeWorkspace(
-                config=config,
-                scope_key="node-b",
-                client_op_id="op-2",
-                writes=("op/src/gen/**",),
-                context="node=b",
-            )
+            _prepare_action(config, "node-b", "op-2", writes=("op/src/gen/**",), context="node=b")
         ]
 
     h = BridgeHarness(tmp_path, plan)
@@ -536,24 +531,8 @@ async def test_claims_default_registers_and_lands_in_checkpoint(tmp_path: Path) 
         if len(_notes_of(driver, ScopeWorkspacePrepared)) >= 2:
             return None
         if _notes_of(driver, ScopeWorkspacePrepared):
-            return [
-                PrepareScopeWorkspace(
-                    config=_tree_config(work_root),
-                    scope_key="node-b",
-                    client_op_id="op-2",
-                    writes=claims,
-                    context="node=b",
-                )
-            ]
-        return [
-            PrepareScopeWorkspace(
-                config=_tree_config(work_root),
-                scope_key="node-a",
-                client_op_id="op-1",
-                writes=claims,
-                context="node=a",
-            )
-        ]
+            return [_prepare_action(work_root, "node-b", "op-2", writes=claims, context="node=b")]
+        return [_prepare_action(work_root, "node-a", "op-1", writes=claims)]
 
     h = BridgeHarness(tmp_path, plan)
     await h.start_and_finish()
@@ -574,52 +553,9 @@ async def test_git_merge_conflict_emits_fault_event(tmp_path: Path) -> None:
     work_root.mkdir()
     (work_root / "shared.txt").write_text("base\n", encoding="utf-8")
 
-    def plan(driver: ProbeDriver) -> list[RunAction] | None:
-        if _notes_of(driver, ScopeIntegrationRejected):
-            return None
-        prepared = _notes_of(driver, ScopeWorkspacePrepared)
-        if _notes_of(driver, ScopeIntegrated):
-            return [
-                IntegrateScope(
-                    scope_id=prepared[1].scope_id,
-                    client_op_id="op-4",
-                    context="node=b",
-                )
-            ]
-        if len(prepared) == 1:
-            return [
-                PrepareScopeWorkspace(
-                    config=_tree_config(work_root),
-                    scope_key="node-b",
-                    client_op_id="op-2",
-                    context="node=b",
-                )
-            ]
-        if len(prepared) == 2:
-            # 同文件同片段不同改动：三方合并真冲突
-            (Path(prepared[0].workspace_path) / "shared.txt").write_text(
-                "from-a\n", encoding="utf-8"
-            )
-            (Path(prepared[1].workspace_path) / "shared.txt").write_text(
-                "from-b\n", encoding="utf-8"
-            )
-            return [
-                IntegrateScope(
-                    scope_id=prepared[0].scope_id,
-                    client_op_id="op-3",
-                    context="node=a",
-                )
-            ]
-        return [
-            PrepareScopeWorkspace(
-                config=_tree_config(work_root),
-                scope_key="node-a",
-                client_op_id="op-1",
-                context="node=a",
-            )
-        ]
-
-    h = BridgeHarness(tmp_path, plan)
+    h = BridgeHarness(
+        tmp_path, _two_writer_conflict_plan(work_root, "shared.txt", ("from-a\n", "from-b\n"))
+    )
     run_id = await h.start_and_finish()
 
     rejected = _notes_of(h.driver, ScopeIntegrationRejected)
@@ -647,20 +583,9 @@ async def test_writer_local_change_never_conflicts_at_bridge(tmp_path: Path) -> 
             writer_local = Path(prepared[0].workspace_path) / "run.log"
             writer_local.write_text("writer-log\n", encoding="utf-8")
             return [
-                IntegrateScope(
-                    scope_id=prepared[0].scope_id,
-                    client_op_id="op-2",
-                    context="node=a",
-                )
+                IntegrateScope(scope_id=prepared[0].scope_id, client_op_id="op-2", context="node=a")
             ]
-        return [
-            PrepareScopeWorkspace(
-                config=_tree_config(work_root),
-                scope_key="node-a",
-                client_op_id="op-1",
-                context="node=a",
-            )
-        ]
+        return [_prepare_action(work_root)]
 
     h = BridgeHarness(tmp_path, plan)
     run_id = await h.start_and_finish()
@@ -683,14 +608,7 @@ async def test_quiesce_failure_emits_fault_and_fails_action(tmp_path: Path) -> N
     def plan(driver: ProbeDriver) -> list[RunAction] | None:
         if _notes_of(driver, WorkspaceActionFailed):
             return None
-        return [
-            PrepareScopeWorkspace(
-                config=_tree_config(work_root),
-                scope_key="node-a",
-                client_op_id="op-1",
-                context="node=a",
-            )
-        ]
+        return [_prepare_action(work_root)]
 
     h = BridgeHarness(tmp_path, plan, coord_kwargs={"workspace_drain_hook": never_drains})
     run_id = await h.start_and_finish()
@@ -714,31 +632,7 @@ async def test_run_api_lists_scopes_and_checkpoints(tmp_path: Path) -> None:
     (work_root / "design" / "base.md").write_text("base\n", encoding="utf-8")
     gate = {"finish": False}
 
-    def plan(driver: ProbeDriver) -> list[RunAction] | None:
-        if gate["finish"]:
-            return None
-        prepared = _notes_of(driver, ScopeWorkspacePrepared)
-        if not prepared:
-            return [
-                PrepareScopeWorkspace(
-                    config=_tree_config(work_root),
-                    scope_key="node-a",
-                    client_op_id="op-1",
-                    context="node=a",
-                )
-            ]
-        if not _notes_of(driver, ScopeTerminalCommitted):
-            (Path(prepared[0].workspace_path) / "work.txt").write_text("done\n", encoding="utf-8")
-            return [
-                CommitScopeTerminal(
-                    scope_id=prepared[0].scope_id,
-                    client_op_id="op-2",
-                    context="node=a",
-                )
-            ]
-        return []  # 保持运行供查询
-
-    h = BridgeHarness(tmp_path, plan)
+    h = BridgeHarness(tmp_path, _commit_and_hold_plan(work_root, gate))
     run_id = await h.start()
     api = RunAPI(h.coord)
     deadline = asyncio.get_running_loop().time() + 30.0
@@ -884,27 +778,19 @@ def _retraction_plan(
         if _notes_of(driver, IntegrationLineRetracted):
             return None
         failures = _notes_of(driver, WorkspaceActionFailed)
-        if failures:
-            if not retry_with_valid_target or len(failures) > 1:
-                return None
-            # 被拒后再发一次只含 node-a 的合法回退
-            targets = (RetractTarget("node-a", "node-a:scope_start:e1"),)
-            client_op_id = "op-retract-2"
-        else:
-            targets = retract_targets
-            client_op_id = "op-retract-1"
-        integrated = _notes_of(driver, ScopeIntegrated)
-        if len(integrated) >= 2 or failures:
+        if failures and (not retry_with_valid_target or len(failures) > 1):
+            return None
+        if len(_notes_of(driver, ScopeIntegrated)) >= 2 or failures:
+            targets = (
+                (RetractTarget("node-a", "node-a:scope_start:e1"),) if failures else retract_targets
+            )
+            op_id = "op-retract-2" if failures else "op-retract-1"
             return [
                 RetractIntegrationLine(
-                    targets=targets,
-                    expected_root_epoch=1,
-                    client_op_id=client_op_id,
-                    context="node=a",
+                    targets=targets, expected_root_epoch=1, client_op_id=op_id, context="node=a"
                 )
             ]
-        terminals = _notes_of(driver, ScopeTerminalCommitted)
-        if len(terminals) >= 2:
+        if len(_notes_of(driver, ScopeTerminalCommitted)) >= 2:
             return [
                 IntegrateScope(scope_id="node-a", client_op_id="op-i1", context="node=a"),
                 IntegrateScope(scope_id="node-b", client_op_id="op-i2", context="node=b"),
@@ -920,18 +806,8 @@ def _retraction_plan(
                 CommitScopeTerminal(scope_id="node-b", client_op_id="op-t2", context="node=b"),
             ]
         return [
-            PrepareScopeWorkspace(
-                config=_tree_config(work_root),
-                scope_key="node-a",
-                client_op_id="op-p1",
-                context="node=a",
-            ),
-            PrepareScopeWorkspace(
-                config=_tree_config(work_root),
-                scope_key="node-b",
-                client_op_id="op-p2",
-                context="node=b",
-            ),
+            _prepare_action(work_root, "node-a", "op-p1", context="node=a"),
+            _prepare_action(work_root, "node-b", "op-p2", context="node=b"),
         ]
 
     return plan
@@ -1048,15 +924,7 @@ async def test_read_artifact_resolves_node_scope_workspace(tmp_path: Path) -> No
         prepared = _notes_of(driver, ScopeWorkspacePrepared)
         reads = _notes_of(driver, ArtifactRead)
         if not prepared:
-            return [
-                PrepareScopeWorkspace(
-                    config=_tree_config(work_root),
-                    scope_key="node-a",
-                    client_op_id="op-1",
-                    owner_ref="a",
-                    context="node=a",
-                )
-            ]
+            return [_prepare_action(work_root, owner_ref="a")]
         if not reads:
             # 工作区与根检出同名文件内容不同：读到哪一份即说明基准目录是哪
             (Path(prepared[0].workspace_path) / "probe.txt").write_text(
@@ -1094,7 +962,7 @@ async def test_read_artifact_resolves_node_scope_workspace(tmp_path: Path) -> No
 
 def _drop_workspace_tree(h: BridgeHarness, run_id: str) -> None:
     """让内存里的工作区树运行时离场（模拟重启后树只在盘上）。"""
-    h.coord._workspace_trees.pop(run_id).close()
+    getattr(h.coord, "_workspace_trees").pop(run_id).close()
 
 
 async def _start_run_until_scopes(
@@ -1130,15 +998,7 @@ def _node_retry_plan(work_root: Path) -> Callable[[ProbeDriver], list[RunAction]
         if len(prepared) >= 2:
             return []  # 挂住 run 供查询
         if _notes_of(driver, ScopeAbandoned):
-            return [
-                PrepareScopeWorkspace(
-                    config=_tree_config(work_root),
-                    scope_key="node-a2",
-                    client_op_id="op-2",
-                    owner_ref="a",
-                    context="node=a",
-                )
-            ]
+            return [_prepare_action(work_root, "node-a2", "op-2", owner_ref="a")]
         if prepared:
             return [
                 AbandonScope(
@@ -1148,15 +1008,7 @@ def _node_retry_plan(work_root: Path) -> Callable[[ProbeDriver], list[RunAction]
                     context="node=a",
                 )
             ]
-        return [
-            PrepareScopeWorkspace(
-                config=_tree_config(work_root),
-                scope_key="node-a",
-                client_op_id="op-1",
-                owner_ref="a",
-                context="node=a",
-            )
-        ]
+        return [_prepare_action(work_root, "node-a", "op-1", owner_ref="a")]
 
     return plan
 
@@ -1167,15 +1019,7 @@ def _prepare_then_hold(work_root: Path) -> Callable[[ProbeDriver], list[RunActio
     def plan(driver: ProbeDriver) -> list[RunAction] | None:
         if _notes_of(driver, ScopeWorkspacePrepared):
             return []
-        return [
-            PrepareScopeWorkspace(
-                config=_tree_config(work_root),
-                scope_key="node-a",
-                client_op_id="op-1",
-                owner_ref="a",
-                context="node=a",
-            )
-        ]
+        return [_prepare_action(work_root, "node-a", "op-1", owner_ref="a")]
 
     return plan
 
@@ -1223,19 +1067,13 @@ async def test_read_artifact_rebuilds_tree_left_only_on_disk(tmp_path: Path) -> 
                 return []
             return [ReadArtifact(path="probe.txt", context="node=a")]
 
-        h.driver._plan = read_once
+        h.driver.set_plan(read_once)
         _drop_workspace_tree(h, run_id)
         h.coord.notify_run(run_id, TimerFired(timer_id="poke"))
-        deadline = asyncio.get_running_loop().time() + 30.0
-        while asyncio.get_running_loop().time() < deadline:
-            if _notes_of(h.driver, ArtifactRead):
-                break
-            await asyncio.sleep(0.02)
-        else:
-            raise AssertionError("产物读取回执未在限期内到达")
+        await _wait_for_note(h.driver, ArtifactRead, "产物读取回执未在限期内到达")
         reads = _notes_of(h.driver, ArtifactRead)
         assert [(n.exists, n.value) for n in reads] == [(True, "from-scope")]
-        assert run_id in h.coord._workspace_trees  # 树已重建
+        assert run_id in getattr(h.coord, "_workspace_trees")  # 树已重建
     finally:
         await h.coord.stop_run(run_id)
 
@@ -1249,41 +1087,22 @@ async def test_prepare_after_drop_rejects_tree_config_mismatch(tmp_path: Path) -
     h = BridgeHarness(tmp_path, _prepare_then_hold(work_root))
     run_id = await h.start(work_dir=work_root)
     try:
-        deadline = asyncio.get_running_loop().time() + 30.0
-        while asyncio.get_running_loop().time() < deadline:
-            if _notes_of(h.driver, ScopeWorkspacePrepared):
-                break
-            await asyncio.sleep(0.02)
-        else:
-            raise AssertionError("首个建区回执未在限期内到达")
+        await _wait_for_note(h.driver, ScopeWorkspacePrepared, "首个建区回执未在限期内到达")
 
         def altered_plan(driver: ProbeDriver) -> list[RunAction] | None:
             """携带异配置的建区计划：失败回执到达后挂住 run。"""
             if _notes_of(driver, WorkspaceActionFailed):
                 return []
-            return [
-                PrepareScopeWorkspace(
-                    config=altered,
-                    scope_key="node-b",
-                    client_op_id="op-2",
-                    context="node=b",
-                )
-            ]
+            return [_prepare_action(altered, "node-b", "op-2", context="node=b")]
 
-        h.driver._plan = altered_plan
+        h.driver.set_plan(altered_plan)
         _drop_workspace_tree(h, run_id)
         h.coord.notify_run(run_id, TimerFired(timer_id="poke"))
-        deadline = asyncio.get_running_loop().time() + 30.0
-        while asyncio.get_running_loop().time() < deadline:
-            if _notes_of(h.driver, WorkspaceActionFailed):
-                break
-            await asyncio.sleep(0.02)
-        else:
-            raise AssertionError("异配置建区未在限期内回失败")
+        await _wait_for_note(h.driver, WorkspaceActionFailed, "异配置建区未在限期内回失败")
         failures = _notes_of(h.driver, WorkspaceActionFailed)
         assert [f.action for f in failures] == ["PrepareScopeWorkspace"]
         assert "树配置" in failures[0].error
         assert len(_notes_of(h.driver, ScopeWorkspacePrepared)) == 1  # 未再建区
-        assert run_id not in h.coord._workspace_trees  # 未以异配置重建树
+        assert run_id not in getattr(h.coord, "_workspace_trees")  # 未以异配置重建树
     finally:
         await h.coord.stop_run(run_id)

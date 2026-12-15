@@ -48,6 +48,21 @@ def _write_traceback_workflow(tmp: Path, nodes: list[dict]) -> Path:
     return path
 
 
+_SUBGRAPH = {
+    "workflow": "sub",
+    "max_parallel": 1,
+    "work_dir": ".",
+    "nodes": [
+        {
+            "id": "s1",
+            "task_type": "bash",
+            "command": "echo sub-done > sub-out.txt",
+            "acceptance": {"enabled": False},
+        }
+    ],
+}
+
+
 async def test_subgraph_child_with_colon_id_gets_valid_workspace_branch(
     tmp_path: Path,
 ) -> None:
@@ -55,24 +70,7 @@ async def test_subgraph_child_with_colon_id_gets_valid_workspace_branch(
     env = GraphRunPlaneEnv(tmp_path)
     work_root = env.tmp / "wd"
     work_root.mkdir()
-    (work_root / "sub.yaml").write_text(
-        yaml.safe_dump(
-            {
-                "workflow": "sub",
-                "max_parallel": 1,
-                "work_dir": ".",
-                "nodes": [
-                    {
-                        "id": "s1",
-                        "task_type": "bash",
-                        "command": "echo sub-done > sub-out.txt",
-                        "acceptance": {"enabled": False},
-                    }
-                ],
-            }
-        ),
-        encoding="utf-8",
-    )
+    (work_root / "sub.yaml").write_text(yaml.safe_dump(_SUBGRAPH), encoding="utf-8")
     yaml_path = _write_traceback_workflow(
         env.tmp,
         [
@@ -96,21 +94,6 @@ async def test_subgraph_child_with_colon_id_gets_valid_workspace_branch(
     assert (repo_git / "refs" / "heads" / "scope" / "gen%3As1-w1").is_file()
 
 
-_SUBGRAPH = {
-    "workflow": "sub",
-    "max_parallel": 1,
-    "work_dir": ".",
-    "nodes": [
-        {
-            "id": "s1",
-            "task_type": "bash",
-            "command": "echo sub-done > sub-out.txt",
-            "acceptance": {"enabled": False},
-        }
-    ],
-}
-
-
 @pytest.mark.parametrize("generator_type", ["bash", "agent"])
 async def test_generator_reads_subgraph_from_its_scope_workspace(
     tmp_path: Path, generator_type: str
@@ -122,9 +105,11 @@ async def test_generator_reads_subgraph_from_its_scope_workspace(
     """
     env = GraphRunPlaneEnv(tmp_path)
     subgraph_yaml = yaml.safe_dump(_SUBGRAPH)
-    env.so.on_member_spawn = lambda cfg: (Path(cfg.cwd) / "sub.yaml").write_text(
-        subgraph_yaml, encoding="utf-8"
-    )
+
+    def _write_member_subgraph(cfg) -> None:
+        (Path(cfg.cwd) / "sub.yaml").write_text(subgraph_yaml, encoding="utf-8")
+
+    env.so.on_member_spawn = _write_member_subgraph
     yaml_path = _write_traceback_workflow(
         env.tmp,
         [
@@ -156,6 +141,21 @@ async def _wait_until(predicate, timeout_s: float, message: str) -> None:
         if time.monotonic() > deadline:
             pytest.fail(message)
         await asyncio.sleep(0.02)
+
+
+async def _await_n2_rebuilt(
+    rebooted: GraphRunPlaneEnv, run_id: str, old_n2: str
+) -> tuple[dict[str, dict], list[dict]]:
+    """等待崩溃恢复完成旧作用域废弃与新工作区重建，返回作用域表与新 n2 记录。"""
+    deadline = time.monotonic() + 30.0
+    while True:
+        scopes = {s["scope_id"]: s for s in await rebooted.coord.list_run_scopes(run_id)}
+        new_n2 = [s for sid, s in scopes.items() if s["owner_ref"] == "n2" and sid != old_n2]
+        if new_n2 and scopes[old_n2]["state"] == "discarded":
+            return scopes, new_n2
+        if time.monotonic() > deadline:
+            pytest.fail("恢复后未完成旧作用域废弃与新工作区重建")
+        await asyncio.sleep(0.05)
 
 
 async def test_crash_recovery_rebuilds_workspace_tree_and_resumes(tmp_path: Path) -> None:
@@ -198,17 +198,7 @@ async def test_crash_recovery_rebuilds_workspace_tree_and_resumes(tmp_path: Path
     # 模拟 kill -9：弃置环境（无 stop 收尾），同库重装配后 boot 恢复
     rebooted = GraphRunPlaneEnv(tmp_path)
     await rebooted.recover()
-
-    # 恢复后 n2 重排：旧作用域经欠账清理废弃、新作用域建区重跑
-    deadline = time.monotonic() + 30.0
-    while True:
-        scopes = {s["scope_id"]: s for s in await rebooted.coord.list_run_scopes(run_id)}
-        new_n2 = [s for sid, s in scopes.items() if s["owner_ref"] == "n2" and sid != old_n2]
-        if new_n2 and scopes[old_n2]["state"] == "discarded":
-            break
-        if time.monotonic() > deadline:
-            pytest.fail("恢复后未完成旧作用域废弃与新工作区重建")
-        await asyncio.sleep(0.05)
+    scopes, new_n2 = await _await_n2_rebuilt(rebooted, run_id, old_n2)
 
     # 记录重建断言：n1 已集成的行保留、根代次不变、n2 旧作用域换代废弃
     assert scopes[old_n1]["state"] in ("integrated", "released")
@@ -221,19 +211,20 @@ async def test_crash_recovery_rebuilds_workspace_tree_and_resumes(tmp_path: Path
 
     await rebooted.coord.stop_run(run_id)
     # 集成线与根检出经恢复原样：n1 产出仍在
-    work_root = tmp_path / "wd"
-    assert (work_root / "n1.txt").read_text(encoding="utf-8").strip() == "one"
+    assert (tmp_path / "wd" / "n1.txt").read_text(encoding="utf-8").strip() == "one"
 
 
-async def test_cold_recovery_reused_member_session_integrates_into_root(tmp_path: Path) -> None:
-    """进程重启后复用活动成员会话：终态提交 → 验收 → 集成照常走完。
+def _checkpoint_triggers(db_path: Path, scope_id: str) -> set[str]:
+    """作用域检查点表中该作用域的全部 trigger。"""
+    with sqlite3.connect(db_path) as conn:
+        rows = conn.execute("SELECT trigger FROM scope_checkpoints WHERE scope_id = ?", (scope_id,))
+        return {row[0] for row in rows}
 
-    重启后工作区树不在内存，终态提交与集成按盘上配置重建树执行；节点
-    产出进根检出、作用域工作区释放，下游从集成头建区读得到产出。
-    """
-    env = GraphRunPlaneEnv(tmp_path, auto_release=False)
-    yaml_path = _write_traceback_workflow(
-        env.tmp,
+
+def _write_agent_chain_workflow(tmp: Path) -> Path:
+    """写 agent(a) → bash(b) 的隔离工作流：b 读 a 的产出（下游从集成头建区才读得到）。"""
+    return _write_traceback_workflow(
+        tmp,
         [
             {
                 "id": "a",
@@ -248,7 +239,16 @@ async def test_cold_recovery_reused_member_session_integrates_into_root(tmp_path
             },
         ],
     )
-    run_id = await env.start_graph_run(yaml_path=yaml_path)
+
+
+async def test_cold_recovery_reused_member_session_integrates_into_root(tmp_path: Path) -> None:
+    """进程重启后复用活动成员会话：终态提交 → 验收 → 集成照常走完。
+
+    重启后工作区树不在内存，终态提交与集成按盘上配置重建树执行；节点
+    产出进根检出、作用域工作区释放，下游从集成头建区读得到产出。
+    """
+    env = GraphRunPlaneEnv(tmp_path, auto_release=False)
+    run_id = await env.start_graph_run(yaml_path=_write_agent_chain_workflow(env.tmp))
     await _wait_until(
         lambda: env.node_info(run_id, "a")["workflow_controller_session_id"],
         30.0,
@@ -266,7 +266,7 @@ async def test_cold_recovery_reused_member_session_integrates_into_root(tmp_path
     await rebooted.recover()
     resumed = rebooted.so.sessions[sid]
     await _wait_until(lambda: resumed.state.value == "running", 30.0, "恢复后成员会话未被续跑")
-    assert run_id not in rebooted.coord._workspace_trees  # 工作区树不在内存
+    assert run_id not in getattr(rebooted.coord, "_workspace_trees")  # 工作区树不在内存
 
     rebooted.so.release_all()
     await _wait_until(
@@ -276,9 +276,8 @@ async def test_cold_recovery_reused_member_session_integrates_into_root(tmp_path
     )
     work_root = tmp_path / "wd"
     assert (work_root / "a.txt").read_text(encoding="utf-8") == "from-a"
-    scope_states = {
-        scope["scope_id"]: scope["state"] for scope in await rebooted.coord.list_run_scopes(run_id)
-    }
+    scopes = await rebooted.coord.list_run_scopes(run_id)
+    scope_states = {scope["scope_id"]: scope["state"] for scope in scopes}
     assert scope_states.get(scope_a) in ("integrated", "released")
     assert not Path(crashed["workspace_path"]).exists()  # 集成后工作区释放
 
@@ -287,11 +286,4 @@ async def test_cold_recovery_reused_member_session_integrates_into_root(tmp_path
     assert (work_root / "b.txt").read_text(encoding="utf-8").strip() == "ok"
     assert rebooted.node_info(run_id, "a")["status"] == "passed"
     assert rebooted.node_info(run_id, "b")["status"] == "passed"
-    with sqlite3.connect(rebooted.store.db_path) as conn:
-        triggers = {
-            row[0]
-            for row in conn.execute(
-                "SELECT trigger FROM scope_checkpoints WHERE scope_id = ?", (scope_a,)
-            )
-        }
-    assert triggers == {"scope_start", "terminal"}
+    assert _checkpoint_triggers(rebooted.store.db_path, scope_a) == {"scope_start", "terminal"}

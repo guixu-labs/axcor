@@ -49,9 +49,8 @@ class ProviderSettings:
 class ProviderEnvBuilder:
     """Translate provider settings using the selected driver's conventions."""
 
-    def apply_provider_settings(
-        self, env: dict[str, str], settings: ProviderSettings
-    ) -> dict[str, str]:
+    @staticmethod
+    def apply_provider_settings(env: dict[str, str], settings: ProviderSettings) -> dict[str, str]:
         """Overlay provider credentials and defaults on the caller's working copy."""
         if not settings.key:
             return env
@@ -64,7 +63,8 @@ class ProviderEnvBuilder:
             env["ANTHROPIC_MODEL"] = model
         return env
 
-    def _select_model(self, model: str, env: dict[str, str], host_env: dict[str, str]) -> str:
+    @staticmethod
+    def _select_model(model: str, env: dict[str, str], host_env: dict[str, str]) -> str:
         """Fall back to the host model for a normal query."""
         return model or host_env.get("ANTHROPIC_MODEL", "")
 
