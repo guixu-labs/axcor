@@ -28,10 +28,12 @@ from workflow_controller.driver.claude_cli import (
     ClaudeCLIExitError,
     _build_args,
     _cli_line_to_events,
+    _cli_query_args,
     _log_stderr_line,
 )
-from workflow_controller.driver.cli_base import iter_reader_lines
+from workflow_controller.driver.cli_base import QueryOptions, iter_reader_lines
 from workflow_controller.driver.factory import create_driver
+from workflow_controller.driver.hooks import DriverHooks
 from workflow_controller.session.events import EventType
 
 from .test_claude_sdk import assert_two_tool_pair_events
@@ -395,6 +397,28 @@ class TestPermissionMode:
             command_prefix=["cpx"],
         )
         assert args[:2] == ["cpx", "claude"]
+
+    @staticmethod
+    def test_cli_query_args_declares_permission_prompt_surface_for_auq() -> None:
+        """带 PreToolUse hook 的查询声明 AUQ 可用的 prompt surface。"""
+        driver = ClaudeCLIDriver()
+        hooks = DriverHooks(session_id="sid", on_pre_tool_use=AsyncMock())
+        opts = QueryOptions(session_id="sid", hooks=hooks)
+
+        args = _cli_query_args("prompt", opts, driver)
+
+        assert "--permission-prompt-tool" in args
+        idx = args.index("--permission-prompt-tool")
+        assert args[idx + 1] == "stdio"
+
+    @staticmethod
+    def test_cli_query_args_omits_permission_prompt_surface_without_hook() -> None:
+        """评估/探测等无同步 hook 的查询不声明 prompt surface。"""
+        driver = ClaudeCLIDriver()
+
+        args = _cli_query_args("prompt", QueryOptions(session_id="sid"), driver)
+
+        assert "--permission-prompt-tool" not in args
 
     @staticmethod
     def test_root_bypass_permissions_downgrades_to_accept_edits(monkeypatch, caplog):

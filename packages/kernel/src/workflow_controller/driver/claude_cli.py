@@ -496,7 +496,7 @@ def _cli_query_args(prompt: str, opts: QueryOptions, driver: ClaudeCLIDriver) ->
         _hooks,
         system_prompt,
     ) = opts[:11]
-    return _build_args(
+    args = _build_args(
         bin_path=driver.claude_bin,
         prompt=prompt,
         command_prefix=driver.command_prefix,
@@ -511,6 +511,11 @@ def _cli_query_args(prompt: str, opts: QueryOptions, driver: ClaudeCLIDriver) ->
         fork_session=driver.fork_session,
         system_prompt=system_prompt,
     )
+    if opts.hooks is not None and opts.hooks.on_pre_tool_use is not None:
+        # stdio 只满足 Claude Code 对 AUQ 可见性的 prompt-surface 判定；Axcor
+        # 不实现 stdio 控制协议，原生 AUQ 不经该管道执行，答复仍走 HTTP PreToolUse。
+        args.extend(["--permission-prompt-tool", "stdio"])
+    return args
 
 
 def _cwd_missing_events(
