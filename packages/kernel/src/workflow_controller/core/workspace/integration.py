@@ -376,16 +376,14 @@ class IntegrationCoordinator:
         """把目标工作区未提交状态按排除规格落成提交，返回当前头。
 
         排除规格须为 git 就绪形态（带魔法前缀）；清单外的内容全部视
-        为该工作区的真实写入并落账，无未提交变更或暂存后索引无差异时
-        不产生空提交（status 可因嵌套仓内部的未跟踪文件报脏）。根检出
-        另固定排除用户仓与托管目录。
+        为该工作区的真实写入并落账（含被 .gitignore 忽略但按清单应
+        保留到检查点的新增文件），暂存后索引无差异时不产生空提交（嵌
+        套仓内部的未跟踪文件不会改动外层索引）。根检出另固定排除用户
+        仓与托管目录。
         """
         restriction = [".", *exclude_pathspecs]
         if target.separated_env:
             restriction = [".", *_ROOT_RESERVED_EXCLUDES, *exclude_pathspecs]
-        status = await self._run_target_git(target, ["status", "--porcelain", "--", *restriction])
-        if not status.strip():
-            return (await self._run_target_git(target, ["rev-parse", "HEAD"])).strip()
         await self._run_target_git(target, ["add", "-A", "--force", "--", *restriction])
         staged = await self._run_target_git(
             target, ["diff", "--cached", "--name-only", "--ignore-submodules=none", "-z"]

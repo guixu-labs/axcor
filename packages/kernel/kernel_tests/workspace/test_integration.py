@@ -495,3 +495,36 @@ async def test_git_version_is_probed_once_before_first_git_call(
         "merge-base",
         "rev-parse",
     ]
+
+
+async def test_commit_pending_state_commits_gitignored_checkpointed_file(tmp_path: Path) -> None:
+    """被 .gitignore 忽略但按清单纳入检查点的新增文件仍被暂存提交，排除路径仍跳过。"""
+    root = tmp_path / "root"
+    root.mkdir()
+    make_user_root(root)
+    (root / ".gitignore").write_text("*.artifact\nlocal-only/\n", encoding="utf-8")
+    manifest = WorkspaceManifest(writer_local=("*.artifact",), external=("local-only/**",))
+    repository = WorkspaceRepository(root, "run-1")
+    refs = await repository.import_baseline(
+        writer_local_pathspecs=manifest.git_writer_local_specs()
+    )
+    coordinator = IntegrationCoordinator(repository, conflict_policy=ConflictPolicy.GIT_MERGE)
+    ws = await repository.create_scope_workspace("node-ignored", base_commit=refs.integration_head)
+    target = WorkspaceTarget(path=ws.path, separated_env=False)
+    excludes = manifest.git_scope_commit_exclude_specs()
+
+    # 仅新增被排除清单覆盖的忽略文件时不产生空提交
+    (ws.path / "local-only").mkdir()
+    (ws.path / "local-only" / "scratch.tmp").write_text("scratch\n", encoding="utf-8")
+    same_head = await coordinator.commit_pending_state(
+        target, exclude_pathspecs=excludes, message="only excluded ignored file"
+    )
+    assert same_head == ws.base_commit
+
+    # 仅新增被 .gitignore 忽略但按清单归入 checkpointed 的文件时应落账成新检查点提交
+    (ws.path / "model.artifact").write_text("weights-v1\n", encoding="utf-8")
+    committed_head = await coordinator.commit_pending_state(
+        target, exclude_pathspecs=excludes, message="ignored checkpointed file"
+    )
+    assert committed_head != ws.base_commit
+    assert await coordinator.changed_paths(ws.base_commit, committed_head, ()) == ["model.artifact"]
