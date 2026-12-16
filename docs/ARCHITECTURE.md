@@ -146,6 +146,8 @@ GitHub Actions 的 `forbidden-word-check` job 与 `backend` 并行并独立报�
 
 GitHub Actions 的 `backend` job 在全量 pytest 前安装固定版本的 `codex` CLI，并先执行 `codex --version` 确认前置条件。随后全量 pytest 运行 `packages/kernel/kernel_tests/integration/test_codex_mock_api_e2e.py`：spawn 真实 `codex` 二进制，只在 HTTP 层由进程内 mock Responses API 应答，不调用真实模型。codex 固定版本与用例断言由 `backend` job 共同维护：升级版本后若 codex 行为变化，job 失败而不是静默跳过。
 
+pytest 会把 `HOME` 切到会话级临时目录，因此该文件里启动真实 codex 的用例都经会话环境把宿主原始 `HOME` 传给子进程，覆盖 `codex exec` 以及执行准备和逐轮复查启动的 `codex app-server`。CI 经 npm 全局安装的启动器不读取 `HOME`；开发机上经 `$HOME` 定位 node 的启动包装脚本则依赖它，缺少时 app-server 在首条应答前退出，用例会误报为 CLI 不支持 hooks/list API。
+
 ## Session 生命周期
 
 每个活跃 Session 有独立的 `SingleLoopEngine`、后台任务和输入队列。Orchestrator 按会话 ID 管理引擎和任务，任务退出后回收运行时，保留会话与事件记录。Driver 前置条件见[执行准备与查询生命周期](specs/driver-execution-lifecycle.md)。

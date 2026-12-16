@@ -156,7 +156,7 @@ def _codex_worker_session(tmp_path: Path, original_home: str) -> Session:
             cwd=str(tmp_path),
             model="",
             provider_index=0,
-            env_overrides={"HOME": original_home} if original_home else {},
+            env_overrides=_home_override(original_home),
         ),
     )
 
@@ -165,6 +165,11 @@ def _original_home(request: pytest.FixtureRequest) -> str:
     """pytest_configure 改写 HOME 后, 取回原始 HOME 供 codex bash wrapper 定位 node."""
     original_env = getattr(request.config, "_workflow_controller_original_environment", {})
     return original_env.get("HOME", "")
+
+
+def _home_override(original_home: str) -> dict[str, str]:
+    """把原始 HOME 交给 codex 子进程的环境覆盖；取不到原始 HOME 时为空。"""
+    return {"HOME": original_home} if original_home else {}
 
 
 @requires_real_codex
@@ -317,7 +322,7 @@ async def _assert_revoked_stop_rejected(
 
 
 async def _start_and_stop_codex_worker(
-    config: AppConfig, rotator: AuthRotator, tmp_path: Path
+    config: AppConfig, rotator: AuthRotator, tmp_path: Path, original_home: str
 ) -> Session:
     """启动原始编排器、创建并停止 codex worker 会话后关停编排器。"""
     original = Orchestrator(config, auth_rotator=rotator)
@@ -329,6 +334,7 @@ async def _start_and_stop_codex_worker(
                 cwd=str(tmp_path),
                 runtime="codex_cli",
                 provider_index=0,
+                env_overrides=_home_override(original_home),
             )
         )
         await original.stop_session(session.id)
@@ -343,17 +349,19 @@ async def _start_and_stop_codex_worker(
 @pytest.mark.parametrize("subscription", [True, False])
 @pytest.mark.parametrize("standalone", [True, False])
 async def test_codex_rejects_revoked_stop_on_query_and_preparation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, subscription: bool, standalone: bool
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+    subscription: bool,
+    standalone: bool,
 ) -> None:
     """A replacement driver finds revoked Codex hook trust and cannot reauthorize it."""
     project = (tmp_path / "project.with-dot").resolve()
     home = tmp_path / "subscription" if subscription else project / ".codex"
     binding = SubscriptionBinding(home) if subscription else None
-    env = (
-        {}
-        if subscription
-        else {"ANTHROPIC_API_KEY": "mock", "ANTHROPIC_BASE_URL": "http://127.0.0.1:1"}
-    )
+    env = _home_override(_original_home(request))
+    if not subscription:
+        env.update({"ANTHROPIC_API_KEY": "mock", "ANTHROPIC_BASE_URL": "http://127.0.0.1:1"})
     bin_dir = _prepare_python_aliases(tmp_path)
     monkeypatch.setattr(sys, "executable", str(bin_dir / "python3"))
     CodexHookConfigWriter().prepare(project)
@@ -388,7 +396,7 @@ async def test_codex_rejects_revoked_stop_on_query_and_preparation(
 @requires_real_codex
 @pytest.mark.e2e
 @pytest.mark.asyncio
-async def test_restored_session_rejects_revoked_codex_hook(tmp_path, monkeypatch):
+async def test_restored_session_rejects_revoked_codex_hook(tmp_path, monkeypatch, request):
     """Restore a persisted worker through a new orchestrator after revoking Stop."""
     home = tmp_path / "codex-home"
     monkeypatch.setenv("CODEX_HOME", str(home))
@@ -405,7 +413,7 @@ async def test_restored_session_rejects_revoked_codex_hook(tmp_path, monkeypatch
         hook_server=HookServerConfig(enabled=True),
         reviewer=ReviewerConfig(enabled=False),
     )
-    session = await _start_and_stop_codex_worker(config, rotator, tmp_path)
+    session = await _start_and_stop_codex_worker(config, rotator, tmp_path, _original_home(request))
 
     settings_path = home / "config.toml"
     settings = settings_path.read_text()

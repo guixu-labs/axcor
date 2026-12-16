@@ -16,8 +16,8 @@
 
 from __future__ import annotations
 
-import shutil
 import os
+import shutil
 from typing import TYPE_CHECKING
 
 import pytest
@@ -98,7 +98,7 @@ async def test_real_opencode_with_mock_api_streams_events(
     wrapper.write_text(
         "#!/bin/sh\n"
         "printf '%s\\n' \"$OPENCODE_CONFIG_CONTENT\" > /tmp/opencode-config.json\n"
-        f"exec {shutil.which('opencode')} \"$@\" --print-logs --log-level DEBUG\n"
+        f'exec {shutil.which("opencode")} "$@" --print-logs --log-level DEBUG\n'
     )
     wrapper.chmod(0o755)
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")

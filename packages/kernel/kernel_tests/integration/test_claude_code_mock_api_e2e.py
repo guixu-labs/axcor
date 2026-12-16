@@ -49,9 +49,10 @@ def _has_exact_user_prompt(request: CapturedRequest, prompt: str) -> bool:
         content = message.get("content")
         if content == prompt:
             return True
-        if isinstance(content, list):
-            if any(part.get("text") == prompt for part in content if isinstance(part, dict)):
-                return True
+        if isinstance(content, list) and any(
+            part.get("text") == prompt for part in content if isinstance(part, dict)
+        ):
+            return True
     return False
 
 
