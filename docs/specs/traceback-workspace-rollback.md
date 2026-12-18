@@ -532,16 +532,20 @@ pending →（decide 推进，全量复核映射/代次/root epoch，任一目�
 
 ## 10. 当前定义重载
 
-`reload_definition` 让修复后的工作流定义进入**现有** Run：由插件工厂重读当前 YAML、角色与 Skill 并翻译，驱动只换定义侧装配——节点状态、回滚代、作用域映射与产物原样保留，不新建 Run。
+`reload_definition` 让修复后的工作流定义进入**现有** Run。内核先冻结由插件工厂重读并翻译的 YAML，再在驱动队列里校验并换装。未受影响的节点状态、作用域和产物继续复用。
 
-- **受理条件**：仅暂停态（运行中换装会与进行中的执行交错出半个现场）。
-- **允许的变化**：新增节点（初始为 pending）；修改既有节点的定义。
-- **拒绝的变化**：新定义删除或改名既有主图节点——既有状态无处安放，不静默丢弃；新定义改动了工作区配置而本 Run 已发过工作区动作（见下条）。
+- **受理条件**：仅暂停态且无待处理恢复（运行中或恢复待定窗口内换装会与进行中的执行交错出半个现场）。
+- **默认允许的变化**：新增节点（初始为 pending），或修改既有节点的定义。
+- **凭回执替换节点**：候选合并、拆分或删除主图节点时，先回滚并等成功回执。驱动在本 Run 的操作账中核对 `rollback_operation_id` 属于当前回滚代。拟删除节点须已由该回执重置、尚未重新执行且没有活动作用域。已使用旧依赖的保留节点须先回滚才能改接依赖。新增节点继承当前回滚代（无回执时继承当前代，不为 0），原节点的历史仍可查。
 - **子图**：运行期合并的子图节点不在新程序 DAG 里，按工厂预案原样合回。
 - **工作区配置**：尚未发过工作区动作时（工作区树未建立）随新定义重算，树按首个建区动作携带的新配置建立。已发过工作区动作（建区、废弃、回退、终态提交、集成任一）后配置随树固定——私有仓、集成线与作用域记录都按建树时的清单解释；新定义改动了 `traceback` 总开关、`conflict_policy`、`retain_after_merge`、`claims.enforce` 或 `manifest` 任一项即拒绝重载，不让变更静默不生效（调用方会以为清单已修而实际没有）。要换配置须新建 Run。
-- 应答携带 `reloaded`、`workflow`、`added_nodes`、`node_count`，并发 `definition_reloaded` 事件。
+- 应答和 `definition_reloaded` 事件记录增删节点及关联的回滚操作 ID。
 
-**与回滚是两步**：`reload_run_definition` 同步返回换装结果，回滚异步。两步之间没有整体原子性，失败语义如下——换装被拒：Run 保持原定义与暂停态，零改动，重载可重试；换装成功、回滚受理被拒（如代次不符、目标无在册作用域）：Run 暂停中新定义已生效、节点未动，换装没有单独的撤销手段，调用方可修正参数重发回滚，或把源文件改回再重载一次；两步都受理、回滚执行失败：见 §12.1。两步都在 Run 暂停期内发生，任何失败都不会让 Run 带着半个现场运行；合并为单 op 的接口形态待与外部控制方约定后另定。
+回滚和重载在同一个暂停期内分别落账。凭回执重载被拒时，Run 仍使用原定义，保留已经回滚的状态，调用方可修正候选定义后重试。进程恢复沿用快照指向的冻结定义和回滚操作账。
+
+回滚代次单调不回落：graph 状态持久化一个 `gen_high_water` 高水位，`max_gen()` 取活跃节点、归档实例与该高水位的最大值。重载删光当前代的全部节点（活跃记录清空）后，后续回滚分配的 `max_gen()+1` 仍不会复用旧代次；同名节点以「当前代」重新建账后再回滚，归档键 `节点#代次` 也不会覆盖先前归档（§2.1 不变量 3、§9.3 代次纪律）。
+
+凭回执删点的保守面：未合并回滚只清除显式目标的作用域映射，回执 `reset` 中已重置、但仍带作用域档案的下游节点（非显式目标）不满足「没有活动作用域」，不会被当作可移除节点——删除候选须都是显式回滚目标；此类节点须作为显式目标重排后才可移除（避免泄漏属主已不在的作用域）。
 
 ## 11. 崩溃恢复：三阶段 saga
 
@@ -604,9 +608,9 @@ PREPARED(expected_old_head)          # 意图落盘：精确旧头、两层 epoc
 2. **事件完整性**是自算的前提：`node_history` 覆盖全部相位且 bash 节点派进程即发 running、携带 gen / attempt / session / timestamp；`graph_paused` 与图终态事件在场。
 3. **运行中事件的检查点引用**：`node_history` 的 `running` 事件携带 `checkpoint: {kind: "git", ref, commit}`，`ref` 即该次尝试所用作用域的 `scope_start` 检查点标识，可直接作为回滚请求的 `checkpoint_id`；同一节点重试时作用域换代、`ref` 不同；暂停后复用会话的续跑不是新尝试，不产生新检查点、`ref` 不变。未开启 traceback 或节点尚未建区的事件不带该字段。
 4. **暂停与导出**：适配器请求暂停并确认处理中的执行停止，再导出本轮运行目录作为证据。
-5. **应用修复**：修复方把通过验证的 patch 应用到工作流分支；适配器调用 `reload_run_definition`（§10）让当前定义进入现有 Run，随后请求 `rollback_node` 或 `rollback_nodes`（异步，返回 operation_id）。
+5. **应用修复**：修复方把通过验证的 patch 应用到工作流分支。原节点集合不变时，可重载定义后请求回滚。要替换旧节点时，先对当前定义请求 `rollback_node` 或 `rollback_nodes`，并记下 operation_id。
 6. **轮询至完成，不先 resume**：先 resume 再等回滚会让 Run 带着旧现场运行，失败时留下只回滚了一半的 Run。轮询 operation 至 `succeeded` 或 `failed`：`succeeded` 后核对回执——`reset` 与请求集核对（不等则按回执的实际范围决定继续还是放弃）、`discarded` 是 generator 的旧子节点、`restored` 逐目标写明还原方式、`new_gen` 前进；任一条不符放弃续跑，改为从头运行。`failed` 时 Run 仍是暂停态，按错误决定重试、换目标或从头运行。回滚在暂停期推进并完成（§9.1 第 6、7 条），Run 全程保持暂停；现场按「最大一致前缀」结束，不得带着半个现场 resume。
-7. **断点继续与下一轮**：回滚完成后 resume：目标及被重置的节点在新代次运行，通过本代验收后下游按依赖继续；再次超时回到第 1 步。整图完成后按配置用修复后的源码、新 Run 从头开始下一轮。
+7. **断点继续与下一轮**：需要替换节点时，携带成功回执的操作 ID 重载候选定义，再 resume。目标及被重置的节点在新代次运行，通过本代验收后下游按依赖继续。再次超时回到第 1 步。整图完成后按配置用修复后的源码、新 Run 从头开始下一轮。
 
 回滚完成 = 旧写入已停止、文件恢复成功、应重做的任务已重置、旧 session 与验收绑定已解除、新代次状态已保存；任一步失败保持停止并记录原因。回滚不判定修复效果，效果由随后真实执行和验收确认。
 
@@ -689,13 +693,13 @@ graph 驱动与内核之间经 SDK（`plugin/workspace.py`）的动作与通知�
 | `RunApi.list_run_checkpoints(run_id, scope_id=None)` | 检查点查询（`scope_checkpoints` 行，可按作用域过滤） |
 | `RunApi.get_run_operation(run_id, operation_id)` | 操作状态查询 |
 | `RunApi.request_run_rollback(...)` / `request_run_rollback_nodes(...)` | 转发对应 driver op；显式给出的 `checkpoint_id` 先对 run 的检查点记录核验存在 |
-| `RunApi.reload_run_definition(run_id, program_path=None)` | 重读当前定义并换装（§10）；`program_path` 缺省重读 run 的原始程序位置 |
+| `RunApi.reload_run_definition(run_id, program_path=None, rollback_operation_id=None)` | 原地重载定义（§10）。`program_path` 缺省读取 run 的原始程序位置，拟删除节点时提供同一个 Run 的成功回执 |
 
 操作记录的对外字段：`operation_id`、`client_op_id`、`kind`（`rollback_node` / `rollback_integrated` / `rollback_nodes`）、`phase`（`pending` / `retracting` / `abandoning` / `rebuilding` / `succeeded` / `failed`）、`error`、`new_gen`、`new_root_epoch`、`reason`、回执字段（§9.3）；批量记录另带 `targets`（归并后目标集）与 `merged_from`。
 
 ### 14.3 HTTP
 
-内核已提供 `POST /api/v1/runs/{id}/driver/op`（请求体 `{"op", "args"}`；run 不存在 404，驱动侧异常 503）与 `GET /api/v1/runs/{id}/events`（游标翻页）。作用域 / 检查点 / 操作查询、回滚受理与定义重载的专用路由由控制台发行包在 CoreAPI 之上装配。
+外部控制器通过 `POST /api/v1/runs/{id}/driver/op` 提交回滚和查询操作。候选需要替换节点时，给同一入口传 `op: reload_definition`，在 `args` 中传 `rollback_operation_id` 和可选的 `program_path`。内核经 CoreAPI 冻结定义并在驱动侧校验回执。请求字段无效返回 422，Run 不存在返回 404，驱动拒绝返回 503。事件从 `GET /api/v1/runs/{id}/events` 包读取。该路由仅在 `args` 携带 `rollback_operation_id` 时才进入 `RunAPI.reload_run_definition`：无回执的定义重载没有 HTTP 通道，须经 Python SDK 调 `RunAPI`（§14.2）。
 
 ### 14.4 run 平面事件
 
@@ -705,7 +709,7 @@ graph 驱动与内核之间经 SDK（`plugin/workspace.py`）的动作与通知�
 |---|---|---|
 | `node_history` | 节点每次相位变化（running / passed / failed / stopped） | `node_id`、`attempt`、`status`、`gen`、会话与验收字段；running 时带 `checkpoint` 引用（§12.1） |
 | `node_rollback` / `nodes_rollback` | 回滚链落账 | 实际重置集、被丢弃的子图、逐目标还原方式、新代与新根代次 |
-| `definition_reloaded` | 定义重载成功 | 工作流名、新增节点 |
+| `definition_reloaded` | 定义重载成功 | 工作流名、新增及移除节点、回滚操作 ID |
 | `graph_paused` / `graph_resumed` / `graph_failed` 等 `graph_*` 与 `node_state` | 图与节点状态变化 | 供适配器自算超时与观察进度 |
 | `fault.workspace_conflict` | 集成冲突 | `scope_id`、`parent_scope_id`、`conflict_paths`、`base_commit`、`writer_head`、`parent_head` |
 | `fault.scope_quiesce_failed` | 闸门未能静止 | `action`、`error` |
@@ -734,6 +738,7 @@ graph 驱动与内核之间经 SDK（`plugin/workspace.py`）的动作与通知�
 | 17 | 工作区配置不随重载变更 | 已发过工作区动作的 Run 上，改动了总开关、manifest、冲突档位或 claims 档位的重载被拒绝（§10）；要换配置须新建 Run |
 | 18 | 操作日志整账重写 | 每次状态迁移把全部操作 JSON 同步重写一遍且不清理（§11）：单个 run 可接受，长 run 线性变慢 |
 | 19 | `rebuildable` 重建未实现 | 声明只产生留空与排除效果：建区不从 seed 物化、不进检查点提交与集成线；重建脚本与验收从不调用，回滚后同样留空。需要产物在位的路径暂按 `checkpointed` 纳入或移出工作目录 |
+| 20 | 新鲜代切片的批量回执不能凭回执重载 | 批量回滚交错使预分配代低于实际重置节点代次时，切片改以新鲜代落账但 `new_gen` 不回写（仍为预分配值）；该成功回执会被「不属于当前回滚代」拒绝。拒绝方向安全，属既有账务语义，后续可回写 `new_gen` 使此类回执可作删点凭据 |
 
 ## 16. 测试层次
 

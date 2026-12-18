@@ -565,6 +565,7 @@ def _state_payload(graph_id: str, blob: Mapping[str, Any]) -> dict[str, Any]:
         "rollback_edges": state.get("rollback_edges", []),
         "retired_instances": state.get("retired_instances", {}),
         "operations": state.get("operations", {}),
+        "gen_high_water": state.get("gen_high_water", 0),
     }
 
 

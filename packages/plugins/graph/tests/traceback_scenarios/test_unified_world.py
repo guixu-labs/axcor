@@ -23,10 +23,90 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+import pytest
+import yaml
+
 from .harness import TracebackWorld, UnifiedTimeline
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+
+async def test_merge_rolled_back_nodes_and_resume_same_run(tmp_path: Path) -> None:
+    """回归合并 A、B 的候选图，验证产物、代次和 Run ID 都能原地接续。"""
+    world = await TracebackWorld.start(tmp_path, "unified-world.yaml")
+    await UnifiedTimeline(world).play_to("D")
+    await world.pause()
+    receipt = await world.rollback_nodes("merge-a-b", ["A", "B"], root_epoch=1)
+    assert receipt["phase"] == "succeeded"
+    assert world.root_files() == {"f.txt": "f", "u.txt": "u"}
+
+    source = tmp_path / "program" / "unified-world.yaml"
+    config = yaml.safe_load(source.read_text(encoding="utf-8"))
+    config["nodes"] = [node for node in config["nodes"] if node["id"] not in {"A", "B"}]
+    for node in config["nodes"]:
+        if node["id"] in {"C", "D"}:
+            node["depends_on"] = ["AB"]
+    config["nodes"].append(
+        {
+            "id": "AB",
+            "task_type": "bash",
+            "command": "test -f u.txt && test -f f.txt && echo ab > ab.txt",
+            "depends_on": ["U", "F"],
+        }
+    )
+    replacement = source.with_name("merged.yaml")
+    replacement.write_text(yaml.safe_dump(config), encoding="utf-8")
+    before = world.env.driver_of(world.run_id).snapshot()
+
+    with pytest.raises(ValueError, match="既有状态无法保留"):
+        await world.api.reload_run_definition(world.run_id, replacement)
+    with pytest.raises(ValueError, match="回滚操作不存在"):
+        await world.api.reload_run_definition(
+            world.run_id, replacement, rollback_operation_id="unknown-rollback"
+        )
+    # 回执保留了 F。如果删掉 F，即使前置依赖也在新定义里改掉，仍应拒绝。
+    invalid = source.with_name("drops-preserved-node.yaml")
+    invalid_nodes = [
+        {**node, "depends_on": ["U"]} if node["id"] == "AB" else node
+        for node in config["nodes"]
+        if node["id"] != "F"
+    ]
+    invalid.write_text(yaml.safe_dump({**config, "nodes": invalid_nodes}), encoding="utf-8")
+    with pytest.raises(ValueError, match=r"需先回滚这些节点.*F"):
+        await world.api.reload_run_definition(
+            world.run_id, invalid, rollback_operation_id=receipt["operation_id"]
+        )
+    assert world.env.driver_of(world.run_id).snapshot() == before
+
+    merged = await world.api.reload_run_definition(
+        world.run_id, replacement, rollback_operation_id=receipt["operation_id"]
+    )
+    assert merged["added_nodes"] == ["AB"]
+    assert merged["removed_nodes"] == ["A", "B"]
+    assert merged["rollback_operation_id"] == receipt["operation_id"]
+    driver = world.env.driver_of(world.run_id)
+    assert driver.state.gen("AB") == receipt["new_gen"]
+    assert driver.dag.all_ids().isdisjoint({"A", "B"})
+    history = driver.state.snapshot()["retired_instances"]
+    assert {"A#0", "B#0"} <= history.keys()
+    assert world.node("F") == before["state"]["nodes"]["F"]
+    changed = (await world.events("definition_reloaded"))[-1]["data"]
+    assert changed["removed_nodes"] == ["A", "B"]
+    assert changed["rollback_operation_id"] == receipt["operation_id"]
+
+    await world.resume()
+    assert await world.finish() == "completed"
+    assert world.node("AB")["status"] == "passed"
+    assert world.root_files() == {
+        "ab.txt": "ab",
+        "c.txt": "c",
+        "d.txt": "d",
+        "e.txt": "e",
+        "f.txt": "f",
+        "g.txt": "g",
+        "u.txt": "u",
+    }
 
 
 async def test_unmerged_pair_reruns_descendants_without_touching_the_line(tmp_path: Path) -> None:

@@ -20,6 +20,7 @@ import asyncio
 import time
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
@@ -535,6 +536,32 @@ class TestDriverOp:
         assert r.status_code == 200
         assert r.json() == {"echo": "reload", "args": {"model": "m2"}}
         assert h.driver.ops == ["reload"]
+
+    async def test_reload_definition_with_receipt_uses_core_api(self, tmp_path, monkeypatch):
+        """有回执的重载经 CoreAPI 翻译并冻结定义。"""
+        h = Harness(tmp_path)
+        run_id = await h.start_workflow()
+        reload = AsyncMock(return_value={"reloaded": True})
+        monkeypatch.setattr(RunAPI, "reload_run_definition", reload)
+        endpoint = f"/api/v1/runs/{run_id}/driver/op"
+
+        response = await h.client.post(
+            endpoint,
+            json={
+                "op": "reload_definition",
+                "args": {"program_path": "candidate.yaml", "rollback_operation_id": "rb-1"},
+            },
+        )
+        assert response.status_code == 200
+        reload.assert_awaited_once_with(run_id, "candidate.yaml", rollback_operation_id="rb-1")
+        assert not h.driver.ops
+
+        invalid = await h.client.post(
+            endpoint,
+            json={"op": "reload_definition", "args": {"rollback_operation_id": ""}},
+        )
+        assert invalid.status_code == 422
+        assert reload.await_count == 1
 
     async def test_driver_op_input_and_not_found(self, tmp_path):
         h = Harness(tmp_path)

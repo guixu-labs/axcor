@@ -579,19 +579,19 @@ def validate_reload_definition(
     work_dir: Path,
     workspace_seq: int,
     current_workspace_config: WorkspaceTreeConfig | None,
+    *,
+    removable: frozenset[str] = frozenset(),
 ) -> tuple[set[str], WorkspaceTreeConfig | None]:
     """换装兼容性核验：不兼容即拒绝，返回新主图节点集与新工作区配置。
 
-    新定义删除/改名既有主图节点，或本 run 已发过工作区动作后改动了
-    工作区配置时明确拒绝——既有状态无处安放、已建的树不按新清单
-    解释，不静默。
+    只允许删除换装前已确认回滚的主图节点；已建立工作区树的 run
+    继续沿用建树时的配置。
     """
     new_ids = set(program.dag.all_ids())
-    removed = sorted(main_node_ids - new_ids)
+    removed = sorted(main_node_ids - new_ids - removable)
     if removed:
         raise ValueError(
-            "新定义缺少既有节点，既有状态无法保留（删除/改名节点不支持原地重载）："
-            + "、".join(removed)
+            "新定义缺少既有节点，既有状态无法保留（需先回滚这些节点）：" + "、".join(removed)
         )
     new_workspace_config = workspace_tree_config(program.config, work_dir)
     # 建区、废弃、回退、终态提交与集成都会推进建区序号：序号已动即工作区树

@@ -179,3 +179,20 @@ def test_rollback_reset_clears_retries_and_attempts():
     info = st.snapshot()["nodes"]["A"]
     assert info["attempts"] == 0
     assert info["retries"] == 0
+
+
+def test_max_gen_does_not_fall_back_when_current_gen_removed():
+    """凭回执重载删光当前代节点后 max_gen 不回退：已用代次不被复用。"""
+    st = GraphState("g1", "wf", {"A"})
+    st.reset_rollback("A", 1)  # A: gen 0 -> 1，归档 A#0，高水位推进到 1
+    st.apply_reloaded_definition(removed=["A"], added=[], gen=1, subgraphs={})
+    assert st.max_gen() == 1  # 活跃节点清空，但高水位仍记 1
+
+
+def test_max_gen_high_water_survives_snapshot_roundtrip():
+    """高水位随快照持久化：恢复后 max_gen 不回退，代次仍单调。"""
+    st = GraphState("g1", "wf", {"A"})
+    st.reset_rollback("A", 1)
+    st.apply_reloaded_definition(removed=["A"], added=[], gen=1, subgraphs={})
+    restored = GraphState("g1", "wf", set(), initial_data=st.snapshot())
+    assert restored.max_gen() == 1

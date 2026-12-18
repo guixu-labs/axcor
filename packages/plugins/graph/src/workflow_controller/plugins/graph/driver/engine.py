@@ -113,6 +113,7 @@ from workflow_controller.plugins.graph.driver.activity import (
     NodeActivity,
     pick_runner_options,
 )
+from workflow_controller.plugins.graph.driver.dag import subgraph_topology
 from workflow_controller.plugins.graph.driver.resume_ops import GraphResumeController
 from workflow_controller.plugins.graph.driver.rollback_ops import GraphRollbackController
 from workflow_controller.plugins.graph.driver.state import MAX_FAILURE_REASON_CHARS, GraphState
@@ -454,6 +455,7 @@ class GraphDriver:
                 "rollback_edges": snap.get("rollback_edges", []),
                 "retired_instances": snap.get("retired_instances", {}),
                 "operations": snap.get("operations", {}),
+                "gen_high_water": snap.get("gen_high_water", 0),
             },
             "pending_timers": [],
         }
@@ -486,6 +488,8 @@ class GraphDriver:
                 data={
                     "workflow": result.get("workflow"),
                     "added_nodes": list(result.get("added_nodes") or []),
+                    "removed_nodes": list(result.get("removed_nodes") or []),
+                    "rollback_operation_id": result.get("rollback_operation_id"),
                     "yaml_path": str(self._yaml_path),
                 },
             )
@@ -1904,24 +1908,66 @@ class GraphDriver:
     # ── 当前定义换装 ────────────────────────────────────────────
 
     def _apply_reload_definition(self, args: Mapping[str, Any]) -> dict[str, Any]:
-        """换装新程序定义：只换定义侧装配，节点状态/代次/映射档案原样保留。
-
-        受理面：仅暂停态（运行中换装会与进行中的执行交错出半个现场）；
-        与既有状态不兼容的定义明确拒绝（核验在 `_check_reload_allowed`）。
-        payload 由插件工厂翻译（读文件在工厂侧），此处纯换装。
-        """
-        if not self._group_paused:
+        """暂停时换装定义，按已完成的回滚回执移除被替换的主图节点。"""
+        if not self.maintenance_paused:
+            if self._resume_pending:
+                raise ValueError("暂停中的 run 正在恢复，暂不能重载定义（请等恢复完成后再暂停）")
             raise ValueError("运行中的 run 不允许重载定义（仅暂停态受理，请先暂停）")
         program = args.get("program")
         if not isinstance(program, translator.GraphProgram):
             raise ValueError("reload_definition payload 缺少程序翻译产物")
+
+        operation_id = args.get("rollback_operation_id")
+        receipt = None
+        if operation_id is not None:
+            if not isinstance(operation_id, str) or not operation_id.strip():
+                raise ValueError("rollback_operation_id 需为非空字符串")
+            receipt = self._rollback.reload_receipt(operation_id)
+        live = self._state.snapshot()["nodes"]
+        untouched = {
+            node_id
+            for node_id, info in live.items()
+            if info["status"] == "pending"
+            and not info["attempts"]
+            and not info.get("workspace_scope_id")
+            and node_id not in self._nodes
+        }
+        generation = receipt["new_gen"] if receipt else self._state.max_gen()
+        removable = frozenset(
+            node_id
+            for node_id in (receipt["reset"] if receipt else ())
+            if node_id in untouched
+            and live[node_id]["gen"] == generation
+            and not live[node_id].get("subgraph_node_ids")
+        )
+
         new_ids, new_workspace_config = activity.validate_reload_definition(
             program,
             self._main_node_ids,
             self._work_dir,
             self._workspace_seq,
             self._workspace_config,
+            removable=removable,
         )
+        removed = sorted(self._main_node_ids - new_ids)
+        added = sorted(new_ids - self._main_node_ids)
+        if collisions := sorted(set(added) & live.keys()):
+            raise ValueError("新主图节点与既有子图节点同名：" + "、".join(collisions))
+
+        # 先在候选 DAG 上恢复保留的子图。校验失败时，原定义与状态都还未改动。
+        subgraphs = {}
+        for generator_id, prefixed in args.get("subgraph_plans") or ():
+            program.dag.add_nodes(prefixed, parent_node_id=generator_id)
+            subgraphs[generator_id] = subgraph_topology(prefixed)
+        if receipt:
+            # 已消费过旧输入的保留节点，需先回滚才能接上不同的依赖。
+            old_edges, new_edges = set(self._dag.edges), set(program.dag.edges)
+            blocked = sorted(
+                {target for _, target in old_edges ^ new_edges} & (live.keys() - untouched)
+            )
+            if blocked:
+                raise ValueError("候选定义改变了尚未重置的节点依赖：" + "、".join(blocked))
+
         agents_dir_before = self._program.agents_dir
         yaml_path = args.get("yaml_path")
         if yaml_path:
@@ -1937,23 +1983,20 @@ class GraphDriver:
             # agents 资源目录变化：软链预备作废重备（同目录时已备软链继续可用）
             self._agents_ready = program.agents_dir is None
             self._agents_prep_inflight = False
-        # 已合并子图拓扑回填：新程序 DAG 不含运行期合并的子图节点，
-        # 按工厂侧预案原样合回（state 侧档案未动，无需重落）
-        for generator_id, prefixed in args.get("subgraph_plans") or ():
-            scheduler.merge_restored_subgraph(self._state, self._dag, generator_id, prefixed)
-        added = sorted(new_ids - set(self._state.snapshot()["nodes"]))
-        for nid in added:
-            self._state.add_node(nid)
+        self._state.apply_reloaded_definition(removed, added, generation, subgraphs)
         logger.info(
-            "graph %s definition reloaded: %d nodes (+%d new)",
+            "graph %s definition reloaded: %d main nodes (+%d, -%d)",
             self._graph_id,
             len(new_ids),
             len(added),
+            len(removed),
         )
         return {
             "reloaded": True,
             "workflow": program.workflow,
             "added_nodes": added,
+            "removed_nodes": removed,
+            "rollback_operation_id": operation_id,
             "node_count": len(new_ids),
         }
 
