@@ -22,14 +22,9 @@ from typing import TYPE_CHECKING
 import pytest
 
 from workflow_controller.config.settings import SessionConfig
-from workflow_controller.core.auth_rotator import AuthRotator
-from workflow_controller.core.auth_rotator.persistence import (
-    AuthProvider,
-    AuthProviderType,
-    KeyStatus,
-)
 from workflow_controller.session.session import Session
 
+from ._e2e_providers import anthropic_rotator
 from ._mock_model_api import CapturedRequest, MockModelAPI
 
 if TYPE_CHECKING:
@@ -54,26 +49,6 @@ def _has_exact_user_prompt(request: CapturedRequest, prompt: str) -> bool:
         ):
             return True
     return False
-
-
-def _auth_rotator(tmp_path: Path, base_url: str) -> AuthRotator:
-    """Build one unused Anthropic API-key provider for the mock endpoint."""
-    rotator = AuthRotator(
-        state_path=tmp_path / "auth_state.json",
-        env_path=tmp_path / ".env",
-        runtime="claude_cli",
-    )
-    getattr(rotator, "_providers").append(
-        AuthProvider(
-            provider_type=AuthProviderType.API_KEY,
-            status=KeyStatus.UNUSED,
-            key="sk-ant-api03-mock000000000000000000000000000000000000000000",
-            model="claude-sonnet-4-5",
-            base_url=base_url,
-            runtime="claude_cli",
-        )
-    )
-    return rotator
 
 
 def _worker_session(tmp_path: Path) -> Session:
@@ -104,7 +79,7 @@ async def test_real_claude_code_with_mock_api_streams_events(
 
     with MockModelAPI() as mock_api:
         session = _worker_session(tmp_path)
-        session.set_auth_rotator(_auth_rotator(tmp_path, mock_api.root_url))
+        session.set_auth_rotator(anthropic_rotator(tmp_path, mock_api.root_url))
         events = [event async for event in session.query(_PROMPT)]
 
     event_types = [event.event_type.value for event in events]

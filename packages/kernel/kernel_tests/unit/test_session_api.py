@@ -165,6 +165,18 @@ async def test_send_re_drains_leftover_runtime_task_after_timeout() -> None:
     resume.assert_not_awaited()
 
 
+def _inject_only_orchestrator(session, inject) -> SimpleNamespace:
+    """send_message 触达的编排器面：常驻运行时，只注入，不暂停也不恢复。"""
+    return SimpleNamespace(
+        affiliation=SimpleNamespace(resolve=lambda _sid: None),
+        pool=SimpleNamespace(get=lambda _sid: session),
+        has_running_runtime=lambda _sid: True,
+        pause_session=AsyncMock(),
+        resume_session=AsyncMock(),
+        inject_prompt=inject,
+    )
+
+
 @pytest.mark.asyncio
 async def test_send_during_human_wait_injects_without_restarting_runtime() -> None:
     """会话运行中但没有查询在执行（循环在等人工输入）：只注入，不暂停也不恢复。"""
@@ -179,20 +191,11 @@ async def test_send_during_human_wait_injects_without_restarting_runtime() -> No
         manual_prompt_guard=guard,
     )
     inject = AsyncMock()
-    pause = AsyncMock()
-    resume = AsyncMock()
-    orch = SimpleNamespace(
-        affiliation=SimpleNamespace(resolve=lambda _sid: None),
-        pool=SimpleNamespace(get=lambda _sid: session),
-        has_running_runtime=lambda _sid: True,
-        pause_session=pause,
-        inject_prompt=inject,
-        resume_session=resume,
-    )
+    orch = _inject_only_orchestrator(session, inject)
     assert await SessionAPI(orch).send_message("s1", "继续方案 A") is False
     inject.assert_awaited_once_with("s1", "继续方案 A")
-    pause.assert_not_awaited()
-    resume.assert_not_awaited()
+    orch.pause_session.assert_not_awaited()
+    orch.resume_session.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -215,16 +218,7 @@ async def test_send_during_gate_question_wait_answers_gate_without_restarting_ru
     async def inject(_sid: str, text: str) -> None:
         await session.inject_prompt(text)
 
-    pause = AsyncMock()
-    resume = AsyncMock()
-    orch = SimpleNamespace(
-        affiliation=SimpleNamespace(resolve=lambda _sid: None),
-        pool=SimpleNamespace(get=lambda _sid: session),
-        has_running_runtime=lambda _sid: True,
-        pause_session=pause,
-        inject_prompt=inject,
-        resume_session=resume,
-    )
+    orch = _inject_only_orchestrator(session, inject)
     answering = asyncio.create_task(getattr(interceptor, "_on_gate_question")(event))
     try:
         await asyncio.sleep(0)  # 让拦截器跑到等待人工答复处
@@ -235,8 +229,8 @@ async def test_send_during_gate_question_wait_answers_gate_without_restarting_ru
     finally:
         answering.cancel()
 
-    pause.assert_not_awaited()
-    resume.assert_not_awaited()
+    orch.pause_session.assert_not_awaited()
+    orch.resume_session.assert_not_awaited()
     assert answered.action == "block"
     assert answered.feedback == "继续方案 A"
     assert session.is_query_active is True
@@ -684,8 +678,6 @@ def test_start_rejects_unknown_cli_wrapper_before_session_creation(tmp_path):
     ],
 )
 def test_start_records_whether_model_is_inherited(tmp_path, chosen, pinned):
-    from types import SimpleNamespace
-
     orch = _orch_with_config(AppConfig(project_dir=str(tmp_path)))
     orch.auth_rotator.get_provider.return_value = SimpleNamespace(model="provider-model")
     asyncio.run(SessionAPI(orch, None).start(str(tmp_path), model=chosen))

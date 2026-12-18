@@ -45,6 +45,39 @@ main()
 _REPO_ROOT = find_upward(Path(__file__).resolve().parent, "tests/support")
 
 
+def _is_healthy(probe: httpx.Client, port: int) -> bool:
+    """健康检查是否返回就绪；连接失败或应答不完整按未就绪处理。"""
+    try:
+        return bool(probe.get(f"http://127.0.0.1:{port}/api/v1/health").json()["ok"])
+    except (httpx.TransportError, ValueError, KeyError):
+        return False
+
+
+def _wait_healthy(process: subprocess.Popen, port: int, log_path: Path) -> None:
+    """轮询健康检查直到就绪；子进程提前退出或超时，则用日志内容报错。"""
+    probe = httpx.Client(trust_env=False, timeout=1)
+    try:
+        deadline = time.monotonic() + 20
+        while process.poll() is None and time.monotonic() < deadline:
+            if _is_healthy(probe, port):
+                return
+            time.sleep(0.05)
+    finally:
+        probe.close()
+    raise AssertionError(log_path.read_text())
+
+
+def _reap(process: subprocess.Popen) -> None:
+    """回收 serve 子进程：超时后只强杀、不抛出，避免掩盖 yield 体内最初的测试失败。"""
+    if process.poll() is not None:
+        return
+    process.terminate()
+    try:
+        process.wait(timeout=15)
+    except subprocess.TimeoutExpired:
+        process.kill()
+
+
 @contextmanager
 def _serve(project: Path, port: int, hook_port: int) -> Iterator[subprocess.Popen]:
     """启动真实 serve，等待健康检查，并在退出后回收子进程。"""
@@ -71,26 +104,10 @@ def _serve(project: Path, port: int, hook_port: int) -> Iterator[subprocess.Pope
         ) as process,
     ):
         try:
-            with httpx.Client(trust_env=False, timeout=1) as probe:
-                deadline = time.monotonic() + 20
-                while process.poll() is None and time.monotonic() < deadline:
-                    try:
-                        if probe.get(f"http://127.0.0.1:{port}/api/v1/health").json()["ok"]:
-                            break
-                    except (httpx.TransportError, ValueError, KeyError):
-                        pass
-                    time.sleep(0.05)
-                else:
-                    raise AssertionError((project / "serve.log").read_text())
+            _wait_healthy(process, port, project / "serve.log")
             yield process
         finally:
-            if process.poll() is None:
-                process.terminate()
-                try:
-                    process.wait(timeout=15)
-                except subprocess.TimeoutExpired:
-                    # 只强杀不重新抛出，避免掩盖 yield 体内最初的测试失败。
-                    process.kill()
+            _reap(process)
 
 
 def _wait_sse(lines: Iterator[str], event: str, run_id: str | None = None) -> None:
@@ -112,24 +129,80 @@ def _wait_sse(lines: Iterator[str], event: str, run_id: str | None = None) -> No
     raise AssertionError(f"SSE 在 {event} 前断开")
 
 
-def test_standalone_backend_accepts_independent_clients(
-    tmp_path: Path, unused_tcp_port_factory: Callable[[], int]
-) -> None:
-    """两个独立客户端经 HTTP/SSE 接管同一 Run，并使用同一存储重启恢复。"""
+def _prepare_project(tmp_path: Path) -> dict:
+    """写入最小工程配置与假程序，返回恢复行为（resumable）的运行规格。"""
     (tmp_path / "workflow-controller-config.yaml").write_text(
         "project_dir: .\nhook_server:\n  enabled: true\nreviewer:\n  enabled: false\n",
         encoding="utf-8",
     )
     program = tmp_path / "fake.yaml"
     program.write_text("format: fake@1\n", encoding="utf-8")
-    port = unused_tcp_port_factory()
-    base_url = f"http://127.0.0.1:{port}"
-    spec = {
+    return {
         "format": "fake@1",
         "program_path": str(program),
         "work_dir": str(tmp_path / "work"),
         "params": {"behavior": "resumable"},
     }
+
+
+def _assert_recovered_after_restart(
+    tmp_path: Path,
+    port: int,
+    hook_port_factory: Callable[[], int],
+    base_url: str,
+    run: str,
+    recovering_run: str,
+    bookmark: dict,
+) -> None:
+    """用同一存储重启：原 Run 保持停止，恢复中的 Run 续跑到完成且只重放续跑事件。"""
+    with (
+        _serve(tmp_path, port, hook_port_factory()),
+        httpx.Client(base_url=base_url, trust_env=False, timeout=10) as client,
+    ):
+        assert client.get(f"{run}/state").raise_for_status().json()["status"] == "stopped"
+        deadline = time.monotonic() + 10
+        while True:
+            state = client.get(f"{recovering_run}/state").raise_for_status().json()
+            if state["status"] == "completed" or time.monotonic() >= deadline:
+                break
+            time.sleep(0.05)
+        assert state["status"] == "completed", state
+        replayed = (
+            client.get(f"{recovering_run}/events", params={"cursor": bookmark["next_cursor"]})
+            .raise_for_status()
+            .json()["events"]
+        )
+        assert [event["event_type"] for event in replayed] == ["fake_resumed"]
+
+
+def _pause_and_read_missed_events(
+    second: httpx.Client, run: str, container_path: str, cursor: str
+) -> None:
+    """暂停 Run 并向容器 Run 转向；离线期间的事件可按游标补读。"""
+    paused = second.post(f"{run}/pause")
+    assert paused.status_code == 202, paused.text
+    assert second.get(f"{run}/state").raise_for_status().json()["status"] == "paused"
+    assert (
+        second.post(f"{container_path}/steer", json={"message": "离线期间的事件"}).status_code
+        == 202
+    )
+    with second.stream("GET", "/api/v1/events/stream") as stream:
+        _wait_sse(stream.iter_lines(), "session_update")
+        missed = (
+            second.get(f"{container_path}/events", params={"cursor": cursor})
+            .raise_for_status()
+            .json()["events"]
+        )
+        assert [event["event_type"] for event in missed] == ["run_steered"]
+
+
+def test_standalone_backend_accepts_independent_clients(
+    tmp_path: Path, unused_tcp_port_factory: Callable[[], int]
+) -> None:
+    """两个独立客户端经 HTTP/SSE 接管同一 Run，并使用同一存储重启恢复。"""
+    spec = _prepare_project(tmp_path)
+    port = unused_tcp_port_factory()
+    base_url = f"http://127.0.0.1:{port}"
 
     with (
         _serve(tmp_path, port, unused_tcp_port_factory()) as backend,
@@ -153,21 +226,7 @@ def test_standalone_backend_accepts_independent_clients(
             _wait_sse(events, "claude_event", run_id)
         run = f"/api/v1/runs/{run_id}"
 
-        paused = second.post(f"{run}/pause")
-        assert paused.status_code == 202, paused.text
-        assert second.get(f"{run}/state").raise_for_status().json()["status"] == "paused"
-        assert (
-            second.post(f"{container_path}/steer", json={"message": "离线期间的事件"}).status_code
-            == 202
-        )
-        with second.stream("GET", "/api/v1/events/stream") as stream:
-            _wait_sse(stream.iter_lines(), "session_update")
-            missed = (
-                second.get(f"{container_path}/events", params={"cursor": cursor})
-                .raise_for_status()
-                .json()["events"]
-            )
-            assert [event["event_type"] for event in missed] == ["run_steered"]
+        _pause_and_read_missed_events(second, run, container_path, cursor)
 
         resumed = second.post(f"{run}/resume")
         assert resumed.status_code == 202, resumed.text
@@ -187,21 +246,6 @@ def test_standalone_backend_accepts_independent_clients(
         backend.kill()
         backend.wait(timeout=10)
 
-    with (
-        _serve(tmp_path, port, unused_tcp_port_factory()),
-        httpx.Client(base_url=base_url, trust_env=False, timeout=10) as client,
-    ):
-        assert client.get(f"{run}/state").raise_for_status().json()["status"] == "stopped"
-        deadline = time.monotonic() + 10
-        while True:
-            state = client.get(f"{recovering_run}/state").raise_for_status().json()
-            if state["status"] == "completed" or time.monotonic() >= deadline:
-                break
-            time.sleep(0.05)
-        assert state["status"] == "completed", state
-        replayed = (
-            client.get(f"{recovering_run}/events", params={"cursor": bookmark["next_cursor"]})
-            .raise_for_status()
-            .json()["events"]
-        )
-        assert [event["event_type"] for event in replayed] == ["fake_resumed"]
+    _assert_recovered_after_restart(
+        tmp_path, port, unused_tcp_port_factory, base_url, run, recovering_run, bookmark
+    )
