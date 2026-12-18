@@ -2312,7 +2312,9 @@ class Orchestrator:
         # 进程被 kill 时丢 native_session_id / result 等关键状态。
         self.pool.set_event_router(self.event_router)
         # session 创建入口接线：一切创建路径（含 import/重建旁路）都过此生成归属
-        self.pool.set_affiliation_hook(self._on_pool_session_created)
+        self.pool.set_affiliation_hook(
+            self._on_pool_session_created, release=self.reclaim_deleted_session_affiliation
+        )
         self.bus = EventBus(
             store_router=self.event_router,
             type_registry=EventTypeRegistry(),

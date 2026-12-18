@@ -27,6 +27,7 @@ import sqlite3
 import subprocess
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock
 
@@ -730,7 +731,7 @@ class TestTracebackRunner:
             failed_fork_root.mkdir()
             return str(failed_fork_root)
 
-        monkeypatch.setattr(tb_mod.tempfile, "mkdtemp", make_failed_fork_root)
+        monkeypatch.setattr(tb_mod, "tempfile", SimpleNamespace(mkdtemp=make_failed_fork_root))
         cp = _checkpoint_for(origin, git_ref, iteration=1, main_part_id="p2")
         await _store_checkpoint(orch, cp)
 
@@ -758,7 +759,7 @@ class TestTracebackRunner:
             failed_fork_root.mkdir()
             return str(failed_fork_root)
 
-        monkeypatch.setattr(tb_mod.tempfile, "mkdtemp", make_failed_fork_root)
+        monkeypatch.setattr(tb_mod, "tempfile", SimpleNamespace(mkdtemp=make_failed_fork_root))
         getattr(orch, "_activate_session").side_effect = RuntimeError("reviewer init failed")
         existing_ids = {session.id for session in orch.pool.list_sessions()}
 

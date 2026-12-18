@@ -40,15 +40,17 @@ __all__ = [
 import contextlib
 import json
 import logging
+import os
 import shutil
 import sqlite3
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
-from workflow_controller.driver.opencode.sources import find_opencode_db
+from workflow_controller.driver.opencode.sources import find_opencode_db, has_storage_override
 from workflow_controller.driver.opencode.store import (
     BUSY_TIMEOUT_MS,
     fetch_rows,
@@ -718,9 +720,9 @@ def _write_seed_snapshot(
     except sqlite3.Error as exc:
         _rollback_seeded_rows(con, new_session_id)
         _last_seed_error.set(f"{type(exc).__name__}: {exc}")
-        con.close()
         return False
-    con.close()
+    finally:
+        con.close()
     return True
 
 
@@ -885,45 +887,60 @@ def _seed_host_auth(fork_cwd: Path) -> None:
         logger.debug("OpenCode fork auth unavailable", exc_info=True)
 
 
+def _source_environment(request: ForkRequest) -> dict[str, str]:
+    """会话绑定优先，其次是旧版分支库，最后按源工作目录和宿主环境查找。"""
+    if has_storage_override(request.source_env):
+        return request.source_env
+    if nested := resolve_origin_env(request.source_cwd):
+        return nested
+    if request.source_env.get("HOME"):
+        return request.source_env
+    path = find_opencode_db({"PWD": request.source_cwd, **request.source_env})
+    return {"OPENCODE_DB_PATH": str(path)}
+
+
 def fork_history(request: ForkRequest) -> ForkResult:
     """在隔离工作目录中生成可供 OpenCode --session 续接的原生会话。"""
     target = request.target_cwd.resolve()
     env = fork_env(target)
     dest = opencode_db_path(env)
-    if target == Path(request.source_cwd).resolve() or dest.resolve() != dest or dest.exists():
+    if (
+        target == Path(request.source_cwd).resolve()
+        or dest.resolve() != dest
+        or any(os.path.lexists(f"{dest}{suffix}") for suffix in ("", "-wal", "-shm", "-journal"))
+    ):
         raise ValueError("OpenCode replay requires a separate, unused fork database")
-    origin_env = (
-        resolve_origin_env(request.source_cwd)
-        or {
-            key: request.source_env[key]
-            for key in ("OPENCODE_DB_PATH", "OPENCODE_DB", "XDG_DATA_HOME", "HOME")
-            if request.source_env.get(key)
-        }
-        or {
-            "OPENCODE_DB_PATH": str(
-                find_opencode_db({"PWD": request.source_cwd, **request.source_env})
-            )
-        }
-    )
+    origin_env = _source_environment(request)
     exclude_part_id, exclude_message_id = _find_exclude_ids(request, origin_env)
     native_id = f"ses_tb_{request.fork_id}"
     try:
-        seeded = seed_prebuilt_session(
-            source_session_id=request.source_session_id,
-            new_session_id=native_id,
-            up_to_part_id=None,
-            title=request.title,
-            env=env,
-            source_env=origin_env,
-            exclude_part_id=exclude_part_id,
-            exclude_message_id=exclude_message_id,
-            directory=str(target),
-        )
+        # SQLite 在临时目录中写入，失败或取消时主库与 WAL/SHM 一起回收。
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(dir=dest.parent) as scratch:
+            pending = Path(scratch) / dest.name
+            seeded = seed_prebuilt_session(
+                source_session_id=request.source_session_id,
+                new_session_id=native_id,
+                up_to_part_id=None,
+                title=request.title,
+                env={"OPENCODE_DB_PATH": str(pending)},
+                source_env=origin_env,
+                exclude_part_id=exclude_part_id,
+                exclude_message_id=exclude_message_id,
+                directory=str(target),
+            )
+            if not seeded:
+                reason = get_last_seed_error() or "source OpenCode conversation unavailable"
+                raise ValueError(f"seed_prebuilt_session failed: {reason}")
+            # 只发布主文件，确保提交的 schema 和会话数据都已从 WAL 写回。
+            with contextlib.closing(sqlite3.connect(f"{pending.as_uri()}?mode=rw", uri=True)) as db:
+                busy, _, _ = db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+                if busy:
+                    raise ValueError("OpenCode fork database checkpoint is busy")
+            # 在同一文件系统上独占发布，避免并发创建的目标被覆盖。
+            dest.hardlink_to(pending)
     except (OSError, sqlite3.Error) as exc:
         raise ValueError(f"seed_prebuilt_session failed: {exc}") from exc
-    if not seeded:
-        reason = get_last_seed_error() or "source OpenCode conversation unavailable"
-        raise ValueError(f"seed_prebuilt_session failed: {reason}")
     _seed_host_auth(target)
     _write_permission_config(target)
     return ForkResult(native_session_id=native_id, env=env)

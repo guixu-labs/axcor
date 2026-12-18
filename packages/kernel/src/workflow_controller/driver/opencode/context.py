@@ -60,7 +60,7 @@ def read_context(session_id: str, parent_id: str | None, env: dict[str, str] | N
                 ):
                     continue
                 usage = _usage(data)
-                if usage and usage.context_tokens is not None:
+                if usage and usage.context_tokens:
                     return usage.context_tokens
     except (sqlite3.Error, OSError):
         return 0

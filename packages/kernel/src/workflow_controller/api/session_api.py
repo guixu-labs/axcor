@@ -35,6 +35,7 @@ from workflow_controller.driver.factory import canonical_driver_id
 from workflow_controller.driver.transcript import TranscriptReader, scan_user_homes_enabled
 from workflow_controller.session.events import Event, EventType, outcome_kind_for_reason
 from workflow_controller.session.history import import_events
+from workflow_controller.session.session import Session
 
 logger = logging.getLogger(__name__)
 
@@ -524,17 +525,29 @@ class SessionAPI:
         return info
 
     def effective_runtime(self, session_id: str | None, *, requested: str | None = None) -> str:
-        """执行中的绑定优先，未绑定时才解析环境和会话默认值。"""
+        """优先沿用内存或持久化的驱动绑定，未绑定时才解析环境和会话默认值。"""
         from workflow_controller.driver.factory import resolve_runtime
 
         session = self._orch.pool.get(session_id) if session_id else None
         if session is None:
-            return resolve_runtime(requested or self._orch.config.runtime)
-        bound = getattr(session, "bound_driver_id", None)
+            row = self._orch.event_router.get_session_sync(session_id) if session_id else None
+            if row is None:
+                return canonical_driver_id(resolve_runtime(requested or self._orch.config.runtime))
+            config = json.loads(row["config_json"] or "{}")
+            if not isinstance(config, dict):
+                raise ValueError("Invalid stored session configuration")
+            session_runtime = config.get("runtime")
+            bound = config.get("driver_id")
+            if bound is not None and (not isinstance(bound, str) or not bound):
+                raise ValueError("Invalid session driver_id")
+            if bound is None and row.get("native_session_id"):
+                bound = session_runtime
+        else:
+            bound = getattr(session, "bound_driver_id", None)
+            session_runtime = getattr(getattr(session, "config", None), "runtime", None)
         if isinstance(bound, str) and bound:
-            return bound
-        session_runtime = getattr(getattr(session, "config", None), "runtime", None)
-        return resolve_runtime(session_runtime or self._orch.config.runtime)
+            return canonical_driver_id(bound)
+        return canonical_driver_id(resolve_runtime(session_runtime or self._orch.config.runtime))
 
     def transcript_context(self, session_id: str) -> dict[str, Any] | None:
         """读取内存或持久会话的转录定位字段，不恢复池驻留。"""
@@ -811,16 +824,13 @@ class SessionAPI:
             provider_index=provider_index,
             reviewer=reviewer,
         )
-        session = await self._orch.pool.create(config)
+        session = Session(name=config.name, role=config.role, config=config)
         session.native_session_id = meta.native_id
         session.driver_id = driver_id
         session.loop_status = "no"
         session.stop_reason = "imported"
         events = import_events(history, session.id, config.name)
-        await self._orch.event_router.store_many(events)
-        session.result = "success"
-        if not await self._orch.pool.persist(session):
-            raise RuntimeError("Failed to persist imported session")
+        await self._orch.pool.save_imported(session, events)
         return session.id
 
     async def inject_prompt(self, session_id: str, text: str) -> None:

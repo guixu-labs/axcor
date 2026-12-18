@@ -19,7 +19,7 @@ import asyncio
 import pytest
 
 from workflow_controller.driver.claude import ClaudeSDKDriver
-from workflow_controller.driver.hooks import DriverHooks
+from workflow_controller.driver.hooks import DriverHooks, normalize_subagent_stop
 
 # ── SDK adapter: native SDK hook payload -> orchestrator handler -> back ──
 
@@ -521,6 +521,17 @@ def test_truncate_subagent_content():
     assert len(out) == 2001  # default 2000-char cap + ellipsis
     assert out.endswith("…")
     assert truncate_subagent_content("y" * 50, max_chars=10) == "yyyyyyyyyy…"
+
+
+@pytest.mark.asyncio
+async def test_subagent_stop_decodes_legacy_claude_alias(tmp_path):
+    """旧 Claude SDK 标识也应消费转录路径，只补齐缺失字段。"""
+    path = tmp_path / "agent.jsonl"
+    path.write_text('{"message":{"content":"done","usage":{"output_tokens":42}}}')
+    payload = await normalize_subagent_stop(
+        "claude_code", {"agent_transcript_path": str(path), "total_tokens": 0}
+    )
+    assert payload == {"content": "done", "total_tokens": 0}
 
 
 @pytest.mark.asyncio

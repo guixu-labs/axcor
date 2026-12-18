@@ -37,6 +37,7 @@ from typing import TYPE_CHECKING, Any
 from workflow_controller.driver.claude import hooks as claude
 from workflow_controller.driver.claude.hook_config import HookConfigGenerator
 from workflow_controller.driver.codex.hooks import CodexHookConfigWriter
+from workflow_controller.driver.factory import canonical_driver_id
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -164,6 +165,7 @@ def block_stop(feedback: str) -> dict[str, str]:
 
 async def normalize_subagent_stop(driver_id: str | None, data: dict[str, Any]) -> dict[str, Any]:
     """按绑定驱动解码子代理回调，兼容仅带原生路由 ID 的旧 HTTP 回调。"""
-    if driver_id in (None, "claude_cli", "claude_sdk") and "codex_input" not in data:
+    runtime = canonical_driver_id(driver_id) if driver_id is not None else None
+    if runtime in (None, "claude_cli", "claude_sdk") and "codex_input" not in data:
         return await claude.normalize_subagent_stop(data)
     return data

@@ -477,13 +477,11 @@ def _read_session_events(
             stamp = started if part.at_ms is None else _timestamp(part.at_ms, warnings)
             key = f"part:{part.part_id}" if part.part_id else f"message:{message_id}"
             if isinstance(part, Text):
-                text = (
-                    f"<thinking>{part.value}</thinking>"
-                    if part.kind == "reasoning"
-                    else part.value.strip()
-                )
+                text = part.value.strip()
                 if not text:
                     continue
+                if part.kind == "reasoning":
+                    text = f"<thinking>{part.value}</thinking>"
                 if msg.role == "user" and prompt is None:
                     prompt = text
                 events.append(

@@ -144,7 +144,7 @@ def _records(
                 raise ValueError("Codex session ID mismatch")
             continue
         ordinal = record.get("ordinal")
-        if isinstance(ordinal, int):
+        if type(ordinal) is int:
             if ordinal in ordinals:
                 continue
             ordinals.add(ordinal)
@@ -195,7 +195,7 @@ def load_transcript(path: Path, native_id: str) -> Transcript:
     model = meta.get("model") or ""
     title = meta.get("title") or ""
     directory = meta.get("cwd") or ""
-    created = timestamp_ms(first.get("timestamp", meta.get("timestamp")))
+    created = timestamp_ms(first.get("timestamp"), meta.get("timestamp"))
     updated = created
     cumulative = None
     rows: list[RawInteraction] = []

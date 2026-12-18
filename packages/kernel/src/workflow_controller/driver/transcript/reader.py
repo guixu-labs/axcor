@@ -284,10 +284,10 @@ class TranscriptReader:
         )
         if source is None:
             raise ValueError(f"No transcript source for runtime {self.driver_id}")
-        if source.kind == "opencode-db" and not source.path.is_file() and not self.env:
+        if source.kind == "opencode-db" and not source.path.is_file():
             from workflow_controller.driver.opencode.sources import local_opencode_db
 
-            source = replace(source, path=local_opencode_db(None))
+            source = replace(source, path=local_opencode_db(self.env, candidate=source.path))
         if not source.path.is_file():
             raise ValueError(f"Transcript file not found for session {native_id}")
         return source

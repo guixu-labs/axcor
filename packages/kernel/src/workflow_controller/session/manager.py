@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
     from workflow_controller.config.settings import SessionConfig
+    from workflow_controller.session.events import Event
 
 logger = logging.getLogger(__name__)
 
@@ -36,7 +37,10 @@ class SessionPool:
         self._configs: dict[str, SessionConfig] = {}
         self._event_router: Any = None  # EventStoreRouter, set via set_event_router()
         # session 创建入口回调（run 归属铸造）：一切创建路径（含 import/重建旁路）都过这里
-        self._affiliation_hook: Callable[[Session, SessionConfig], Awaitable[None]] | None = None
+        self._affiliation_hook: Callable[[Session, SessionConfig, dict], Awaitable[bool]] | None = (
+            None
+        )
+        self._release_affiliation: Callable[[str], Awaitable[None]] | None = None
 
     @staticmethod
     def _roster_fields(session: Session) -> dict[str, Any]:
@@ -84,12 +88,16 @@ class SessionPool:
     def set_affiliation_hook(
         self,
         hook: Callable[[Session, SessionConfig, dict], Awaitable[bool]] | None,
+        *,
+        release: Callable[[str], Awaitable[None]] | None = None,
     ) -> None:
         """挂 session 创建入口回调：隐式创建与 sessions 表写入单事务落账并回写 config.run_id。
 
         回调返回 True 表示 sessions 表行已随创建同事务写入（pool 不再单独写）。
+        release 在历史导入失败时回收会话行与隐式 Run。
         """
         self._affiliation_hook = hook
+        self._release_affiliation = release
 
     async def persist(self, session: Session) -> bool:
         """公开回写面：外部调用点（orchestrator 恢复链等）落 sessions 表投影，返回是否写入成功。"""
@@ -126,6 +134,45 @@ class SessionPool:
         if not roster_persisted:
             await self._persist_session(session)
         return session
+
+    async def save_imported(self, session: Session, events: list[Event]) -> None:
+        """导入完全写入后才向内存池发布，失败时保留同名会话的配置。"""
+        if self._event_router is None:
+            raise RuntimeError("History import requires an event store")
+
+        async def write() -> None:
+            """先建立隐式归属，让导入事件带上与会话一致的 Run ID。"""
+            if self._affiliation_hook is not None:
+                await self._affiliation_hook(session, session.config, self._roster_fields(session))
+            await self._event_router.store_many(events)
+            session.result = "success"
+            if not await self.persist(session):
+                raise RuntimeError("Failed to persist imported session")
+
+        async def rollback(pending: asyncio.Task[None]) -> None:
+            """等 SQLite 写入线程结束后清理，防止迟到的写入恢复已删除的记录。"""
+            with contextlib.suppress(Exception, asyncio.CancelledError):
+                await pending
+            try:
+                self._event_router.delete_session(session.id)
+            finally:
+                if self._release_affiliation is not None:
+                    await self._release_affiliation(session.id)
+                else:
+                    await self._event_router.delete_roster(session.id)
+
+        pending = asyncio.create_task(write())
+        try:
+            await asyncio.shield(pending)
+        except (Exception, asyncio.CancelledError):
+            cleanup = asyncio.create_task(rollback(pending))
+            while not cleanup.done():
+                with contextlib.suppress(asyncio.CancelledError):
+                    await asyncio.shield(cleanup)
+            cleanup.result()
+            raise
+        self._sessions[session.id] = session
+        self._configs[session.config.name] = session.config
 
     def get(self, session_id: str) -> Session | None:
         return self._sessions.get(session_id)

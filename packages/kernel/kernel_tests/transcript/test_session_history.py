@@ -14,13 +14,17 @@
 
 """会话服务通过公共转录协议导入和恢复，不需要正在执行的 Agent。"""
 
+import asyncio
 import json
+import sqlite3
+from contextlib import closing
 from types import SimpleNamespace
 
 import pytest
 
 from workflow_controller.api.session_api import SessionAPI
-from workflow_controller.config.settings import AppConfig
+from workflow_controller.config.settings import AppConfig, SessionConfig
+from workflow_controller.core.orchestrator import Orchestrator
 from workflow_controller.driver.claude.sources import claude_project_key
 from workflow_controller.driver.transcript import (
     Text,
@@ -136,9 +140,6 @@ async def test_claude_import_preserves_order_and_resume_binding(tmp_path, monkey
 async def test_open_code_v2_import_uses_same_history_as_export(tmp_path, monkeypatch):
     """纯 v2 库也可以列举、导入、展示与导出。"""
     path = tmp_path / "history.db"
-    import sqlite3
-    from contextlib import closing
-
     with closing(sqlite3.connect(path)) as db:
         db.executescript("""
             CREATE TABLE session_v2(id, title, directory, parent_id);
@@ -220,9 +221,6 @@ def test_usage_without_step_counts_retains_session_totals():
 
 def test_opencode_custom_path_and_cross_format_read(tmp_path):
     """同一自定义库用于历史、上下文、快照及兼容导出，JSONL 的空缓存项可回读。"""
-    import sqlite3
-    from contextlib import closing
-
     from workflow_controller.driver.context import read_main_context, snapshot_main_source
     from workflow_controller.driver.opencode.export import write_opencode_session
     from workflow_controller.driver.transcript import TranscriptSource, load_transcript
@@ -247,3 +245,74 @@ def test_opencode_custom_path_and_cross_format_read(tmp_path):
     history = load_transcript(TranscriptSource("claude-code", "claude-jsonl", output), "parent")
     assert history.interactions[0].usage.context_tokens == 13
     assert history.interactions[0].text() == "ok"
+
+
+@pytest.mark.parametrize("failure", ["events", "persist", "cancel"])
+async def test_failed_history_import_removes_only_its_own_records(tmp_path, monkeypatch, failure):
+    """写入失败或取消后，原会话与同名配置保留，重试只登记一次。"""
+    home = tmp_path / "cc"
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(home))
+    log = home / "projects" / claude_project_key(str(tmp_path)) / "incoming.jsonl"
+    log.parent.mkdir(parents=True)
+    log.write_text(json.dumps({"type": "user", "message": {"content": "same title"}}) + "\n")
+    host = Orchestrator(AppConfig(project_dir=str(tmp_path)))
+    api = SessionAPI(host)
+    existing = await host.pool.create(SessionConfig(name="same title", cwd=str(tmp_path)))
+    original = host.affiliation.resolve(existing.id)
+    assert original is not None
+    entered, release = asyncio.Event(), asyncio.Event()
+    write = host.event_router.store_many
+    failed_id = None
+
+    async def write_then_fail(events):
+        """模拟事件已写入但上层收到异常或取消。"""
+        nonlocal failed_id
+        failed_id = events[0].session_id
+        if failure == "cancel":
+            entered.set()
+            await release.wait()
+        await write(events)
+        if failure == "events":
+            raise OSError("event write failed")
+
+    async def fail_persist(session):
+        """模拟最终的会话记录写入失败。"""
+        return False
+
+    async def load():
+        """从同一个原生文件导入和重试。"""
+        return await api.import_claude_session("incoming", str(tmp_path))
+
+    with monkeypatch.context() as patch:
+        patch.setattr(host.event_router, "store_many", write_then_fail)
+        if failure == "persist":
+            patch.setattr(host.pool, "persist", fail_persist)
+        if failure == "cancel":
+            task = asyncio.create_task(load())
+            await asyncio.wait_for(entered.wait(), 5)
+            assert host.pool.get(failed_id) is None
+            task.cancel()
+            await asyncio.sleep(0)
+            task.cancel()
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            with pytest.raises(OSError if failure == "events" else RuntimeError):
+                await load()
+
+    assert failed_id and host.pool.get(failed_id) is None
+    assert host.pool.get_config(existing.name) is existing.config
+    assert host.affiliation.resolve(failed_id) is None
+    assert host.affiliation.resolve(existing.id) == original
+    assert host.event_router.get_session_sync(failed_id) is None
+    assert await host.event_router.get_events(failed_id) == []
+    with closing(sqlite3.connect(host.event_router.db_path)) as db:
+        assert db.execute("SELECT run_id FROM runs").fetchall() == [(original.run_id,)]
+        assert db.execute("SELECT session_id FROM run_sessions").fetchall() == [(existing.id,)]
+    imported = await load()
+    assert imported != failed_id
+    assert host.event_router.get_session_sync(imported)["native_session_id"] == "incoming"
+    events = await host.event_router.get_events(imported)
+    assert events and {e.run_id for e in events} == {host.affiliation.resolve(imported).run_id}
+    assert len(await host.run_store.list_run_affiliations()) == 2

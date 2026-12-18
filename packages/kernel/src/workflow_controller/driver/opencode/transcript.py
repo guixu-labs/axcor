@@ -26,9 +26,9 @@ import re
 import sqlite3
 from contextlib import closing
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal
 
+from workflow_controller.driver.transcript.jsonl import timestamp_ms, utc_from_ms
 from workflow_controller.driver.transcript.types import (
     Child,
     RawInteraction,
@@ -105,7 +105,7 @@ def _decode(value: Any, *, label: str | None = None) -> dict[str, Any]:
 
 
 def _integer(value: Any) -> int | None:
-    """v2 的时间列和序号可能以十进制字符串保存。"""
+    """读取数值或十进制字符串计数。"""
     try:
         return int(value) if value is not None else None
     except (TypeError, ValueError, OverflowError):
@@ -164,8 +164,8 @@ def _metadata(row: dict[str, Any]) -> TranscriptMeta:
         model=_model(row.get("model")),
         agent=row.get("agent") or "",
         parent_id=row.get("parent_id") or None,
-        created_ms=_integer(row.get("time_created")),
-        updated_ms=_integer(row.get("time_updated")),
+        created_ms=timestamp_ms(row.get("time_created")),
+        updated_ms=timestamp_ms(row.get("time_updated")),
         cumulative_usage=_usage(row, cumulative=True),
         agent_type=_subagent_name_from_title(row.get("title")) if row.get("parent_id") else None,
     )
@@ -375,8 +375,8 @@ def _tool_parts(
     output = _output(block, state)
     status = tool_status(state)
     clock = _object(state.get("time")) or _object(block.get("time"))
-    start = _integer(clock.get("start", clock.get("created")))
-    end = _integer(clock.get("end", clock.get("completed")))
+    start = timestamp_ms(clock.get("start"), clock.get("created"))
+    end = timestamp_ms(clock.get("end"), clock.get("completed"))
     summary_args = args
     if isinstance(args, dict) and "input" not in block:
         summary_args = dict(args)
@@ -396,7 +396,9 @@ def _tool_parts(
             started_ms=start,
         )
     )
-    yield ToolUse(call_id, name, args, at_ms=start or at_ms, part_id=part_id)
+    start = start if start is not None else at_ms
+    end = end if end is not None else at_ms
+    yield ToolUse(call_id, name, args, at_ms=start, part_id=part_id)
     child = summary = agent_type = ""
     if name in ("task", "Agent"):
         child, summary = _task_info(output, meta)
@@ -404,20 +406,18 @@ def _tool_parts(
         if not child and status == "ok":
             child = call_id
         if child:
-            yield Child(child, "start", call_id, agent_type, at_ms=start or at_ms, part_id=part_id)
+            yield Child(child, "start", call_id, agent_type, at_ms=start, part_id=part_id)
     if status == "unknown" and (output is None or state.get("status") in ("pending", "running")):
         return
     if child:
-        yield Child(
-            child, "stop", call_id, agent_type, summary, at_ms=end or at_ms, part_id=part_id
-        )
+        yield Child(child, "stop", call_id, agent_type, summary, at_ms=end, part_id=part_id)
     yield ToolResult(
         call_id,
         output,
         status,
         truncated=bool(meta.get("truncated") or state.get("truncated")),
         error=str(state["error"]) if state.get("error") else None,
-        at_ms=end or at_ms,
+        at_ms=end,
         part_id=part_id,
     )
 
@@ -436,9 +436,9 @@ def _interaction(
 ) -> RawInteraction:
     """按原生顺序装配 parts，旧导出字段仍按消息分组。"""
     times = _object(data.get("time"))
-    created = _integer(row["time_created"])
-    started = _integer(times.get("created", created))
-    completed = _integer(times.get("completed"))
+    created = timestamp_ms(row["time_created"])
+    started = timestamp_ms(times.get("created"), created)
+    completed = timestamp_ms(times.get("completed"))
     time_info = {"created": started} if started is not None else {}
     if completed is not None:
         time_info["completed"] = completed
@@ -456,8 +456,8 @@ def _interaction(
             continue
         kind = block.get("type")
         part_id = block.get("id")
-        at_ms = _integer(
-            block.get("time_created", _object(block.get("time")).get("created", started))
+        at_ms = timestamp_ms(
+            block.get("time_created"), _object(block.get("time")).get("created"), started
         )
         if kind in ("text", "reasoning") and isinstance(block.get("text"), str):
             parts.append(Text(block["text"], kind, at_ms=at_ms, part_id=part_id))
@@ -479,7 +479,7 @@ def _interaction(
             break
     else:
         if role == "assistant" and (usage or finish or data.get("error")):
-            parts.append(_step(data, completed or started, None))
+            parts.append(_step(data, completed if completed is not None else started, None))
 
     reasoning = "\n".join(p.value for p in parts if isinstance(p, Text) and p.kind == "reasoning")
     text = "\n".join(p.value for p in parts if isinstance(p, Text) and p.kind == "text")
@@ -495,9 +495,7 @@ def _interaction(
     return RawInteraction(
         role=role,
         content=text or None,
-        timestamp=datetime.fromtimestamp(created / 1000, tz=UTC).isoformat()
-        if created is not None
-        else "",
+        timestamp=utc_from_ms(created).isoformat() if created is not None else "",
         time_info=time_info,
         id=row["id"],
         reasoning=reasoning or None,

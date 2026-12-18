@@ -20,7 +20,15 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
-from workflow_controller.driver.transcript import Child, StepFinish, Text, ToolResult, ToolUse
+from workflow_controller.driver.transcript import (
+    Child,
+    StepFinish,
+    Text,
+    ToolResult,
+    ToolUse,
+    timestamp_ms,
+    utc_from_ms,
+)
 from workflow_controller.session.events import Event, EventType
 
 if TYPE_CHECKING:
@@ -52,21 +60,30 @@ def _step_data(session_id: str, step: StepFinish) -> dict[str, Any]:
     }
 
 
+def _first_timestamp(history: Transcript) -> int | None:
+    """首条记录时间缺失时，用后续首个有效时间初始化事件时钟。"""
+    for msg in history.interactions:
+        created = timestamp_ms((msg.time_info or {}).get("created"))
+        if created is not None:
+            return created
+        for part in msg.parts:
+            if (at := timestamp_ms(part.at_ms)) is not None:
+                return at
+    return timestamp_ms(history.meta.created_ms)
+
+
 def import_events(history: Transcript, session_id: str, title: str) -> list[Event]:
     """按原生记录顺序生成供批量存储的历史，工具结果允许跨消息返回。"""
     events: list[Event] = []
     tools: dict[str, str] = {}
-    first = next(
-        ((m.time_info or {}).get("created") for m in history.interactions if m.time_info), None
-    )
-    fallback = first if first is not None else history.meta.created_ms
+    fallback = _first_timestamp(history)
     now = datetime.now(UTC)
 
     def append(kind: EventType, data: dict[str, Any], ms: int | None, iteration: int = 1) -> None:
         """缺少时间的片段继承最近一次已知时间，不凭空制造时间间隔。"""
         nonlocal now
         if ms is not None:
-            now = datetime.fromtimestamp(ms / 1000, tz=UTC)
+            now = utc_from_ms(ms)
         events.append(Event(uuid4().hex, session_id, iteration, now, kind, data))
 
     append(
@@ -90,8 +107,9 @@ def import_events(history: Transcript, session_id: str, title: str) -> list[Even
     for msg in history.interactions:
         if msg.role == "assistant" and msg.usage:
             last_usage = msg.usage
+        ms = timestamp_ms((msg.time_info or {}).get("created"))
         for part in msg.parts:
-            ms = part.at_ms if part.at_ms is not None else (msg.time_info or {}).get("created")
+            ms = timestamp_ms(part.at_ms, ms)
             if isinstance(part, Text):
                 if msg.role == "user" and part.value.strip():
                     append(

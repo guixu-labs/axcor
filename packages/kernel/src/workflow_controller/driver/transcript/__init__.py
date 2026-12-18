@@ -14,6 +14,7 @@
 
 """Driver 历史读取入口、标准消息和有序片段类型。"""
 
+from .jsonl import timestamp_ms, utc_from_ms
 from .reader import (
     TranscriptReader,
     TranscriptSource,
@@ -54,4 +55,6 @@ __all__ = [
     "resolve_roster_source",
     "resolve_transcript_source",
     "scan_user_homes_enabled",
+    "timestamp_ms",
+    "utc_from_ms",
 ]

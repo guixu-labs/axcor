@@ -20,6 +20,7 @@ import json
 import shutil
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
@@ -174,10 +175,17 @@ def fork_history(request: ForkRequest) -> ForkResult:
     if cwd == Path(request.source_cwd).resolve() or fork_config.resolve() != fork_config:
         raise ValueError("Claude CLI replay requires an isolated configuration directory")
     project = claude_project_key(str(cwd))
-    target = fork_config / "projects" / project / f"{new_session_id}.jsonl"
     try:
-        _copy_cli_config_files(source.parents[2], fork_config)
-        _write_fork_transcript(target, rows, request.source_cwd, cwd, new_session_id)
+        if fork_config.exists():
+            raise FileExistsError(f"Claude configuration directory already exists: {fork_config}")
+        fork_config.parent.mkdir(parents=True, exist_ok=True)
+        # 在同一文件系统内完成复制和写入，仅在全部成功后发布包含凭据的私有目录。
+        with TemporaryDirectory(dir=fork_config.parent) as scratch:
+            pending = Path(scratch) / fork_config.name
+            _copy_cli_config_files(source.parents[2], pending)
+            target = pending / "projects" / project / f"{new_session_id}.jsonl"
+            _write_fork_transcript(target, rows, request.source_cwd, cwd, new_session_id)
+            pending.rename(fork_config)
     except (OSError, TypeError, ValueError) as exc:
         raise ValueError(f"Cannot seed Claude CLI transcript: {exc}") from exc
     return ForkResult(new_session_id, {"CLAUDE_CONFIG_DIR": str(fork_config)})

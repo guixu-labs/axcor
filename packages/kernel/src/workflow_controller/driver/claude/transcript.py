@@ -17,7 +17,6 @@
 from __future__ import annotations
 
 import logging
-from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 from workflow_controller.driver.claude.sources import claude_config_dirs, claude_project_key
@@ -25,6 +24,7 @@ from workflow_controller.driver.transcript.jsonl import (
     fill_tool_summaries,
     iter_jsonl,
     timestamp_ms,
+    utc_from_ms,
 )
 from workflow_controller.driver.transcript.types import (
     RawInteraction,
@@ -39,6 +39,8 @@ from workflow_controller.driver.transcript.types import (
 if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator
     from pathlib import Path
+
+    from workflow_controller.driver.transcript.types import Part
 
 logger = logging.getLogger(__name__)
 
@@ -161,6 +163,11 @@ def list_sessions(directory: str = "", *, scan_user_homes: bool = False) -> list
     return result
 
 
+def _join_text(parts: Iterable[Part], kind: str) -> str:
+    """单条消息和同 ID 的相邻分块沿用同一文本分隔规则。"""
+    return "\n".join(p.value for p in parts if isinstance(p, Text) and p.kind == kind)
+
+
 def _interaction(row: dict[str, Any]) -> RawInteraction | None:
     """将原生消息解码为带时间和消息 ID 的有序片段。"""
     role = row.get("type")
@@ -176,8 +183,7 @@ def _interaction(row: dict[str, Any]) -> RawInteraction | None:
     )
     if not parts and not usage:
         return None
-    text = "\n".join(b.value for b in parts if isinstance(b, Text) and b.kind == "text")
-    reasoning = "\n".join(b.value for b in parts if isinstance(b, Text) and b.kind == "reasoning")
+    text = _join_text(parts, "text")
     if role == "user" and (
         "Base directory for this skill" in text
         or "<skill-format>" in text
@@ -191,8 +197,8 @@ def _interaction(row: dict[str, Any]) -> RawInteraction | None:
         id=msg.get("id") or row.get("uuid"),
         parts=parts,
         content=text or None,
-        reasoning=reasoning or None,
-        timestamp=datetime.fromtimestamp(ms / 1000, tz=UTC).isoformat() if ms is not None else "",
+        reasoning=_join_text(parts, "reasoning") or None,
+        timestamp=utc_from_ms(ms).isoformat() if ms is not None else "",
         time_info={"created": ms} if ms is not None else None,
         model=model,
         model_id=model,
@@ -222,13 +228,8 @@ def load_transcript(path: Path, native_id: str) -> Transcript:
         ):
             prev = interactions[-1]
             prev.parts += msg.parts
-            prev.content = prev.text() or None
-            prev.reasoning = (
-                "\n".join(
-                    p.value for p in prev.parts if isinstance(p, Text) and p.kind == "reasoning"
-                )
-                or None
-            )
+            prev.content = _join_text(prev.parts, "text") or None
+            prev.reasoning = _join_text(prev.parts, "reasoning") or None
             prev.usage = msg.usage or prev.usage
             prev.finish_reason = msg.finish_reason or prev.finish_reason
             prev.latency = msg.latency if msg.latency is not None else prev.latency

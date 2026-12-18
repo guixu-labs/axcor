@@ -85,6 +85,26 @@ def test_codex_reads_all_messages_and_keeps_complete_command_output(tmp_path):
     assert history.interactions[2].tool_calls[0].result_json == result.output
 
 
+def test_codex_falls_back_to_metadata_and_only_deduplicates_integer_ordinals(tmp_path):
+    """布尔序号不应吞掉后续数字序号，空时间可从元数据恢复。"""
+    rows = [{"type": "session_meta", "timestamp": None, "payload": {"id": "sid", "timestamp": 0}}]
+    rows.extend(
+        {
+            "type": "event_msg",
+            "ordinal": ordinal,
+            "timestamp": 10**36,
+            "payload": {"type": "agent_message", "message": text},
+        }
+        for ordinal, text in [(True, "first"), (1, "second"), (1, "duplicate")]
+    )
+    path = tmp_path / "codex.jsonl"
+    path.write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
+    history = load_transcript(path, "sid")
+    assert history.meta.created_ms == history.meta.updated_ms == 0
+    assert [msg.content for msg in history.interactions] == ["first", "second"]
+    assert all(not msg.timestamp and not msg.time_info for msg in history.interactions)
+
+
 def test_codex_offline_children_and_unknown_result(tmp_path):
     """Read compressed captures with child facts, missing status and structured results."""
     spawn = {"type": "CollabAgentToolCall", "tool": "spawn_agent", "receiver_thread_ids": ["child"]}

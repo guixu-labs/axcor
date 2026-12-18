@@ -33,7 +33,7 @@ def _opencode_db_from_env(merged: Mapping[str, str]) -> Path | None:
     for key in ("OPENCODE_DB_PATH", "OPENCODE_DB"):
         env_value = merged.get(key)
         if env_value:
-            path = Path(env_value)
+            path = Path(env_value).expanduser()
             if path.exists():
                 logger.debug("opencode 数据库来自环境变量 %s：%s", key, path)
                 return path
@@ -113,11 +113,18 @@ def find_opencode_db(env: Mapping[str, str] | None = None) -> Path:
     return default_path
 
 
-def local_opencode_db(env: Mapping[str, str] | None) -> Path:
+def has_storage_override(env: Mapping[str, str] | None) -> bool:
+    """显式指定的数据库或 XDG 数据目录属于当前会话，不能回落至其他库。"""
+    return bool(
+        env and (env.get("OPENCODE_DB_PATH") or env.get("OPENCODE_DB") or env.get("XDG_DATA_HOME"))
+    )
+
+
+def local_opencode_db(env: Mapping[str, str] | None, *, candidate: Path | None = None) -> Path:
     """导入本机历史时兼容 CLI 自动发现的自定义数据库。"""
     from workflow_controller.driver.opencode.cli import _resolve_opencode_db_path
 
-    path = find_opencode_db(env)
-    if path.is_file() or env:
+    path = candidate or find_opencode_db(env)
+    if path.is_file() or has_storage_override(env) or (env and env.get("HOME")):
         return path
     return _resolve_opencode_db_path() or path

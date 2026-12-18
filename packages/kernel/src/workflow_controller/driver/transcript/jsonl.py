@@ -20,7 +20,7 @@ import gzip
 import json
 import math
 import zlib
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 from workflow_controller.driver.transcript.types import (
@@ -36,6 +36,10 @@ from workflow_controller.driver.transcript.types import (
 if TYPE_CHECKING:
     from collections.abc import Iterator
     from pathlib import Path
+
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+_MIN_MS = (datetime.min.replace(tzinfo=UTC) - _EPOCH) // timedelta(milliseconds=1)
+_MAX_MS = (datetime.max.replace(tzinfo=UTC) - _EPOCH) // timedelta(milliseconds=1)
 
 
 def iter_jsonl(path: Path) -> Iterator[dict[str, Any]]:
@@ -66,7 +70,7 @@ def iter_jsonl(path: Path) -> Iterator[dict[str, Any]]:
         raise ValueError("Empty transcript")
 
 
-def timestamp_ms(value: object) -> int | None:
+def _parse_ms(value: object) -> int | None:
     """Convert ISO 8601 (UTC when unspecified) or numeric milliseconds to epoch ms."""
     if isinstance(value, bool):
         return None
@@ -89,6 +93,20 @@ def timestamp_ms(value: object) -> int | None:
         return None
 
 
+def timestamp_ms(value: object, *fallbacks: object) -> int | None:
+    """Choose the first UTC timestamp in range, keeping zero and discarding invalid clocks."""
+    for candidate in (value, *fallbacks):
+        ms = _parse_ms(candidate)
+        if ms is not None and _MIN_MS <= ms <= _MAX_MS:
+            return ms
+    return None
+
+
+def utc_from_ms(ms: int) -> datetime:
+    """Convert validated epoch milliseconds without platform time_t limits or float rounding."""
+    return _EPOCH + timedelta(milliseconds=ms)
+
+
 def interaction(
     role: str,
     parts: tuple[Text | ToolUse | ToolResult | Child | StepFinish, ...],
@@ -100,6 +118,7 @@ def interaction(
     text = "".join(p.value for p in parts if isinstance(p, Text) and p.kind == "text")
     reasoning = "".join(p.value for p in parts if isinstance(p, Text) and p.kind == "reasoning")
     usage = next((p.usage for p in reversed(parts) if isinstance(p, StepFinish)), None)
+    at_ms = timestamp_ms(at_ms)
     return RawInteraction(
         id=row_id,
         role=role,
@@ -109,9 +128,7 @@ def interaction(
         content=text or None,
         reasoning=reasoning or None,
         usage=usage,
-        timestamp=datetime.fromtimestamp(at_ms / 1000, tz=UTC).isoformat()
-        if at_ms is not None
-        else "",
+        timestamp=utc_from_ms(at_ms).isoformat() if at_ms is not None else "",
         time_info={"created": at_ms} if at_ms is not None else None,
     )
 

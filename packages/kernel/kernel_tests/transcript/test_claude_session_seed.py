@@ -14,6 +14,7 @@
 
 """Claude CLI checkpoint replay must preserve only the pre-checkpoint dialogue."""
 
+import asyncio
 import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -21,6 +22,7 @@ from uuid import UUID
 
 import pytest
 
+from workflow_controller.driver.claude import replay
 from workflow_controller.driver.claude.replay import fork_history
 from workflow_controller.driver.claude.sources import claude_project_key
 from workflow_controller.driver.transcript.replay import ForkRequest, detect_replay_runtime
@@ -89,7 +91,7 @@ def _seed_fork_call(
 ) -> Path:
     """通过驱动创建分支，按返回的原生 ID 和独立配置路径查找目标日志。"""
     fork_cwd = tmp_path / "fork"
-    fork_cwd.mkdir()
+    fork_cwd.mkdir(exist_ok=True)
     result = fork_history(
         ForkRequest(
             source_session_id="origin-uuid",
@@ -198,6 +200,60 @@ def test_seed_final_checkpoint_keeps_history(tmp_path):
     config, cwd, checkpoint_at = _source(tmp_path)
     target = _fork_with_history(tmp_path, config, cwd, checkpoint_at, "main")
     assert len(target.read_text().splitlines()) == 3
+
+
+@pytest.mark.parametrize("stage", ["copy", "write", "cancel"])
+def test_failed_seed_cleans_only_private_files_and_can_retry(tmp_path, monkeypatch, stage):
+    """失败和取消均清除本次复制的凭据，重试可使用同一工作区。"""
+    config, cwd, checkpoint = _source(tmp_path)
+    credentials = config / ".credentials.json"
+    credentials.write_text("synthetic")
+    source = _origin_transcript_path(config, cwd)
+    original = source.read_bytes()
+    parent = tmp_path / "fork" / ".workflow-controller"
+    parent.mkdir(parents=True)
+    sibling = parent / "keep"
+    sibling.write_text("unrelated")
+
+    def fail_after_copy(src, dst):
+        """复制凭据后模拟磁盘故障。"""
+        dst.write_bytes(src.read_bytes())
+        if src == credentials:
+            raise OSError("copy failed")
+
+    def fail_during_write(*args):
+        """模拟日志已打开后失败或取消。"""
+        if stage == "cancel":
+            raise asyncio.CancelledError
+        raise OSError("write failed")
+
+    with monkeypatch.context() as patch:
+        if stage == "copy":
+            patch.setattr(replay.shutil, "copy2", fail_after_copy)
+        else:
+            patch.setattr(replay, "rewrite_paths", fail_during_write)
+        with pytest.raises(asyncio.CancelledError if stage == "cancel" else ValueError):
+            _fork_with_history(tmp_path, config, cwd, checkpoint)
+    assert list(parent.iterdir()) == [sibling]
+    assert sibling.read_text() == "unrelated"
+    assert credentials.read_text() == "synthetic"
+    assert source.read_bytes() == original
+    target = _fork_with_history(tmp_path, config, cwd, checkpoint)
+    assert target.is_file()
+    assert (target.parents[2] / credentials.name).read_text() == "synthetic"
+
+
+def test_seed_rejects_existing_config_without_overwriting_or_deleting_it(tmp_path):
+    """目标已有登录配置时拒绝回放并保留原内容。"""
+    config, cwd, checkpoint = _source(tmp_path)
+    existing = tmp_path / "fork" / ".workflow-controller" / "claude"
+    existing.mkdir(parents=True)
+    credentials = existing / ".credentials.json"
+    credentials.write_text("existing")
+    with pytest.raises(ValueError, match="already exists"):
+        _fork_with_history(tmp_path, config, cwd, checkpoint)
+    assert list(existing.iterdir()) == [credentials]
+    assert credentials.read_text() == "existing"
 
 
 def test_seed_rejects_missing_agent_call(tmp_path):
