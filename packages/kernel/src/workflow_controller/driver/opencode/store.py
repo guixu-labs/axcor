@@ -31,7 +31,11 @@ BUSY_TIMEOUT_MS = 5000
 
 
 def opencode_db_path(env: dict[str, str] | None = None) -> Path:
-    """解析 opencode 会话库路径：XDG_DATA_HOME 优先，回落 HOME/.local/share。"""
+    """显式指定的数据库优先，分支环境只传入独立的 XDG 数据目录。"""
+    if env:
+        override = env.get("OPENCODE_DB_PATH") or env.get("OPENCODE_DB")
+        if override:
+            return Path(override).expanduser()
     e = env or os.environ
     xdg = e.get("XDG_DATA_HOME") or str(Path(e.get("HOME") or Path.home()) / ".local" / "share")
     return Path(xdg) / "opencode" / "opencode.db"
@@ -40,7 +44,9 @@ def opencode_db_path(env: dict[str, str] | None = None) -> Path:
 def open_ro_db(path: Path) -> sqlite3.Connection | None:
     """打开带 busy_timeout 的只读连接；失败返回 None（调用方回落空结果）。"""
     try:
-        con = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=BUSY_TIMEOUT_MS / 1000)
+        con = sqlite3.connect(
+            f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=BUSY_TIMEOUT_MS / 1000
+        )
         con.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
         return con
     except sqlite3.Error:

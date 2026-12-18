@@ -129,7 +129,7 @@ class TestOrchestrator:
         orchestrator,
         tmp_path,
     ):
-        from workflow_controller.hooks.hook_config import HookConfigGenerator
+        from workflow_controller.driver.claude.hook_config import HookConfigGenerator
         from workflow_controller.hooks.server import HookServer, HookServerStartupError
 
         cleanup_order: list[str] = []

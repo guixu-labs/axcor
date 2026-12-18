@@ -471,6 +471,7 @@ class _CodexProviderEnvBuilder(ProviderEnvBuilder):
 class CodexCLIDriver(CLIDriverBase):
     """Runs Codex via the `codex exec` CLI (subprocess)."""
 
+    driver_id = "codex_cli"
     provider_env_builder = _CodexProviderEnvBuilder()
     continues_turn_on_stop_block = True
     _supports_subscription_binding = True
@@ -570,6 +571,19 @@ class CodexCLIDriver(CLIDriverBase):
             permission_mode="read-only",
             env=env,
             **({"provider_binding": provider_binding} if provider_binding is not None else {}),
+        )
+
+    def query_for_context(
+        self,
+        *,
+        model: str,
+        cwd: str,
+        env: dict[str, str],
+        provider_binding: SubscriptionBinding | None = None,
+    ) -> AsyncIterator[Event]:
+        """上下文探测也必须在只读沙箱内等待 CLI 写完会话。"""
+        return self.query_for_worker_probe(
+            "hi", model=model, cwd=cwd, env=env, provider_binding=provider_binding
         )
 
     def query_for_worker_probe(

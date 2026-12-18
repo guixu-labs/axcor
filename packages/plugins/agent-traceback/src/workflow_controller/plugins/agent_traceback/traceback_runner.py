@@ -65,21 +65,10 @@ from typing import Any
 from uuid import uuid4
 
 from workflow_controller.config.settings import SessionConfig
-from workflow_controller.plugins.agent_traceback.claude_session_seed import (
-    detect_replay_runtime,
-    seed_claude_session,
-)
-from workflow_controller.plugins.agent_traceback.l2_reader import (
-    find_exclude_message_id,
-    find_main_part_id_for_subagent,
-    get_last_seed_error,
-    seed_prebuilt_session,
-)
 from workflow_controller.plugins.agent_traceback.snapshot_engine import (
     DEFAULT_SNAPSHOT_TIMEOUT_SECONDS,
     remove_all_remotes,
 )
-from workflow_controller.transcript.opencode_store import opencode_db_path
 
 logger = logging.getLogger(__name__)
 
@@ -300,13 +289,12 @@ def _fork_success_result(
 ) -> dict[str, Any]:
     """记录 fork 日志并构造成功返回（供 API / 拓扑图 / 清理使用）。"""
     logger.info(
-        "traceback: forked %s from %s/%s (cwd=%s, resume=%s, xdg=%s)",
+        "traceback: forked %s from %s/%s (cwd=%s, resume=%s)",
         session.id,
         pre.origin_session_id[:12],
         pre.cp.checkpoint_id,
         fork_cwd,
         seed.new_native_session_id,
-        fork_cwd / ".workflow-controller",
     )
     return {
         "ok": True,
@@ -333,34 +321,6 @@ class TracebackRunner:
         self._plugin = plugin
         self._services = plugin._services
         self._work_dir = plugin.work_dir
-
-    @staticmethod
-    def _resolve_origin_env(origin_cwd: str) -> dict[str, str] | None:
-        """按 origin cwd 解析 origin 的 opencode.db 所在 env（支持嵌套重放）。
-
-        布局约定：每层重放的 opencode.db 在 ``<cwd>/.workflow-controller/opencode/opencode.db``。
-        ``.workflow-controller`` 在快照 ignore 列表 → 不进快照 → 每个 fork 的 ``.workflow-controller/`` 全新。故仅
-        凭 origin 的 cwd 即可定位其 opencode.db，无需在 session / checkpoint 上存额外字段。
-
-        - origin 是原始 session：``<origin_cwd>/.workflow-controller/opencode/opencode.db`` 不存在 →
-          返回 ``None``（用宿主默认 ``~/.local/share/opencode/opencode.db``）。
-        - origin 是重放 session（嵌套重放）：该路径存在 → 返回
-          ``{"XDG_DATA_HOME": "<origin_cwd>/.workflow-controller"}``，让转录层的 ``opencode_db_path``
-          解析到 origin 自己的 fork opencode.db。
-
-        嵌套重放链路（每层 opencode.db 仅凭 cwd 定位）::
-
-            原始     origin_cwd_0     宿主默认 (env=None)
-            重放 #1  fork_cwd_1      <fork_cwd_1>/.workflow-controller/opencode/opencode.db
-            重放 #2  fork_cwd_2      <fork_cwd_2>/.workflow-controller/opencode/opencode.db
-                                 （#2 读 #1 的 L2: env=_resolve_origin_env(fork_cwd_1)）
-        """
-        if not origin_cwd:
-            return None
-        candidate = Path(origin_cwd) / ".workflow-controller" / "opencode" / "opencode.db"
-        if candidate.is_file():
-            return {"XDG_DATA_HOME": str(Path(origin_cwd) / ".workflow-controller")}
-        return None
 
     @staticmethod
     def _init_git_sandbox(
@@ -562,78 +522,6 @@ class TracebackRunner:
             return False
 
     @staticmethod
-    def _write_permission_config(fork_cwd: Path) -> None:
-        """在 fork cwd 写 ``.opencode/opencode.json``，设 ``external_directory: allow``。
-
-        seed 的 session 行从 origin 克隆，``project_id`` 继承自 origin → 指向 origin
-        的 project worktree（如 ``/Users/.../project``），而非 fork cwd。opencode 的权限
-        系统据此判断 fork cwd 内的文件访问为 ``external_directory`` → 默认 action ``ask``
-        → 等用户确认 → headless 模式无用户 → **subagent 工具调用悬死**（工具 status 永远
-        停在 running，无 completed 事件）。
-
-        设 ``external_directory: allow`` 绕过权限询问。安全：fork cwd 是隔离 tempdir
-        （快照恢复目标 + git 软沙箱 + 快照隔离），worker 无法逃逸到 origin 目录。
-        resolve fork_root（上方）修了 subagent 的 tool call 路径不匹配；本配置修 main
-        agent 继承的 project_id 不匹配——两者结合消除悬死。
-
-        opencode 合并多个配置源（``~/.config/opencode/opencode.json`` 全局 + ``<cwd>/
-        .opencode/opencode.json`` 项目级），本文件只加 permission 段，不影响全局 provider
-        配置。best-effort：写入失败不阻塞重放。
-        """
-        config_path = fork_cwd / ".opencode" / "opencode.json"
-        config_path.parent.mkdir(parents=True, exist_ok=True)
-        # 若已有项目级 opencode.json（用户手动放或快照恢复带过来），读出合并；
-        # 否则新建。只覆盖/设置 permission 段，保留其他字段（provider/model/agent 等）。
-        existing: dict[str, Any] = {}
-        if config_path.is_file():
-            try:
-                existing = json.loads(config_path.read_text())
-            except (OSError, json.JSONDecodeError):
-                existing = {}
-        existing["$schema"] = "https://opencode.ai/config.json"
-        existing["permission"] = {"external_directory": "allow"}
-        try:
-            config_path.write_text(json.dumps(existing, indent=2))
-        except OSError:
-            logger.debug(
-                "traceback: write permission config failed (non-fatal)",
-                exc_info=True,
-            )
-
-    @staticmethod
-    def _seed_host_auth(fork_cwd: Path) -> None:
-        """Best-effort 把宿主 ``auth.json`` 拷进 fork 的 XDG opencode 目录。
-
-        seed 只拷 opencode.db 不带 ``auth.json``，fork 无凭证时需鉴权的 provider 不可用。
-        auth 是宿主凭证（非 session 范围数据），须独立继承。best-effort：缺失 / 复制失败
-        不阻塞（内联 apiKey 的 provider 仍可用）。
-
-        始终从宿主拷（不从 origin fork），保证嵌套重放时每层 fork 都拿到当前宿主凭证。
-        """
-        try:
-            src = opencode_db_path().parent / "auth.json"
-            if not src.is_file():
-                return
-            dest_dir = fork_cwd / ".workflow-controller" / "opencode"
-            dest_dir.mkdir(parents=True, exist_ok=True)
-            dest = dest_dir / "auth.json"
-            # 仅当目标不存在或内容不同才拷，避免无谓 IO + 覆盖用户手改。
-            need_copy = True
-            if dest.is_file():
-                try:
-                    need_copy = src.read_bytes() != dest.read_bytes()
-                except OSError:
-                    need_copy = True
-            if need_copy:
-                shutil.copy2(src, dest)
-                logger.info("traceback: seeded host auth.json into fork (%s)", dest.parent)
-        except Exception:
-            logger.debug(
-                "traceback: seed host auth.json failed (non-fatal)",
-                exc_info=True,
-            )
-
-    @staticmethod
     def _build_fork_config(
         pre: _ReplayPreflight,
         seed: _ForkSeed,
@@ -652,7 +540,7 @@ class TracebackRunner:
         # 用户级实验 fork 不进源 run 账（谱系经 birth_traceback 表达）：置空归属，
         # 由 session 创建路径生成独立隐式 run。
         base_config.run_id = None
-        # env_overrides：driver 子进程读取 fork 独立的 OpenCode DB 或 Claude JSONL。
+        # 沿用驱动为本次分支返回的独立环境。
         base_config.env_overrides = dict(seed.fork_env)
         # 应用 driver 层 overrides（赢过 origin 继承值）；文件态 / L2 / 检查点链 /
         # stages 仍忠实继承。用户未显式传 max 时，在 origin max 基础上加 buffer
@@ -758,7 +646,9 @@ class TracebackRunner:
         if origin is not None:
             cwd = getattr(origin.config, "cwd", "") or str(self._work_dir)
             native_session_id = origin.native_session_id
-            origin_runtime = getattr(origin.config, "runtime", None)
+            origin_runtime = getattr(origin, "driver_id", None) or getattr(
+                origin.config, "runtime", None
+            )
             # deep copy origin config 作为基底（完整继承 loop/system_prompt/stages/criteria/
             # model/permission_mode/allowed_tools/max_turns/max_budget_usd/skills_path/
             # agents_path/extra_dirs/hooks/handoff/continuation_prompt_path 等）
@@ -774,7 +664,7 @@ class TracebackRunner:
                 cfg_dict = {}
             cwd = cfg_dict.get("cwd", "") or str(self._work_dir)
             native_session_id = sess_row.get("native_session_id")
-            origin_runtime = cfg_dict.get("runtime")
+            origin_runtime = cfg_dict.pop("driver_id", None) or cfg_dict.get("runtime")
             # 从持久化 config 反序列化 base_config（完整继承 origin 配置）
             try:
                 base_config = SessionConfig(**cfg_dict)
@@ -794,19 +684,17 @@ class TracebackRunner:
 
         成功时源与目标 runtime 必一致（重放不换 runtime），直接返回该值。
         """
-        # detect_replay_runtime 内含同步 FS 探测（is_file / glob 扫描），与其它阻塞 IO
-        # 一样 offload 到线程池，避免重放期间阻塞事件循环（SSE 推送依赖它）。
-        # _offload 返回 Any，此处按 detect_replay_runtime 的实际返回类型收窄为 str。
+        # 旧会话的定位可能访问文件系统。
         source_runtime: str = await self._offload(
-            detect_replay_runtime,
+            self._services.replay_source,
             native_session_id=native_session_id,
             cwd=cwd,
             configured_runtime=origin_runtime,
-            default_runtime=self._services.default_runtime() or "claude_sdk",
-            source_config_dir=(base_config.env_overrides or {}).get("CLAUDE_CONFIG_DIR"),
+            default_runtime=self._services.default_runtime(),
+            source_env=base_config.env_overrides or {},
         )
         chosen_runtime: str = self._services.resolve_runtime(runtime or source_runtime)
-        if source_runtime not in ("opencode", "claude_cli"):
+        if not self._services.supports_replay(source_runtime):
             return {
                 "ok": False,
                 "error": f"traceback does not support {source_runtime} source sessions",
@@ -843,8 +731,10 @@ class TracebackRunner:
             # 6. 构造 SessionConfig（完整继承 origin，覆盖重放必需字段 + 应用 overrides）
             config = self._build_fork_config(pre, seed, fork_cwd, overrides)
             birth = _build_birth_traceback(pre, fork_root, fork_cwd)
-            # hook config（worker 的 PreToolUse/Stop 要能接上）+ opencode 权限配置
-            await self._prepare_fork_runtime(pre, fork_cwd)
+            try:
+                await self._offload(self._services.write_hook_config, fork_cwd, runtime=pre.runtime)
+            except Exception:
+                logger.debug("traceback: hook config write failed (non-fatal)", exc_info=True)
             # 7. 起新 session（带 plugin_metadata 溯源 + resume + per-fork env_overrides +
             #    iteration 对齐）。inherit origin 的 session 级 overlay（subagent hint /
             #    全局指令），让首轮 query 前到位。initial_current_iteration = cp.iteration：
@@ -890,121 +780,29 @@ class TracebackRunner:
             git_history_max_mb=git_max_mb,
             inner_git_captured=restore_result.inner_git_captured,
         )
-        # 4. 读 L2 + 定位截断点（透明重放：按 message 级截断，丢弃 X 所在 message 全部
-        #    part 及其之后，消除「说了要派 X 但没调用」的矛盾状态）。最终状态检查点
-        #    （trigger=session_complete / 无 subagent）不截断，保留完整对话史。
         fork_id = uuid4().hex[:12]
-        is_final = not pre.cp.agent_id or pre.cp.trigger == "session_complete"
-        if pre.runtime == "claude_cli":
-            return await self._seed_claude_cli_fork(pre, fork_cwd, fork_id, is_final)
-        return await self._seed_opencode_fork(pre, fork_cwd, fork_id, is_final)
-
-    async def _seed_claude_cli_fork(
-        self,
-        pre: _ReplayPreflight,
-        fork_cwd: Path,
-        fork_id: str,
-        is_final: bool,
-    ) -> _ForkSeed | dict[str, Any]:
-        """Claude CLI 源：按检查点截断 JSONL 对话史，写入 fork 独立配置目录。"""
-        new_native_session_id = str(uuid4())
-        claude_config, seed_error = await self._offload(
-            seed_claude_session,
-            source_session_id=pre.native_session_id,
-            source_cwd=pre.cwd,
-            new_session_id=new_native_session_id,
-            fork_cwd=fork_cwd,
-            checkpoint_at=pre.cp.created_at,
-            agent_type=pre.cp.agent_type,
-            final_checkpoint=is_final,
-            source_config_dir=(pre.base_config.env_overrides or {}).get("CLAUDE_CONFIG_DIR"),
-            snapshot_timeout_seconds=float(
-                self._plugin.cfg(
-                    "snapshot_timeout_seconds",
-                    DEFAULT_SNAPSHOT_TIMEOUT_SECONDS,
-                )
-            ),
-        )
-        if claude_config is None:
-            return {"ok": False, "error": seed_error}
-        return _ForkSeed(
-            fork_id=fork_id,
-            new_native_session_id=new_native_session_id,
-            fork_env={"CLAUDE_CONFIG_DIR": str(claude_config)},
-        )
-
-    async def _seed_opencode_fork(
-        self,
-        pre: _ReplayPreflight,
-        fork_cwd: Path,
-        fork_id: str,
-        is_final: bool,
-    ) -> _ForkSeed | dict[str, Any]:
-        """OpenCode 源：按 message 级截断 opencode.db 对话史，种子进 fork 独立 db。"""
-        origin_env = self._resolve_origin_env(pre.cwd)
-        exclude_part_id, exclude_message_id = await self._find_exclude_ids(
-            pre, is_final, origin_env
-        )
-        new_native_session_id = f"ses_tb_{fork_id}"
-        fork_env = {"XDG_DATA_HOME": str(fork_cwd / ".workflow-controller")}
-        seeded = await self._offload(
-            seed_prebuilt_session,
-            source_session_id=pre.native_session_id,
-            new_session_id=new_native_session_id,
-            up_to_part_id=None,
-            title=f"[traceback] {pre.origin_session_id[:8]} {pre.cp.checkpoint_id}",
-            env=fork_env,
-            source_env=origin_env,
-            exclude_part_id=exclude_part_id,
-            exclude_message_id=exclude_message_id,
-            directory=str(fork_cwd),
-        )
-        if not seeded:
-            return {
-                "ok": False,
-                "error": (
-                    f"seed_prebuilt_session failed: "
-                    f"{get_last_seed_error() or 'source OpenCode conversation unavailable'}"
-                ),
-            }
-        await self._offload(self._seed_host_auth, fork_cwd)
-        return _ForkSeed(
-            fork_id=fork_id, new_native_session_id=new_native_session_id, fork_env=fork_env
-        )
-
-    async def _find_exclude_ids(
-        self, pre: _ReplayPreflight, is_final: bool, origin_env: dict[str, str] | None
-    ) -> tuple[str | None, str | None]:
-        """定位 message 级截断点，返回 ``(exclude_part_id, exclude_message_id)``。"""
-        if is_final:
-            return None, None
-        task_pid = pre.cp.main_part_id or await self._offload(
-            find_main_part_id_for_subagent,
-            pre.native_session_id,
-            pre.cp.agent_id,
-            origin_env,
-        )
-        if not task_pid:
-            return None, None
-        exclude_message_id = await self._offload(
-            find_exclude_message_id,
-            pre.native_session_id,
-            task_pid,
-            origin_env,
-        )
-        return (None if exclude_message_id else task_pid), exclude_message_id
-
-    async def _prepare_fork_runtime(self, pre: _ReplayPreflight, fork_cwd: Path) -> None:
-        """写 hook config；opencode 源再写权限配置（防工具调用悬死）。"""
         try:
-            await self._offload(self._services.write_hook_config, fork_cwd)
-        except Exception:
-            logger.debug("traceback: hook config write failed (non-fatal)", exc_info=True)
-        # 写 .opencode/opencode.json 设 external_directory: allow：seeded session 的
-        # project_id 继承自 origin 指向 origin worktree，fork cwd 内文件访问会被判
-        # external_directory → 弹权限 → headless 无用户 → 工具调用悬死。allow 绕过。
-        if pre.runtime == "opencode":
-            await self._offload(self._write_permission_config, fork_cwd)
+            native_id, env = await self._offload(
+                self._services.fork_history,
+                pre.runtime,
+                source_session_id=pre.native_session_id,
+                source_cwd=pre.cwd,
+                source_env=pre.base_config.env_overrides or {},
+                target_cwd=fork_cwd,
+                fork_id=fork_id,
+                title=f"[traceback] {pre.origin_session_id[:8]} {pre.cp.checkpoint_id}",
+                checkpoint_at=pre.cp.created_at,
+                agent_id=pre.cp.agent_id,
+                agent_type=pre.cp.agent_type,
+                main_part_id=pre.cp.main_part_id,
+                final_checkpoint=not pre.cp.agent_id or pre.cp.trigger == "session_complete",
+                snapshot_timeout_seconds=float(
+                    self._plugin.cfg("snapshot_timeout_seconds", DEFAULT_SNAPSHOT_TIMEOUT_SECONDS)
+                ),
+            )
+        except (ValueError, NotImplementedError) as exc:
+            return {"ok": False, "error": str(exc)}
+        return _ForkSeed(fork_id, native_id, env)
 
     async def _offload(self, fn: Any, /, *args: Any, **kwargs: Any) -> Any:
         """把同步阻塞调用丢到线程池，避免阻塞事件循环（SSE 实时推送依赖它）。"""

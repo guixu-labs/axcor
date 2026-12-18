@@ -33,6 +33,8 @@ from workflow_controller.core.evaluator import (
 from workflow_controller.core.feedback_evaluator import FeedbackEvaluator
 from workflow_controller.core.file_changes import path_hints
 from workflow_controller.core.reviewer_service import ReviewerRuntimeConfig
+from workflow_controller.driver.hooks import post_tool_result
+from workflow_controller.driver.providers import default_worker_index
 from workflow_controller.plugin.base import IterationGateResult
 from workflow_controller.plugin.file_changes import (
     FileChangeContext,
@@ -59,6 +61,7 @@ if TYPE_CHECKING:
     from workflow_controller.core.loop import SingleLoopEngine
     from workflow_controller.core.reviewer import HookDecisionEmitter
     from workflow_controller.core.reviewer_service import ReviewerService
+    from workflow_controller.driver.hooks import DriverHooks
     from workflow_controller.driver.protocol import Driver, SubscriptionBinding
     from workflow_controller.event.event_bus import EventBus
     from workflow_controller.session.manager import SessionPool
@@ -81,8 +84,10 @@ class _StagedActivation(NamedTuple):
     config: SessionConfig
     original_config: SessionConfig
     original_native_id: str | None
+    original_driver_id: str | None
     binding: SubscriptionBinding | None
     driver: Driver
+    hooks: DriverHooks
     snapshots_changed: bool
 
 
@@ -147,43 +152,9 @@ def _release_instance_lock(instance_lock_fd: int | None) -> None:
 def _hook_server_startup_error(host: str, port: int, exc: BaseException) -> str:
     """Hook Server 启动或 hooks 刷新失败时对外报出的错误文本。"""
     return (
-        f"Hook Server 启动或 Claude hooks 刷新失败（{host}:{port}），"
+        f"Hook Server 启动或驱动 hooks 刷新失败（{host}:{port}），"
         f"Workflow Controller 启动失败。{exc}"
     )
-
-
-def _codex_worker_binding(
-    rotator: AuthRotator,
-    config: SessionConfig,
-    *,
-    native_session_id: str | None,
-    fresh: bool,
-) -> SubscriptionBinding | None:
-    """codex worker 的订阅绑定：下标合法、记录的家目录未变、不挂 CLI 包装。"""
-    provider_index = config.provider_index
-    if provider_index is None or not 0 <= provider_index < rotator.get_provider_count():
-        raise ValueError(f"invalid Codex provider index: {provider_index}")
-    binding = rotator.resolve_provider_binding(
-        provider_index,
-        recorded_home=None if fresh else config.codex_subscription_home,
-    )
-    subscription_home = str(binding.home) if binding is not None else None
-    existing_codex_session = not fresh and bool(native_session_id or config.codex_subscription_home)
-    if existing_codex_session and config.codex_subscription_home != subscription_home:
-        raise ValueError("Codex session belongs to a different authentication configuration")
-    if subscription_home and config.cli_wrapper:
-        raise ValueError("Codex ChatGPT subscription does not support CLI wrappers")
-    return binding
-
-
-def _subscription_limit_error(event: Event, scope: str) -> str:
-    """订阅会话的限额失败原因：优先驱动带回的原始错误文本。"""
-    raw_error = event.data.get("raw")
-    if isinstance(raw_error, str) and raw_error:
-        return raw_error
-    if scope == "auth_error":
-        return "Run codex login for the configured ChatGPT subscription"
-    return "ChatGPT subscription usage limit reached"
 
 
 def _reviewer_disabled_by_env() -> bool:
@@ -238,10 +209,11 @@ async def _apply_staged_session_config(
     if fresh:
         session.reset()
     subscription_home = str(staged.binding.home) if staged.binding is not None else None
-    if fresh or session.config.codex_subscription_home != subscription_home:
-        session.config.codex_subscription_home = subscription_home
-        if subscription_home:
-            session.config.runtime = "codex_cli"
+    if fresh or session.config.subscription_home != subscription_home:
+        session.config.subscription_home = subscription_home
+        changed = True
+    if session.driver_id != staged.config.runtime:
+        session.driver_id = staged.config.runtime
         changed = True
     return changed
 
@@ -495,14 +467,6 @@ def _session_has_stages(session_obj: Any) -> bool:
     except AttributeError:
         return False
     return bool(declared_stages(raw))
-
-
-def _list_project_agent_types(project_dir: str) -> list[str]:
-    """Subagent types with an on-disk def in <project_dir>/.opencode/agents."""
-    agents_dir = Path(project_dir) / ".opencode" / "agents"
-    if not agents_dir.is_dir():
-        return []
-    return sorted(p.stem for p in agents_dir.glob("*.md"))
 
 
 def _limit_rotation_args(event: Event) -> tuple[str, datetime | None, str]:
@@ -771,16 +735,6 @@ def _build_pre_tool_use_event(session_id: str, data: dict[str, Any]) -> Event:
     )
 
 
-def _build_pre_tool_use_denial(feedback: str) -> dict[str, Any]:
-    return {
-        "hookSpecificOutput": {
-            "hookEventName": "PreToolUse",
-            "permissionDecision": "deny",
-            "permissionDecisionReason": feedback,
-        },
-    }
-
-
 def _build_gate_question_event(session_id: str, tool_input: dict[str, Any]) -> Event:
     return Event.create(
         session_id=session_id,
@@ -825,7 +779,7 @@ def _build_file_change_context(
         workflow_controller_session_id=session_id,
         native_session_id=str(data.get("native_session_id") or "") or session.native_session_id,
         parent_native_session_id=str(data.get("parent_session_id") or "") or None,
-        runtime=session.config.runtime or config.runtime,
+        runtime=getattr(session, "driver_id", None) or session.config.runtime or config.runtime,
         model=session.config.model,
         agent_name=str(data.get("agent_type") or "") or session.config.agent_name or None,
         tool_name=str(data.get("tool_name", "")),
@@ -849,14 +803,11 @@ def _build_file_change_outcome(
     data: dict[str, Any],
     context: FileChangeContext,
 ) -> FileChangeOutcome:
-    tool_response = data.get("tool_response")
-    is_error = bool(data.get("is_error", False))
-    if isinstance(tool_response, dict):
-        is_error = is_error or bool(tool_response.get("is_error", False))
+    tool_output, is_error = post_tool_result(data)
     return FileChangeOutcome(
         succeeded=not is_error,
         is_error=is_error,
-        tool_output=data.get("tool_response", data.get("tool_output")),
+        tool_output=tool_output,
         path_hints=path_hints(context.tool_input, context.cwd),
         finished_at=datetime.now(tz=UTC),
     )
@@ -891,11 +842,13 @@ def _fill_worker_snapshot(
     runtime: str,
     auth_rotator: AuthRotator | None,
 ) -> bool:
-    """为尚未绑定 provider 的非 codex 会话填入默认 worker provider 与模型。"""
-    if config.provider_index is not None or auth_rotator is None or runtime == "codex_cli":
+    """按驱动策略为尚未绑定的会话选择默认供应商和模型。"""
+    if config.provider_index is not None or auth_rotator is None:
         return False
-    config.provider_index = auth_rotator.get_default_provider_index(runtime)
-    if config.provider_index is not None and not config.model:
+    config.provider_index = default_worker_index(runtime, auth_rotator)
+    if config.provider_index is None:
+        return False
+    if not config.model:
         provider = auth_rotator.get_provider(config.provider_index)
         config.model = provider.model
     return True

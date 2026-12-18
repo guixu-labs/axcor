@@ -73,9 +73,9 @@ def cmd_provenance_serve(project: Path, ignore: tuple[str, ...], max_file_bytes:
 @click.pass_context
 def cmd_codex_hook(ctx: click.Context, event: str) -> None:
     """转发 Codex 原生 command hook（内部命令，不接受端口参数）。"""
-    from workflow_controller.driver.codex.hooks import run_codex_hook
+    from workflow_controller.driver.hooks import run_command_hook
 
-    ctx.exit(run_codex_hook(event))
+    ctx.exit(run_command_hook("codex_cli", event))
 
 
 @provenance.command("export-audit-evidence")
@@ -107,16 +107,16 @@ def cmd_provenance_export_audit_evidence(
     force: bool,
 ) -> None:
     """Export OpenCode DB + file provenance as sift-records v2."""
+    from workflow_controller.driver.transcript import read_audit_source
     from workflow_controller.plugins.file_provenance.offline_export import (
-        export_opencode_audit_evidence,
+        export_audit_evidence,
         write_audit_bundle,
     )
-    from workflow_controller.transcript import find_opencode_db
 
-    database = opencode_db or find_opencode_db()
     target = output or Path.cwd() / f"workflow-controller-audit-{session_id}.json"
     try:
-        bundle = export_opencode_audit_evidence(project, session_id, database)
+        source = read_audit_source(opencode_db, session_id, project)
+        bundle = export_audit_evidence(project, source)
         written = write_audit_bundle(bundle, target, force=force)
     except (KeyError, OSError, RuntimeError, ValueError) as exc:
         message = exc.args[0] if isinstance(exc, KeyError) and exc.args else str(exc)

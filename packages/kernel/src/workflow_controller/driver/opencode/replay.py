@@ -19,7 +19,7 @@
 opencode.db 成新 session，新 worker ``--resume`` 它续跑（原生对话史保真）。
 
 低层只读原语（路径解析 / 只读连接 / 行查询 / part 解码）来自
-``workflow_controller.transcript.opencode_store``——opencode.db 只读访问的单一定义处。
+``workflow_controller.driver.opencode.store``——opencode.db 只读访问的单一定义处。
 """
 
 from __future__ import annotations
@@ -27,23 +27,29 @@ from __future__ import annotations
 __all__ = [
     "find_exclude_message_id",
     "find_main_part_id_for_subagent",
+    "fork_env",
+    "fork_history",
     "get_last_seed_error",
+    "init_fork_db_from_source",
     "read_main_session_messages",
     "read_main_session_parts",
+    "resolve_origin_env",
     "seed_prebuilt_session",
 ]
 
 import contextlib
 import json
 import logging
-import re
+import shutil
 import sqlite3
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from workflow_controller.transcript.opencode_store import (
+from workflow_controller.driver.opencode.sources import find_opencode_db
+from workflow_controller.driver.opencode.store import (
     BUSY_TIMEOUT_MS,
     fetch_rows,
     normalize_part,
@@ -51,6 +57,8 @@ from workflow_controller.transcript.opencode_store import (
     opencode_db_path,
     parse_part,
 )
+from workflow_controller.driver.transcript.paths import rewrite_content_string, rewrite_paths
+from workflow_controller.driver.transcript.replay import ForkRequest, ForkResult
 
 logger = logging.getLogger(__name__)
 
@@ -196,14 +204,13 @@ def find_exclude_message_id(
     return str(rows[0][1])
 
 
-# Module-level slot for the last seed error (read by get_last_seed_error for
-# diagnostics; traceback_runner reports it when seeding fails).
-_last_seed_error: list[str] = [""]
+# 多个分支可能并行在不同线程中创建，诊断信息只属于当前请求。
+_last_seed_error = ContextVar("opencode_seed_error", default="")
 
 
 def get_last_seed_error() -> str:
     """Return the last seed_prebuilt_session error string (for diagnostics)."""
-    return _last_seed_error[0]
+    return _last_seed_error.get()
 
 
 # fork db 初始化时拷数据行的全局小表：迁移版本表（新旧 schema 记账表都列上）
@@ -323,7 +330,7 @@ def _remove_partial_fork_db(dest_path: Path) -> None:
             Path(f"{dest_path}{suffix}").unlink(missing_ok=True)
 
 
-def _init_fork_db_from_source(dest_path: Path, source_path: Path) -> bool:
+def init_fork_db_from_source(dest_path: Path, source_path: Path) -> bool:
     """初始化 fork db：从 source 做 schema-only 拷贝（不拷 session 数据行）。
 
     只复制 CREATE 语句（按 table → view → index → trigger 依赖序回放）、
@@ -331,13 +338,17 @@ def _init_fork_db_from_source(dest_path: Path, source_path: Path) -> bool:
     代价 O(表数量)，与源库体积无关。敏感表（credential/account 类）只建 schema
     不拷行。失败时清理半成品 dest 文件（含 ``-wal``/``-shm``）。
     """
+    if dest_path.resolve() == source_path.resolve() or (
+        dest_path.exists() and dest_path.stat().st_size
+    ):
+        return False
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     src: sqlite3.Connection | None = None
     dest: sqlite3.Connection | None = None
     ok = True
     try:
         src = sqlite3.connect(
-            f"file:{source_path}?mode=ro",
+            f"{source_path.resolve().as_uri()}?mode=ro",
             uri=True,
             timeout=BUSY_TIMEOUT_MS / 1000,
         )
@@ -616,7 +627,7 @@ def _insert_seeded_messages(
             rewrite and directory and data_col_idx >= 0 and isinstance(mdict.get("data"), str)
         )
         if directory is not None and should_rewrite_data:
-            mdict["data"] = _rewrite_content_string(
+            mdict["data"] = rewrite_content_string(
                 mdict["data"],
                 snap.origin_cwd,
                 directory,
@@ -663,7 +674,7 @@ def _write_seed_snapshot(
     # opencode 打开时不重跑 CREATE TABLE）。fork db 仅含本 fork 的 seeded session。
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     need_init = not dest_path.is_file() or dest_path.stat().st_size == 0
-    if need_init and not _init_fork_db_from_source(dest_path, source_path):
+    if need_init and not init_fork_db_from_source(dest_path, source_path):
         return False
     con = _open_dest_db(dest_path)
     if con is None:
@@ -675,12 +686,12 @@ def _write_seed_snapshot(
     # 非 origin_cwd 绝对路径显式不重写。见 _rewrite_part_data docstring。
     # 注意：origin_cwd 用 db 里的原始字符串做 content 匹配（opencode 写入的是原始形式，
     # 含 symlink 未展开），但 _rewrite_one 内部对 origin_cwd 与 p 都做 resolve 做规范化比对
-    # （处理 .. / symlink）。fork_cwd（= directory 参数）l2_reader 不额外 resolve——
+    # （处理 .. / symlink）。fork_cwd（= directory 参数）不额外 resolve——
     # **调用方（traceback_runner.run）应传 resolve 后的 fork_cwd**：opencode 对 --dir 做
     # symlink 展开（macOS /var → /private/var）算 project worktree，若 directory 未 resolve，
     # seeded session.directory 与 L2 路径不匹配 opencode 的 resolved project worktree → 文件
     # 访问被判 external_directory → 弹权限询问 → headless 模式无用户 → 工具调用悬死。
-    # 调用方传 resolved 后，l2_reader 沿用 directory 原字符串即可保持一致。
+    # 调用方传 resolved 后，沿用 directory 原字符串即可保持一致。
     rewrite = bool(snap.origin_cwd and directory and snap.origin_cwd != directory)
     try:
         # session 行（INSERT OR REPLACE 以防 new_session_id 已存在）
@@ -706,11 +717,10 @@ def _write_seed_snapshot(
         con.commit()
     except sqlite3.Error as exc:
         _rollback_seeded_rows(con, new_session_id)
-        _last_seed_error[0] = f"{type(exc).__name__}: {exc}"
+        _last_seed_error.set(f"{type(exc).__name__}: {exc}")
         con.close()
         return False
     con.close()
-    _last_seed_error[0] = ""
     return True
 
 
@@ -741,6 +751,7 @@ def seed_prebuilt_session(
     路径重写（见 :func:`_rewrite_part_data`）。Best-effort + 防御性：schema 漂移或写入
     失败 → 返回 False（调用方据此中止重放），绝不抛异常（不破坏 opencode.db）。
     """
+    _last_seed_error.set("")
     if not source_session_id or not new_session_id:
         return False
     # 读写分离：source_path 读 origin 的 db；dest_path 写 fork 的 db（可不同）。
@@ -769,24 +780,6 @@ def seed_prebuilt_session(
     )
 
 
-# ── 路径重写（结构化 JSON walk + 规范化比对） ───────────
-
-
-# 路径字段白名单：值是绝对路径，做 resolve + prefix-match 替换为 fork_cwd/rel。
-# schema 漂移时新增字段名进白名单即可。
-_PATH_FIELDS: frozenset[str] = frozenset(
-    {
-        "filePath",
-        "filepath",
-        "path",
-        "directory",
-        "cwd",
-        "absPath",
-        "workdir",
-    }
-)
-
-
 def _remap_msg_ids_in_data(raw: str, remap: dict[str, str]) -> str:
     """Remap ``id`` / ``parentID`` fields in message data JSON to "msg" prefix.
 
@@ -812,17 +805,12 @@ def _remap_msg_ids_in_data(raw: str, remap: dict[str, str]) -> str:
     return json.dumps(d, ensure_ascii=False, separators=(",", ":"))
 
 
-# 注：``_rewrite_paths`` 对所有非 ``_PATH_FIELDS`` 的字符串值均做 path-prefix-aware
-# 替换（不限字段名），故不再需要内容字段白名单做过滤。常见的可含路径的字符串字段有：
-# output / command / content / text / prompt / description。
-
-
 def _rewrite_part_data(raw: str, origin_cwd: str, fork_cwd: str) -> str:
     """解析 part.data JSON、walk 树重写路径字段、re-serialize。
 
     ``origin_cwd`` / ``fork_cwd`` 都是调用方传入的字符串形式。``_rewrite_one`` 内部对
     origin_cwd 与 p 都做 resolve 做规范化比对（处理 ``..`` / symlink），用 fork_cwd
-    字符串拼接结果。``_rewrite_content_string`` 用原始 origin_cwd 字符串做 pattern 匹配
+    字符串拼接结果。``rewrite_content_string`` 用原始 origin_cwd 字符串做 pattern 匹配
     （opencode 写入的是原始形式）。调用方（traceback_runner）应传 resolve 后的
     fork_cwd，使 seeded session.directory / L2 路径与 opencode project worktree 一致。
 
@@ -834,72 +822,108 @@ def _rewrite_part_data(raw: str, origin_cwd: str, fork_cwd: str) -> str:
         obj = json.loads(raw)
     except (json.JSONDecodeError, TypeError):
         # 非 JSON → 朴素 path-prefix-aware 替换（best-effort）
-        return _rewrite_content_string(raw, origin_cwd, fork_cwd)
-    _rewrite_paths(obj, origin_cwd, fork_cwd)
+        return rewrite_content_string(raw, origin_cwd, fork_cwd)
+    rewrite_paths(obj, origin_cwd, fork_cwd)
     return json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
 
 
-def _rewrite_paths(obj: Any, origin_cwd: str, fork_cwd: str) -> None:
-    """递归 walk JSON 树，按字段类别重写路径。
-
-    - dict：路径字段（``_PATH_FIELDS``）→ ``_rewrite_one``（resolve + prefix-match）；
-      其他 **所有** 字符串值 → ``_rewrite_content_string``（path-prefix-aware 替换，
-      不限字段名——覆盖 ``prompt`` / ``description`` / ``text`` 等所有未知字段）；
-      其余递归。
-    - list：逐元素递归。
-    - 标量：不动（路径重写只在字段名上下文里做）。
-    """
-    if isinstance(obj, dict):
-        for k, v in list(obj.items()):
-            if k in _PATH_FIELDS:
-                obj[k] = _rewrite_one(v, origin_cwd, fork_cwd)
-            elif isinstance(v, str):
-                obj[k] = _rewrite_content_string(v, origin_cwd, fork_cwd)
-            else:
-                _rewrite_paths(v, origin_cwd, fork_cwd)
-    elif isinstance(obj, list):
-        for v in obj:
-            _rewrite_paths(v, origin_cwd, fork_cwd)
+def fork_env(target_cwd: Path) -> dict[str, str]:
+    """每个分支独占自己的 OpenCode 数据目录。"""
+    return {"XDG_DATA_HOME": str(target_cwd / ".workflow-controller")}
 
 
-def _rewrite_one(p: Any, origin_cwd: str, fork_cwd: str) -> Any:
-    """路径字段重写：``Path.resolve`` + ``is_relative_to(origin_cwd_resolved)`` prefix 比对。
+def resolve_origin_env(origin_cwd: str) -> dict[str, str] | None:
+    """嵌套重放从上一层的私有数据库读取，普通会话使用原运行环境。"""
+    if not origin_cwd:
+        return None
+    env = fork_env(Path(origin_cwd))
+    return env if opencode_db_path(env).is_file() else None
 
-    对 ``p`` 与 ``origin_cwd`` 都做 resolve 做规范化比对（处理 ``..`` / symlink——
-    macOS ``/var`` → ``/private/var`` 展开后两侧一致），命中则用 ``fork_cwd`` 字符串
-    拼接 rel。``fork_cwd`` 应由调用方传 resolve 后的形式（与 opencode project
-    worktree 保持一致），l2_reader 不额外 resolve 以保留调用方形式。
-    消除 ``str.replace`` 的子串误伤（``/foo/bar`` 不再匹配 ``/foo/bar-baz``）。
-    非 origin_cwd 绝对路径**显式不重写**（结合 fs 隔离，worker 即便读到旧路径也访问不到）。
-    """
-    if not isinstance(p, str) or not p:
-        return p
+
+def _find_exclude_ids(
+    request: ForkRequest, origin_env: dict[str, str] | None
+) -> tuple[str | None, str | None]:
+    """最终检查点保留完整历史，其余优先排除派发任务所在的整条消息。"""
+    if request.final_checkpoint:
+        return None, None
+    part_id = request.main_part_id or find_main_part_id_for_subagent(
+        request.source_session_id, request.agent_id, origin_env
+    )
+    if not part_id:
+        return None, None
+    message_id = find_exclude_message_id(request.source_session_id, part_id, origin_env)
+    return (None if message_id else part_id), message_id
+
+
+def _write_permission_config(fork_cwd: Path) -> None:
+    """保留已有的分支配置，避免继承自源项目的 worktree 使无交互运行卡在目录询问。"""
+    config_path = fork_cwd / ".opencode" / "opencode.json"
+    if config_path.parent.is_symlink() or config_path.is_symlink():
+        return
     try:
-        rp = Path(p).expanduser()
-        if not rp.is_absolute():
-            return p  # 相对路径不动，opencode 以 cwd 解析
-        rp = rp.resolve(strict=False)
-        origin_resolved = Path(origin_cwd).expanduser().resolve(strict=False)
-        if rp.is_relative_to(origin_resolved):
-            rel = rp.relative_to(origin_resolved)
-            # 用原始 fork_cwd 字符串拼接（不 resolve），保留调用方 directory 形式
-            return str(Path(fork_cwd) / rel)
-    except (ValueError, OSError):
-        return p
-    return p
+        config_path.parent.mkdir(parents=True, exist_ok=True)
+        config = json.loads(config_path.read_text()) if config_path.is_file() else {}
+        if not isinstance(config, dict):
+            return
+        config["$schema"] = "https://opencode.ai/config.json"
+        config["permission"] = {"external_directory": "allow"}
+        config_path.write_text(json.dumps(config, indent=2))
+    except (OSError, ValueError):
+        logger.debug("OpenCode fork permission config unavailable", exc_info=True)
 
 
-def _rewrite_content_string(s: str, origin_cwd: str, fork_cwd: str) -> str:
-    """内容字段重写：path-prefix-aware 字符串替换。
+def _seed_host_auth(fork_cwd: Path) -> None:
+    """沿用分支对宿主凭证的继承，嵌套分支也从宿主读取，缺失时不影响其他供应商。"""
+    try:
+        source = opencode_db_path().parent / "auth.json"
+        dest = opencode_db_path(fork_env(fork_cwd)).parent / "auth.json"
+        if not source.is_file() or dest.is_symlink():
+            return
+        if not dest.is_file() or dest.read_bytes() != source.read_bytes():
+            shutil.copy2(source, dest)
+    except OSError:
+        logger.debug("OpenCode fork auth unavailable", exc_info=True)
 
-    替换 ``origin_cwd`` 后跟**非路径段字符**（负向先行断言 ``(?![a-zA-Z0-9_.-])``）
-    的 occurrence——即后跟 ``/`` / ``\\`` / 空格 / 中文标点 / 末尾等皆命中，而
-    ``origin_cwd-foo`` / ``origin_cwd_extra`` 等合法文件名字符衔接不命中（消除
-    ``/foo/bar-baz`` 子串误伤）。用**原始** origin_cwd 字符串做 pattern（opencode
-    写入的是原始形式，含 symlink 未展开），用 fork_cwd 字符串替换（调用方应传
-    resolve 后的 fork_cwd，与 opencode project worktree 一致）。
-    """
-    if not s or origin_cwd == fork_cwd:
-        return s
-    pattern = re.escape(origin_cwd) + r"(?![a-zA-Z0-9_.-])"
-    return re.sub(pattern, fork_cwd, s)
+
+def fork_history(request: ForkRequest) -> ForkResult:
+    """在隔离工作目录中生成可供 OpenCode --session 续接的原生会话。"""
+    target = request.target_cwd.resolve()
+    env = fork_env(target)
+    dest = opencode_db_path(env)
+    if target == Path(request.source_cwd).resolve() or dest.resolve() != dest or dest.exists():
+        raise ValueError("OpenCode replay requires a separate, unused fork database")
+    origin_env = (
+        resolve_origin_env(request.source_cwd)
+        or {
+            key: request.source_env[key]
+            for key in ("OPENCODE_DB_PATH", "OPENCODE_DB", "XDG_DATA_HOME", "HOME")
+            if request.source_env.get(key)
+        }
+        or {
+            "OPENCODE_DB_PATH": str(
+                find_opencode_db({"PWD": request.source_cwd, **request.source_env})
+            )
+        }
+    )
+    exclude_part_id, exclude_message_id = _find_exclude_ids(request, origin_env)
+    native_id = f"ses_tb_{request.fork_id}"
+    try:
+        seeded = seed_prebuilt_session(
+            source_session_id=request.source_session_id,
+            new_session_id=native_id,
+            up_to_part_id=None,
+            title=request.title,
+            env=env,
+            source_env=origin_env,
+            exclude_part_id=exclude_part_id,
+            exclude_message_id=exclude_message_id,
+            directory=str(target),
+        )
+    except (OSError, sqlite3.Error) as exc:
+        raise ValueError(f"seed_prebuilt_session failed: {exc}") from exc
+    if not seeded:
+        reason = get_last_seed_error() or "source OpenCode conversation unavailable"
+        raise ValueError(f"seed_prebuilt_session failed: {reason}")
+    _seed_host_auth(target)
+    _write_permission_config(target)
+    return ForkResult(native_session_id=native_id, env=env)

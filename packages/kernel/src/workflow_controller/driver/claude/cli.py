@@ -37,6 +37,7 @@ from workflow_controller.driver.authorization_history import (
 from workflow_controller.driver.claude._content import extract_user_message_blocks
 from workflow_controller.driver.claude._permission import effective_permission_mode
 from workflow_controller.driver.claude.events import tool_pair_events
+from workflow_controller.driver.claude.hook_config import HookConfigGenerator
 from workflow_controller.driver.claude.lineage import ClaudeSubagentLineage
 from workflow_controller.driver.cli_base import (
     CLIDriverBase,
@@ -46,7 +47,6 @@ from workflow_controller.driver.cli_base import (
     kill_proc_group,
     spawn_failure_events,
 )
-from workflow_controller.hooks.hook_config import HookConfigGenerator
 from workflow_controller.hooks.server import HookServerStartupError
 from workflow_controller.session.usage import context_input_tokens
 
@@ -57,6 +57,7 @@ if TYPE_CHECKING:
     from workflow_controller.driver.cli_base import QueryOptions
     from workflow_controller.driver.hooks import DriverHooks
     from workflow_controller.driver.protocol import SubscriptionBinding
+    from workflow_controller.driver.transcript.replay import ForkRequest, ForkResult
     from workflow_controller.session.events import Event
 
 logger = logging.getLogger(__name__)
@@ -79,8 +80,15 @@ class ClaudeCLIExitError(RuntimeError):
 class ClaudeCLIDriver(CLIDriverBase):
     """Runs Claude via the `claude` CLI binary (subprocess)."""
 
+    driver_id = "claude_cli"
     evaluation_default_model = "claude-sonnet-4-6"
     continues_turn_on_stop_block = True
+
+    def fork_history(self, request: ForkRequest) -> ForkResult:
+        """在独立目录准备可由 Claude CLI 续接的原生历史。"""
+        from workflow_controller.driver.claude.replay import fork_history
+
+        return fork_history(request)
 
     def __init__(
         self,
@@ -863,7 +871,7 @@ async def _poll_cli_child_agent(
     agent_types: dict[str, str],
 ) -> None:
     """单个 CLI 子代理的一轮轮询：未见过的发 start，transcript 完成的发 stop。"""
-    from workflow_controller.core._subagent import summarize_subagent_transcript
+    from workflow_controller.driver.claude.context import summarize_subagent_transcript
 
     if agent_id not in started:
         started.add(agent_id)

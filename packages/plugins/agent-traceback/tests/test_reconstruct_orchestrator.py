@@ -36,6 +36,7 @@ from uuid import uuid4
 
 import pytest
 
+from workflow_controller.driver.transcript.archive import ArchiveTools
 from workflow_controller.plugins.agent_traceback.checkpoint_store import CheckpointStore
 from workflow_controller.plugins.agent_traceback.session_reconstructor.db_reader import (
     TimelineEntry,
@@ -117,10 +118,13 @@ class FakePlugin:
     """模拟 AgentTracebackPlugin，仅暴露能力端口 + _cfg + config.extra。"""
 
     def __init__(self, orch: FakeOrch) -> None:
+        from workflow_controller.driver.factory import create_history_writer
         from workflow_controller.plugin.base import PluginConfig
         from workflow_controller.plugin.context import PluginServices
 
         self._services = PluginServices(
+            history_writer_factory=create_history_writer,
+            archive_tools=ArchiveTools(),
             session_creator=orch.pool.create,
             session_persister=getattr(orch.pool, "_persist_session"),
             event_storer=orch.event_router.store_many,
@@ -314,9 +318,10 @@ def _run_import(
 
 class TestImportSession:
     @staticmethod
-    def test_import_derives_loop_from_checkpoints(tmp_path: Path):
+    def test_import_derives_loop_from_checkpoints(tmp_path: Path, monkeypatch):
         """无 workflow-controller.yaml 时，loop 从 checkpoints 推导，永不为 None。"""
         cannbot_db, source_db, target_cwd = _import_inputs(tmp_path)
+        monkeypatch.setenv("WORKFLOW_CONTROLLER_DRIVER", "claude_cli")
         orch, result = _run_import(tmp_path, source_db, cannbot_db, target_cwd)
         assert result["ok"]
 
@@ -398,6 +403,11 @@ class TestImportSession:
         assert bt.get("checkpoints") == 2
         # session.native_session_id 设为原 sdk id（让 TracebackRunner 能查 opencode.db）
         assert sess.native_session_id == "ses_main_001"
+        assert sess.driver_id == "opencode"
+        assert sess.config.env_overrides["XDG_DATA_HOME"] == str(
+            target_cwd.resolve() / ".workflow-controller"
+        )
+        assert Path(result["opencode_db_path"]).is_file()
         # loop_status="yes"（已跑完态，不进运行队列）
         assert sess.loop_status == "yes"
 
@@ -797,7 +807,7 @@ class TestInferOriginCwd:
                 parent_task_call_id=None,
             )
         ]
-        assert _infer_origin_cwd(tl) == ""
+        assert _infer_origin_cwd(tl, ArchiveTools()) == ""
 
     @staticmethod
     def _file_tool_entry(file_path: str) -> TimelineEntry:
@@ -826,25 +836,25 @@ class TestInferOriginCwd:
             self._file_tool_entry("/home/u/proj/.day0/tracker.md"),
             self._file_tool_entry("/home/u/proj/vllm/worker/runner.py"),
         ]
-        assert _infer_origin_cwd(tl) == "/home/u/proj"
+        assert _infer_origin_cwd(tl, ArchiveTools()) == "/home/u/proj"
 
     def test_snake_and_camel_arg_keys_both_read(self):
         e1 = self._file_tool_entry("/home/u/proj/src/a.py")
         e2 = self._file_tool_entry("/home/u/proj/docs/b.py")
         e2.tool_call["argsJson"] = json.dumps({"filePath": "/home/u/proj/docs/b.py"})
-        assert _infer_origin_cwd([e1, e2]) == "/home/u/proj"
+        assert _infer_origin_cwd([e1, e2], ArchiveTools()) == "/home/u/proj"
 
     def test_degenerate_common_root_returns_empty(self):
         tl = [
             self._file_tool_entry("/a/f.txt"),
             self._file_tool_entry("/b/f.txt"),
         ]
-        assert _infer_origin_cwd(tl) == ""
+        assert _infer_origin_cwd(tl, ArchiveTools()) == ""
 
     def test_single_file_returns_empty(self):
         """单文件写入时公共父目录就是该文件所在目录，无法与子目录区分。"""
         tl = [self._file_tool_entry("/home/u/proj/src/a.py")]
-        assert _infer_origin_cwd(tl) == ""
+        assert _infer_origin_cwd(tl, ArchiveTools()) == ""
 
     def test_same_subdir_only_returns_empty(self):
         """全部写入落在同一子目录时，公共父目录退化为该子目录而非项目根。"""
@@ -852,7 +862,7 @@ class TestInferOriginCwd:
             self._file_tool_entry("/home/u/proj/src/a.py"),
             self._file_tool_entry("/home/u/proj/src/b.py"),
         ]
-        assert _infer_origin_cwd(tl) == ""
+        assert _infer_origin_cwd(tl, ArchiveTools()) == ""
 
 
 def test_import_log_is_owner_only(tmp_path: Path):

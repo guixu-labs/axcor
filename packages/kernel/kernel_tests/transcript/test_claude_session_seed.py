@@ -17,12 +17,13 @@
 import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from uuid import UUID
 
-from workflow_controller.plugins.agent_traceback.claude_session_seed import (
-    _project_key,
-    detect_replay_runtime,
-    seed_claude_session,
-)
+import pytest
+
+from workflow_controller.driver.claude.replay import fork_history
+from workflow_controller.driver.claude.sources import claude_project_key
+from workflow_controller.driver.transcript.replay import ForkRequest, detect_replay_runtime
 
 
 def _dialogue_row(kind: str, cwd: Path, when: datetime, message) -> dict:
@@ -40,7 +41,7 @@ def _write_origin_transcript(
     config: Path, cwd: Path, now: datetime, user_age_s: int, agent_age_s: int
 ) -> None:
     """写 origin transcript：user 请求 → Agent 派发 → 检查点后的未来结果。"""
-    transcript = config / "projects" / _project_key(str(cwd)) / "origin-uuid.jsonl"
+    transcript = config / "projects" / claude_project_key(str(cwd)) / "origin-uuid.jsonl"
     transcript.parent.mkdir(parents=True)
     rows = [
         _dialogue_row("user", cwd, now - timedelta(seconds=user_age_s), "build app"),
@@ -75,7 +76,7 @@ def _source(tmp_path: Path, *, user_age_s: int = 4, agent_age_s: int = 1) -> tup
 
 def _origin_transcript_path(config: Path, cwd: Path) -> Path:
     """origin transcript 文件路径（读取 / 改写用）。"""
-    return config / "projects" / _project_key(str(cwd)) / "origin-uuid.jsonl"
+    return config / "projects" / claude_project_key(str(cwd)) / "origin-uuid.jsonl"
 
 
 def _seed_fork_call(
@@ -85,21 +86,35 @@ def _seed_fork_call(
     checkpoint_at: str,
     agent_type: str,
     final_checkpoint: bool,
-):
-    """seed_claude_session 的统一封装（fork cwd 固定 tmp/fork，新 sdk id fork-uuid）。"""
+) -> Path:
+    """通过驱动创建分支，按返回的原生 ID 和独立配置路径查找目标日志。"""
     fork_cwd = tmp_path / "fork"
     fork_cwd.mkdir()
-    fork_config, error = seed_claude_session(
-        source_session_id="origin-uuid",
-        source_cwd=str(cwd),
-        new_session_id="fork-uuid",
-        fork_cwd=fork_cwd,
-        checkpoint_at=checkpoint_at,
-        agent_type=agent_type,
-        final_checkpoint=final_checkpoint,
-        source_config_dir=str(config),
+    result = fork_history(
+        ForkRequest(
+            source_session_id="origin-uuid",
+            source_cwd=str(cwd),
+            source_env={"CLAUDE_CONFIG_DIR": str(config)},
+            target_cwd=fork_cwd,
+            fork_id="0123456789ab",
+            title="checkpoint replay",
+            checkpoint_at=checkpoint_at,
+            agent_id="" if final_checkpoint else "subtask",
+            agent_type=agent_type,
+            final_checkpoint=final_checkpoint,
+            main_part_id=None,
+            snapshot_timeout_seconds=30.0,
+        )
     )
-    return fork_config, error, fork_cwd
+    assert UUID(result.native_session_id).version == 4
+    fork_config = Path(result.env["CLAUDE_CONFIG_DIR"])
+    assert fork_config == fork_cwd / ".workflow-controller" / "claude"
+    return (
+        fork_config
+        / "projects"
+        / claude_project_key(str(fork_cwd))
+        / f"{result.native_session_id}.jsonl"
+    )
 
 
 def _fork_before_agent(tmp_path, config, cwd, checkpoint_at, agent_type):
@@ -121,8 +136,8 @@ def _checkpoint_slightly_ahead() -> str:
 
 def test_project_key_matches_claude_cli_for_underscores(tmp_path):
     cwd = tmp_path / "segment_with_underscore" / "cwd"
-    assert "_" not in _project_key(str(cwd))
-    assert _project_key(str(cwd)).endswith("segment-with-underscore-cwd")
+    assert "_" not in claude_project_key(str(cwd))
+    assert claude_project_key(str(cwd)).endswith("segment-with-underscore-cwd")
 
 
 def test_detect_replay_runtime_prefers_source_evidence(tmp_path):
@@ -131,7 +146,7 @@ def test_detect_replay_runtime_prefers_source_evidence(tmp_path):
         cwd=str(cwd),
         configured_runtime=None,
         default_runtime="claude_sdk",
-        source_config_dir=str(config),
+        source_env={"CLAUDE_CONFIG_DIR": str(config)},
     )
     assert detect_replay_runtime(native_session_id="origin-uuid", **base) == "claude_cli"
     assert detect_replay_runtime(native_session_id="ses_abc", **base) == "opencode"
@@ -149,7 +164,9 @@ def test_detect_replay_runtime_falls_back_to_default_when_no_transcript(tmp_path
     cwd.mkdir()
     config = tmp_path / "claude-home"
     config.mkdir()
-    base = dict(cwd=str(cwd), configured_runtime=None, source_config_dir=str(config))
+    base = dict(
+        cwd=str(cwd), configured_runtime=None, source_env={"CLAUDE_CONFIG_DIR": str(config)}
+    )
     assert (
         detect_replay_runtime(
             native_session_id="origin-uuid",
@@ -168,51 +185,38 @@ def test_detect_replay_runtime_falls_back_to_default_when_no_transcript(tmp_path
 
 def test_seed_subagent_checkpoint_excludes_agent_call_and_future(tmp_path):
     config, cwd, checkpoint_at = _source(tmp_path)
-    fork_config, error, fork_cwd = _fork_before_agent(
-        tmp_path, config, cwd, checkpoint_at, "developer"
-    )
-    assert error == ""
-    assert fork_config == fork_cwd / ".workflow-controller" / "claude"
-    target = fork_config / "projects" / _project_key(str(fork_cwd)) / "fork-uuid.jsonl"
+    target = _fork_before_agent(tmp_path, config, cwd, checkpoint_at, "developer")
     rows = [json.loads(line) for line in target.read_text().splitlines()]
     assert len(rows) == 1
-    assert rows[0]["sessionId"] == "fork-uuid"
-    assert rows[0]["cwd"] == str(fork_cwd)
-    assert (fork_config / "settings.json").read_text() == '{"theme":"dark"}'
+    assert rows[0]["sessionId"] == target.stem
+    assert rows[0]["cwd"] == str(tmp_path / "fork")
+    assert (target.parents[2] / "settings.json").read_text() == '{"theme":"dark"}'
     assert len(_origin_transcript_path(config, cwd).read_text().splitlines()) == 3
 
 
 def test_seed_final_checkpoint_keeps_history(tmp_path):
     config, cwd, checkpoint_at = _source(tmp_path)
-    fork_config, error, fork_cwd = _fork_with_history(tmp_path, config, cwd, checkpoint_at, "main")
-    assert error == ""
-    target = fork_config / "projects" / _project_key(str(fork_cwd)) / "fork-uuid.jsonl"
+    target = _fork_with_history(tmp_path, config, cwd, checkpoint_at, "main")
     assert len(target.read_text().splitlines()) == 3
 
 
 def test_seed_rejects_missing_agent_call(tmp_path):
     config, cwd, checkpoint_at = _source(tmp_path)
-    fork_config, error, _fork_cwd = _fork_before_agent(
-        tmp_path, config, cwd, checkpoint_at, "tester"
-    )
-    assert fork_config is None
-    assert "Agent call for 'tester' was not found" in error
+    with pytest.raises(ValueError, match="Agent call for 'tester' was not found"):
+        _fork_before_agent(tmp_path, config, cwd, checkpoint_at, "tester")
+    assert not (tmp_path / "fork" / ".workflow-controller").exists()
 
 
 def test_seed_matches_agent_call_delayed_by_snapshot(tmp_path):
     # 检查点 created_at 在 snapshot 完成后才写入，可能晚于 Agent 调用远超 5s；
     # 匹配窗口须容纳快照耗时，否则大工作树上的检查点不可重放。
     config, cwd, checkpoint_at = _source(tmp_path, user_age_s=50, agent_age_s=40)
-    fork_config, error, fork_cwd = _fork_before_agent(
-        tmp_path, config, cwd, checkpoint_at, "developer"
-    )
-    assert error == ""
-    target = fork_config / "projects" / _project_key(str(fork_cwd)) / "fork-uuid.jsonl"
+    target = _fork_before_agent(tmp_path, config, cwd, checkpoint_at, "developer")
     assert len(target.read_text().splitlines()) == 1
 
 
 def test_seed_accepts_task_tool_name_and_mode_key(tmp_path):
-    # 历史 CLI 版本用 `Task` 工具名 + `mode` 键派发（与 context_bay_exporter 兼容一致），
+    # 历史 CLI 版本用 `Task` 工具名 + `mode` 键派发，
     # 严格匹配 `Agent`+`subagent_type` 会让这类检查点重放全部失败。
     config, cwd, checkpoint_at = _source(tmp_path)
     transcript = _origin_transcript_path(config, cwd)
@@ -221,11 +225,7 @@ def test_seed_accepts_task_tool_name_and_mode_key(tmp_path):
         {"type": "tool_use", "name": "Task", "input": {"mode": "developer"}},
     ]
     transcript.write_text("".join(json.dumps(row) + "\n" for row in rows))
-    fork_config, error, fork_cwd = _fork_before_agent(
-        tmp_path, config, cwd, checkpoint_at, "developer"
-    )
-    assert error == ""
-    target = fork_config / "projects" / _project_key(str(fork_cwd)) / "fork-uuid.jsonl"
+    target = _fork_before_agent(tmp_path, config, cwd, checkpoint_at, "developer")
     assert len(target.read_text().splitlines()) == 1
 
 
@@ -235,11 +235,7 @@ def test_seed_skips_trailing_partial_line(tmp_path):
     transcript = _origin_transcript_path(config, cwd)
     with transcript.open("a") as f:
         f.write('{"type": "user", "sessionId": "origin-uuid", "cwd": "trunc')
-    fork_config, error, fork_cwd = _fork_with_history(
-        tmp_path, config, cwd, _checkpoint_slightly_ahead(), "main"
-    )
-    assert error == ""
-    target = fork_config / "projects" / _project_key(str(fork_cwd)) / "fork-uuid.jsonl"
+    target = _fork_with_history(tmp_path, config, cwd, _checkpoint_slightly_ahead(), "main")
     assert len(target.read_text().splitlines()) == 3
 
 
@@ -253,11 +249,7 @@ def test_seed_skips_interior_blank_lines(tmp_path):
         + "\n"
         + "".join(json.dumps(row) + "\n" for row in rows[1:]),
     )
-    fork_config, error, fork_cwd = _fork_with_history(
-        tmp_path, config, cwd, _checkpoint_slightly_ahead(), "main"
-    )
-    assert error == ""
-    target = fork_config / "projects" / _project_key(str(fork_cwd)) / "fork-uuid.jsonl"
+    target = _fork_with_history(tmp_path, config, cwd, _checkpoint_slightly_ahead(), "main")
     out_rows = [line for line in target.read_text().split("\n") if line.strip()]
     assert len(out_rows) == 3
 
@@ -272,11 +264,7 @@ def test_seed_preserves_line_separator_chars_in_json_string(tmp_path):
     transcript.write_text(
         "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows),
     )
-    fork_config, error, fork_cwd = _fork_with_history(
-        tmp_path, config, cwd, _checkpoint_slightly_ahead(), "main"
-    )
-    assert error == ""
-    target = fork_config / "projects" / _project_key(str(fork_cwd)) / "fork-uuid.jsonl"
+    target = _fork_with_history(tmp_path, config, cwd, _checkpoint_slightly_ahead(), "main")
     out_rows = [json.loads(line) for line in target.read_text().split("\n") if line.strip()]
     assert len(out_rows) == 3
     assert out_rows[2]["message"]["content"] == "past\u2028result\u2029end"

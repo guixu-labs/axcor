@@ -29,6 +29,8 @@ logger = logging.getLogger(__name__)
 
 
 class HookConfigGenerator:
+    """生成、合并及检查 Claude CLI 工作区的 HTTP Hook 设置。"""
+
     def __init__(self, port: int = 18765, host: str = "localhost") -> None:
         self.host = host
         self.base_url = f"http://{host}:{port}"

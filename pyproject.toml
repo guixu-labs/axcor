@@ -149,9 +149,9 @@ allow_indirect_imports = true
 
 [[tool.importlinter.contracts]]
 id = "transcript-neutrality"
-name = "Transcript layer must not import any workflow_controller package"
+name = "Transcript value types must be independent of runtime and host code"
 type = "forbidden"
-source_modules = ["workflow_controller.transcript"]
+source_modules = ["workflow_controller.driver.transcript.types"]
 forbidden_modules = [
     "workflow_controller.__main__",
     "workflow_controller.api",

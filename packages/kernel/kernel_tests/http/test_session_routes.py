@@ -25,16 +25,16 @@ import pytest
 from fastapi import FastAPI, HTTPException
 from httpx import ASGITransport, AsyncClient
 
-import workflow_controller.api.session_api as session_api_module
 from workflow_controller.api.event_api import EventAPI
 from workflow_controller.api.http.routes import sessions_routes
 from workflow_controller.api.http.routes.sessions_routes import cancel_handoff_session
 from workflow_controller.api.session_api import SessionAPI, WorkflowSessionOperationError
 from workflow_controller.config.settings import AppConfig, SessionConfig
+from workflow_controller.driver import models
+from workflow_controller.driver.claude.sources import claude_project_key
 from workflow_controller.session.manager import SessionPool
 from workflow_controller.session.session import SessionState
 from workflow_controller.store.event_router import EventStoreRouter
-from workflow_controller.transcript.sources import claude_project_key
 
 
 async def _transcript_response(orch, session_id):
@@ -390,8 +390,8 @@ async def test_send_restores_evicted_session_before_inject_and_resume() -> None:
 
 async def test_providers_prefers_configured_model(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
-        session_api_module,
-        "list_opencode_providers",
+        models,
+        "list_providers",
         lambda: ([{"provider": "p", "models": ["m"]}], "p/default"),
     )
     orch = SimpleNamespace(config=SimpleNamespace(model="p/custom"))
@@ -405,8 +405,8 @@ async def test_providers_falls_back_to_first_default_model(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(
-        session_api_module,
-        "list_opencode_providers",
+        models,
+        "list_providers",
         lambda: ([{"provider": "p", "models": ["m"]}], "p/default"),
     )
     orch = SimpleNamespace(config=SimpleNamespace(model=""))

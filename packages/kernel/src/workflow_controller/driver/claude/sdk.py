@@ -26,11 +26,11 @@ import signal
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, override
 
-from workflow_controller.core._subagent import summarize_subagent_transcript
 from workflow_controller.core.auth_rotator.signal import LimitMatch, LimitSignal, Scope
 from workflow_controller.driver.claude._content import extract_user_message_blocks
 from workflow_controller.driver.claude._permission import effective_permission_mode
 from workflow_controller.driver.claude.events import tool_pair_events
+from workflow_controller.driver.claude.hooks import normalize_subagent_stop
 from workflow_controller.driver.claude.lineage import ClaudeSubagentLineage
 from workflow_controller.driver.cli_base import CLIDriverBase, QueryOptions, error_end_events
 
@@ -91,6 +91,7 @@ def _make_transport(prompt: str, options: Any) -> Any:
 class ClaudeSDKDriver(CLIDriverBase):
     """Runs Claude via the claude-agent-sdk library (in-process, no subprocess)."""
 
+    driver_id = "claude_sdk"
     evaluation_default_model = "claude-sonnet-4-6"
     continues_turn_on_stop_block = True
 
@@ -542,18 +543,14 @@ async def _sdk_subagent_stop_cb(
     input_data: dict[str, Any], tool_use_id: str | None, context: object, *, hooks: DriverHooks
 ) -> dict[str, Any]:
     if hooks.on_subagent_stop is not None:
-        # Boundary normalization: summarize the cc transcript path into
-        # the {content, total_tokens} format.
-        total_tokens, content = summarize_subagent_transcript(
-            input_data.get("agent_transcript_path", ""),
-        )
+        normalized = await normalize_subagent_stop(input_data)
         await hooks.on_subagent_stop(
             hooks.session_id,
             {
-                "agent_id": input_data.get("agent_id", ""),
-                "agent_type": input_data.get("agent_type", ""),
-                "content": content,
-                "total_tokens": total_tokens,
+                "agent_id": normalized.get("agent_id", ""),
+                "agent_type": normalized.get("agent_type", ""),
+                "content": normalized["content"],
+                "total_tokens": normalized["total_tokens"],
             },
         )
     return {}

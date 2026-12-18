@@ -16,7 +16,7 @@
 
 编排四步：
   1. ``db_reader.read_timeline()`` — 读 cannbot db 构建统一时间线。
-  2. ``l2_transcriber.transcribe()`` — 转写主 agent Turn/ToolCall → opencode.db。
+  2. ``build_history()`` — 整理主会话归档，由目标驱动写入原生历史。
   3. ``file_state_rebuilder.replay()`` — 重放 write/edit/bash + 重建项目 .git 历史
      + 快照仓 commit（每 task 边界一个）。
   4. ``checkpoint_deriver.derive()`` — 从 task 边界推导检查点列表。
@@ -58,21 +58,22 @@ from workflow_controller.plugins.agent_traceback.session_reconstructor.file_stat
     FileStateRebuilder,
 )
 from workflow_controller.plugins.agent_traceback.session_reconstructor.l2_transcriber import (
-    L2Transcriber,
+    build_history,
 )
 from workflow_controller.session.events import Event, EventType
 
 if TYPE_CHECKING:
+    from workflow_controller.plugin.session_history import (
+        ArchiveToolAdapter,
+        HistoryWriter,
+        SessionWriteResult,
+    )
     from workflow_controller.plugins.agent_traceback.plugin import AgentTracebackPlugin
 
 logger = logging.getLogger(__name__)
 
 # 同一 target_cwd 的导入互斥：已在跑时直接报错（不排队），防并发写坏产物
 _import_locks: dict[str, asyncio.Lock] = {}
-
-# 可导入的 session db framework。claude-code-proxy 的工具名/时间戳方言经
-# db_reader 归一化后与 opencode 同构，重建链路零分叉。
-_SUPPORTED_FRAMEWORKS: frozenset[str] = frozenset({"opencode", "claude-code-proxy"})
 
 
 class ReconstructOrchestrator:
@@ -81,6 +82,9 @@ class ReconstructOrchestrator:
     def __init__(self, plugin: AgentTracebackPlugin) -> None:
         self._plugin = plugin
         self._services = plugin._services
+        if self._services.archive_tools is None:
+            raise RuntimeError("Archive tools are not available")
+        self._archive_tools = self._services.archive_tools
 
     @staticmethod
     def _read_project_yaml(target_cwd: Path) -> dict[str, Any] | None:
@@ -104,8 +108,8 @@ class ReconstructOrchestrator:
             )
             return None
 
-    @staticmethod
     def _read_source(
+        self,
         db_path: Path,
         log: _ImportLogger,
     ) -> _ReconstructSource | dict[str, Any]:
@@ -114,16 +118,17 @@ class ReconstructOrchestrator:
         失败时返回失败 dict（且已写出终态 ``phase=failed`` 日志行）。
         """
         log.write("phase=db_read")
-        with CannbotDbReader(Path(db_path)) as reader:
+        supported = self._archive_tools.supported_frameworks
+        with CannbotDbReader(Path(db_path), archive_tools=self._archive_tools) as reader:
             if not reader.validate():
                 error = f"not a cannbot session db (missing required tables): {db_path}"
                 log.finish(f"phase=failed error={error}")
                 return _import_failure(error)
             session_meta = reader.read_session()
-            if session_meta.framework not in _SUPPORTED_FRAMEWORKS:
+            if session_meta.framework not in supported:
                 error = (
                     f"unsupported framework: {session_meta.framework} "
-                    f"(supported: {', '.join(sorted(_SUPPORTED_FRAMEWORKS))})"
+                    f"(supported: {', '.join(sorted(supported))})"
                 )
                 log.finish(f"phase=failed error={error}")
                 return _import_failure(error)
@@ -131,7 +136,7 @@ class ReconstructOrchestrator:
             bridges = reader.read_bridges()
         # cpx 导出的 Session.directory 常为空：从文件工具的目标路径推断
         # 项目根，否则文件重放拿不到可重写的 origin、路径前缀替换失效
-        origin_cwd = session_meta.origin_cwd or _infer_origin_cwd(timeline)
+        origin_cwd = session_meta.origin_cwd or _infer_origin_cwd(timeline, self._archive_tools)
         native_session_id = session_meta.native_session_id
         if not native_session_id:
             error = "db has no native_session_id (Session.taskId is empty)"
@@ -142,7 +147,7 @@ class ReconstructOrchestrator:
     @staticmethod
     def _derive_checkpoints(
         source: _ReconstructSource,
-        transcribe_result: Any,
+        transcribe_result: SessionWriteResult,
         file_states: list[Any],
         log: _ImportLogger,
     ) -> list[Any]:
@@ -213,17 +218,27 @@ class ReconstructOrchestrator:
         """
         target_cwd = Path(target_cwd).expanduser().resolve()
         target_cwd.mkdir(parents=True, exist_ok=True)
-        dir_flags = _capture_dir_flags(target_cwd)
         log = _ImportLogger(log_path)
         try:
             source = self._read_source(db_path, log)
             if isinstance(source, dict):
                 return source
-            transcribe_result = await self._run_transcribe(source, target_cwd, log)
+            driver = self._services.history_writer()
+            git_existed = (target_cwd / ".git").exists()
+            config_existed = driver.project_config_exists(target_cwd)
+            transcribe_result = await self._run_transcribe(driver, source, target_cwd, log)
             file_states = await self._run_replay(source, target_cwd, log)
             checkpoints = self._derive_checkpoints(source, transcribe_result, file_states, log)
             session = await self._register_session(
-                source, target_cwd, db_path, checkpoints, dir_flags, log
+                source,
+                target_cwd,
+                db_path,
+                checkpoints,
+                log,
+                driver_id=driver.driver_id,
+                env_overrides=transcribe_result.env_overrides,
+                created_git_dir=not git_existed and (target_cwd / ".git").exists(),
+                created_config_dir=not config_existed and driver.project_config_exists(target_cwd),
             )
             return await self._finalize_import(
                 session, source, db_path, target_cwd, checkpoints, transcribe_result, log
@@ -237,37 +252,28 @@ class ReconstructOrchestrator:
 
     async def _run_transcribe(
         self,
+        driver: HistoryWriter,
         source: _ReconstructSource,
         target_cwd: Path,
         log: _ImportLogger,
-    ) -> Any:
-        """对话态重建（phase=transcribe）：Turn/ToolCall → opencode.db。"""
+    ) -> SessionWriteResult:
+        """转换外部归档后，委托目标驱动在工作区写入可续接历史。"""
         log.write("phase=transcribe")
-        source_opencode_db = self._resolve_source_opencode_db()
-        try:
-            src_mb = source_opencode_db.stat().st_size / (1024 * 1024)
-        except OSError:
-            src_mb = -1
-        # size 仅作记录
-        log.write(
-            f"transcribe: source_opencode_db={source_opencode_db} "
-            f"size_mb={src_mb:.0f} (schema-only init)"
-        )
-        transcriber = L2Transcriber(
-            target_cwd=target_cwd,
-            origin_cwd=source.origin_cwd,
-            source_opencode_db=source_opencode_db,
-        )
-        # 同步 sqlite I/O，丢线程池避免阻塞事件循环
+        configured = self._reconstruct_cfg("source_opencode_db", "")
         t0 = time.monotonic()
-        transcribe_result = await asyncio.get_running_loop().run_in_executor(
-            None,
-            transcriber.transcribe,
-            source.timeline,
-            source.session_meta,
-            source.native_session_id,
-            source.bridges,
-        )
+
+        def write_history() -> SessionWriteResult:
+            """归档解析与原生存储写入都在工作线程运行。"""
+            history = build_history(
+                source.timeline, source.session_meta, source.origin_cwd, source.bridges
+            )
+            return driver.write_session(
+                history,
+                target_cwd=target_cwd,
+                source_db=Path(configured) if configured else None,
+            )
+
+        transcribe_result = await asyncio.to_thread(write_history)
         log.write(
             f"transcribe: done messages={transcribe_result.message_count} "
             f"parts={transcribe_result.part_count} dur={time.monotonic() - t0:.1f}s"
@@ -295,6 +301,7 @@ class ReconstructOrchestrator:
         raw_max_replay = self._reconstruct_cfg("max_replay_tool_calls", 0)
         max_replay = int(raw_max_replay) if raw_max_replay else 0
         rebuilder = FileStateRebuilder(
+            archive_tools=self._archive_tools,
             target_cwd=target_cwd,
             origin_cwd=source.origin_cwd,
             ignore_patterns=ignore_patterns,
@@ -317,27 +324,32 @@ class ReconstructOrchestrator:
         target_cwd: Path,
         db_path: Path,
         checkpoints: list[Any],
-        dir_flags: tuple[bool, bool],
         log: _ImportLogger,
+        *,
+        driver_id: str,
+        env_overrides: dict[str, str],
+        created_git_dir: bool,
+        created_config_dir: bool,
     ) -> Any:
         """注册 Workflow Controller session（phase=register）。"""
         log.write("phase=register")
         config = self._build_session_config(
+            driver_id=driver_id,
             session_meta=source.session_meta,
             target_cwd=target_cwd,
             native_session_id=source.native_session_id,
             checkpoints=checkpoints,
+            env_overrides=env_overrides,
         )
         # create 持久化到 events.db，重启恢复可读回
         session = await self._services.create_session(config)
-        # 设 native_session_id 供 TracebackRunner 查 opencode.db
+        session.driver_id = config.runtime
         session.native_session_id = source.native_session_id
         # 标记为「已跑完」态
         session.loop_status = "yes"
         # 溯源 metadata
-        git_existed_before, opencode_existed_before = dir_flags
         session.plugin_metadata["agent_traceback"] = _birth_traceback_metadata(
-            db_path, source, target_cwd, checkpoints, git_existed_before, opencode_existed_before
+            db_path, source, target_cwd, checkpoints, created_git_dir, created_config_dir
         )
         # create_session 在设置 native_session_id / loop_status / plugin_metadata 前
         # 就写了 sessions 行——此处重新持久化，让 birth_traceback 落库，否则重启后
@@ -356,7 +368,7 @@ class ReconstructOrchestrator:
         db_path: Path,
         target_cwd: Path,
         checkpoints: list[Any],
-        transcribe_result: Any,
+        transcribe_result: SessionWriteResult,
         log: _ImportLogger,
     ) -> dict[str, Any]:
         """替换临时 session_id 写检查点 + 合成历史事件 + 成功收尾。"""
@@ -440,33 +452,24 @@ class ReconstructOrchestrator:
             await self._services.store_events(events)
             _log_synthesized(events, session_id, main_turn_count)
 
-    def _resolve_source_opencode_db(self) -> Path:
-        """从插件配置或宿主默认解析 source opencode.db（schema 模板）。"""
-        from workflow_controller.transcript.opencode_store import opencode_db_path
-
-        configured = self._reconstruct_cfg("source_opencode_db", "")
-        if configured:
-            return Path(configured).expanduser().resolve()
-        return opencode_db_path()
-
     def _build_session_config(
         self,
         *,
         session_meta: Any,
         target_cwd: Path,
         native_session_id: str,
+        driver_id: str,
+        env_overrides: dict[str, str],
         checkpoints: list[Any] | None = None,
     ) -> SessionConfig:
         """构造 SessionConfig。
 
-        - ``role`` = ``worker``，``runtime`` = ``opencode``
-        - ``env_overrides`` 设 XDG_DATA_HOME 让 worker 子进程的 opencode.db
-          指向重建路径
+        - ``role`` = ``worker``，按实际写入驱动绑定运行时
+        - ``env_overrides`` 沿用驱动返回的隔离环境
         - ``system_prompt`` / ``stages`` 从 target_cwd/workflow-controller.yaml 读
         - ``loop``：yaml 有则用（用户显式覆盖优先），否则从 checkpoints 推导
           ``max_iterations``（原始 session 实际总轮数），确保非 None
         """
-        env_overrides = {"XDG_DATA_HOME": str(target_cwd / ".workflow-controller")}
         system_prompt = ""
         stages: list[dict[str, Any]] = []
         initial_prompt = session_meta.initial_prompt or ""
@@ -491,7 +494,7 @@ class ReconstructOrchestrator:
             name=f"reconstructed-{native_session_id[:8]}",
             role="worker",
             cwd=str(target_cwd),
-            runtime="opencode",
+            runtime=driver_id,
             initial_prompt=initial_prompt,
             model=session_meta.model or None,
             env_overrides=env_overrides,
@@ -518,7 +521,7 @@ class ReconstructOrchestrator:
         return str(v) if v is not None else default
 
 
-def _infer_origin_cwd(timeline: list[TimelineEntry]) -> str:
+def _infer_origin_cwd(timeline: list[TimelineEntry], archive_tools: ArchiveToolAdapter) -> str:
     """从时间线推断录制时的项目根（``Session.directory`` 为空时的回退）。
 
     取全部 write/edit/multi_edit 绝对目标路径父目录的最长公共目录——
@@ -540,7 +543,7 @@ def _infer_origin_cwd(timeline: list[TimelineEntry]) -> str:
             continue
         if not isinstance(args, dict):
             continue
-        fp = str(args.get("filePath") or args.get("file_path") or "")
+        fp = archive_tools.file_path(args)
         if fp.startswith("/"):
             dirs.append(str(Path(fp).parent))
     if not dirs:
@@ -662,16 +665,6 @@ class _ImportLogger:
         self.finalized = True
 
 
-def _capture_dir_flags(target_cwd: Path) -> tuple[bool, bool]:
-    """记录重建前 ``.git`` / ``.opencode`` 是否已存在。
-
-    用于 birth_traceback 的 created_git_dir / created_opencode_dir 标记
-    （删除时据此判定目录是否由重建产生 → 是否可清）。target_cwd 约定为
-    空目录；若用户塞了已有 .git，重建不应声称「我建的」。
-    """
-    return (target_cwd / ".git").exists(), (target_cwd / ".opencode").exists()
-
-
 def _import_failure(error: str) -> dict[str, Any]:
     """导入失败时返回给调用方的统一结构。"""
     return {"ok": False, "session_id": "", "checkpoints": [], "error": error}
@@ -682,7 +675,7 @@ def _import_success(
     native_session_id: str,
     checkpoints: list[Any],
     target_cwd: Path,
-    transcribe_result: Any,
+    transcribe_result: SessionWriteResult,
 ) -> dict[str, Any]:
     """导入成功时返回给调用方的结构（含检查点摘要列表）。"""
     return {
@@ -701,7 +694,7 @@ def _import_success(
             for cp in checkpoints
         ],
         "fork_cwd": str(target_cwd),
-        "opencode_db_path": str(transcribe_result.opencode_db_path),
+        "opencode_db_path": str(transcribe_result.database_path),
         "error": "",
     }
 
@@ -711,8 +704,8 @@ def _birth_traceback_metadata(
     source: _ReconstructSource,
     target_cwd: Path,
     checkpoints: list[Any],
-    git_existed_before: bool,
-    opencode_existed_before: bool,
+    created_git_dir: bool,
+    created_config_dir: bool,
 ) -> dict[str, Any]:
     """birth_traceback 溯源 metadata（含 .git/.opencode 是否由本次重建产生）。"""
     return {
@@ -725,10 +718,8 @@ def _birth_traceback_metadata(
             "checkpoints": len(checkpoints),
             # .git 是否由本次重建产生。删除清理时据此判定 .git 是否可清——
             # 旧 session 无此字段 → 保守不清（target_cwd 默认不整体 rmtree）。
-            "created_git_dir": ((target_cwd / ".git").exists() and not git_existed_before),
-            "created_opencode_dir": (
-                (target_cwd / ".opencode").exists() and not opencode_existed_before
-            ),
+            "created_git_dir": created_git_dir,
+            "created_opencode_dir": created_config_dir,
         },
     }
 

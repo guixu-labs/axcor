@@ -46,7 +46,6 @@ REGISTERED_TOP_LEVEL_PACKAGES = frozenset(
         "session",
         "store",
         "support",
-        "transcript",
         "watchdog",
     }
 )

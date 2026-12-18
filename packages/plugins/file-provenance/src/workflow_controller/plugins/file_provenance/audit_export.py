@@ -109,6 +109,14 @@ def build_audit_evidence(
         if quality != "observed":
             warnings.append(f"capture {capture_id} quality={quality}")
 
+    if any(event.event_type == EventType.SUBAGENT_START for event in events) and not any(
+        event.event_type == EventType.TOOL_USE and event.data.get("parent_tool_use_id")
+        for event in events
+    ):
+        coverage_warnings = (
+            *coverage_warnings,
+            "Sub-agent tool details may be unavailable. Recorded file changes remain included.",
+        )
     records, linked, has_user = _session_records(events, indexes, warnings)
 
     initial_prompt = session.get("initial_prompt")
@@ -273,7 +281,7 @@ def _tool_call(event: Any, tool_id: str, capture_id: str | None, result: Any) ->
         "name": event.data.get("name") or "",
         "input": event.data.get("input") or {},
         "result": result.data.get("content") if result else None,
-        "is_error": bool(result.data.get("is_error")) if result else None,
+        "is_error": result.data.get("is_error") if result else None,
         "timestamp": event.timestamp.isoformat(),
         "capture_id": capture_id,
     }
@@ -355,12 +363,7 @@ def _bundle(
     coverage_warnings: tuple[str, ...],
     warnings: list[str],
 ) -> dict[str, Any]:
-    runtime = str(session.get("runtime") or "")
     runtime_warnings = list(coverage_warnings)
-    if runtime.startswith("claude"):
-        runtime_warnings.append(
-            "Claude sub-agent read-only tool details may be unavailable; mutating captures remain included."
-        )
     return {
         "format": "sift-records",
         "version": 2,

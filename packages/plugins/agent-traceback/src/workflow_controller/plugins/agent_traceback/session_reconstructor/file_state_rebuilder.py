@@ -50,7 +50,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from workflow_controller.plugins.agent_traceback.session_reconstructor.db_reader import (
     TimelineEntry,
@@ -64,6 +64,9 @@ from workflow_controller.plugins.agent_traceback.snapshot_engine import (
     build_snapshot_commit_message,
     mirror_inner_git,
 )
+
+if TYPE_CHECKING:
+    from workflow_controller.plugin.session_history import ArchiveToolAdapter
 
 logger = logging.getLogger(__name__)
 
@@ -118,7 +121,10 @@ class FileStateRebuilder:
         snapshot_git_state: bool = True,
         snapshot_git_state_max_mb: int = 200,
         max_replay_tool_calls: int | None = None,
+        *,
+        archive_tools: ArchiveToolAdapter,
     ) -> None:
+        self._archive_tools = archive_tools
         self.target_cwd = Path(target_cwd).expanduser().resolve()
         self.origin_cwd = origin_cwd
         self.ignore_patterns = list(
@@ -162,14 +168,6 @@ class FileStateRebuilder:
             return obj if isinstance(obj, dict) else {"_raw": obj}
         except (json.JSONDecodeError, TypeError):
             return {}
-
-    @staticmethod
-    def _arg(args: dict[str, Any], *keys: str) -> Any:
-        """按优先级取首个非空参数键（opencode camelCase 优先，兼容 Claude Code snake_case）。"""
-        for k in keys:
-            if args.get(k) is not None:
-                return args[k]
-        return None
 
     # ── 重放原语 ─────────────────────────────────────────────────────
 
@@ -237,11 +235,8 @@ class FileStateRebuilder:
         if tool_name == "write":
             self._apply_write(tc)
             return "ok"
-        if tool_name == "edit":
-            self._apply_edit(tc)
-            return "ok"
-        if tool_name == "multi_edit":
-            self._apply_multi_edit(tc)
+        if tool_name in ("edit", "multi_edit"):
+            self._apply_edit(tool_name, tc)
             return "ok"
         if tool_name == "bash":
             return self._apply_bash(tc)
@@ -302,9 +297,9 @@ class FileStateRebuilder:
             )
 
     def _apply_write(self, tc: dict[str, Any]) -> None:
-        """逐字节回放 write：解析 filePath + content，path-rewrite，写盘。"""
+        """读取原始文件路径，映射到目标工作区后写入内容。"""
         args = self._parse_args(tc)
-        fp = str(self._arg(args, "filePath", "file_path") or "")
+        fp = self._archive_tools.file_path(args)
         content = str(args.get("content") or "")
         if not fp:
             return
@@ -315,84 +310,34 @@ class FileStateRebuilder:
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(content.encode("utf-8"))
 
-    def _apply_edit(self, tc: dict[str, Any]) -> None:
-        """逐字节回放 edit：filePath + oldString/newString 字符串替换。
-
-        oldString 须精确匹配；不匹配则 best-effort 跳过。
-        """
+    def _apply_edit(self, tool: str, tc: dict[str, Any]) -> None:
+        """在目标工作区内读取文件，按驱动给出的替换结果写回。"""
         args = self._parse_args(tc)
-        fp = str(self._arg(args, "filePath", "file_path") or "")
-        old_s = str(self._arg(args, "oldString", "old_string") or "")
-        new_s = str(self._arg(args, "newString", "new_string") or "")
-        if not fp or not old_s:
-            return
-        dest = self._rewrite_path(fp)
-        if dest is None:
-            logger.warning("replay: edit target escapes target_cwd — skipped: %s", fp)
-            return
-        if not dest.is_file():
-            logger.warning("replay: edit target not exists: %s — skipped", dest)
-            return
-        try:
-            content = dest.read_bytes().decode("utf-8", errors="replace")
-        except OSError:
-            logger.warning("replay: edit target unreadable: %s — skipped", dest)
-            return
-        # 精确匹配替换（支持多次出现 → 全替换，对齐 opencode Edit 的 replaceAll 语义）
-        if old_s not in content:
-            logger.warning(
-                "replay: edit oldString not matched in %s — skipped (file state may be partial)",
-                dest,
-            )
-            return
-        new_content = content.replace(old_s, new_s)
-        dest.write_bytes(new_content.encode("utf-8"))
-
-    def _apply_multi_edit(self, tc: dict[str, Any]) -> None:
-        """逐字节回放 multi_edit：同一文件按序应用多组精确替换。
-
-        归一化自 Claude Code 的 MultiEdit
-        （``edits: [{old_string, new_string, replace_all}]``）。
-        任一条不匹配 best-effort 跳过该条，其余条继续。
-        """
-        args = self._parse_args(tc)
-        fp = str(self._arg(args, "filePath", "file_path") or "")
+        fp = self._archive_tools.file_path(args)
         if not fp:
             return
         dest = self._rewrite_path(fp)
         if dest is None:
-            logger.warning("replay: multi_edit target escapes target_cwd — skipped: %s", fp)
+            logger.warning("replay: %s target escapes target_cwd — skipped: %s", tool, fp)
             return
         if not dest.is_file():
-            logger.warning("replay: multi_edit target not exists: %s — skipped", dest)
+            logger.warning("replay: %s target not exists: %s — skipped", tool, dest)
             return
         try:
             content = dest.read_bytes().decode("utf-8", errors="replace")
         except OSError:
-            logger.warning("replay: multi_edit target unreadable: %s — skipped", dest)
+            logger.warning("replay: %s target unreadable: %s — skipped", tool, dest)
             return
-        for i, e in enumerate(args.get("edits") or []):
-            if not isinstance(e, dict):
-                continue
-            old_s = str(self._arg(e, "oldString", "old_string") or "")
-            new_s = str(self._arg(e, "newString", "new_string") or "")
-            if not old_s:
-                continue
-            if old_s not in content:
-                logger.warning(
-                    "replay: multi_edit edit #%d old not matched in %s — "
-                    "skipped (file state may be partial)",
-                    i,
-                    dest,
-                )
-                continue
-            # Claude MultiEdit 的 replace_all 默认 false（仅首处），
-            # 不可沿用 _apply_edit 的恒全替换（那是 opencode Edit 语义）
-            if self._arg(e, "replace_all", "replaceAll"):
-                content = content.replace(old_s, new_s)
-            else:
-                content = content.replace(old_s, new_s, 1)
-        dest.write_bytes(content.encode("utf-8"))
+        updated, missed = self._archive_tools.apply_edits(content, tool, args)
+        for index in missed:
+            logger.warning(
+                "replay: %s edit #%d not matched in %s — skipped (file state may be partial)",
+                tool,
+                index,
+                dest,
+            )
+        if updated != content:
+            dest.write_bytes(updated.encode("utf-8"))
 
     # ── 快照仓 commit ────────────────────────────────────────────────
 
@@ -751,7 +696,7 @@ class FileStateRebuilder:
         if tool_name == "bash":
             return str(args.get("command") or "")[:200]
         if tool_name in ("write", "edit", "multi_edit"):
-            return str(self._arg(args, "filePath", "file_path") or "")[:200]
+            return self._archive_tools.file_path(args)[:200]
         if tool_name == "task":
             sub = _extract_subagent_type_from_args(tc)
             return f"task({sub})" if sub else "task"
@@ -761,7 +706,7 @@ class FileStateRebuilder:
         """绝对路径 prefix 匹配：origin_cwd → target_cwd/rel；相对路径相对 target_cwd 解析。
 
         返回值恒在 target_cwd 内；解析后越界（非 origin 绝对路径、`..`）返回 None，
-        调用方跳过——argsJson 的 filePath 属外部数据，重放不得写到 target_cwd 之外。
+        调用方跳过——归档文件路径属外部数据，重放不得写到 target_cwd 之外。
         """
         if not p:
             return self.target_cwd
@@ -780,7 +725,7 @@ class FileStateRebuilder:
     def _rewrite_command_paths(self, command: str) -> str:
         """重写 bash 命令文本里的绝对路径（path-prefix-aware）。"""
         # origin_cwd 为空时跳过：空串正则会零宽匹配每个位置，把 target 路径
-        # 插进命令里几乎所有非词边界处（l2_transcriber 的文本重写同此守卫）
+        # 插进命令里几乎所有非词边界处（Driver 的文本重写也要求源路径非空）
         if not command or not self.origin_cwd or self.origin_cwd == str(self.target_cwd):
             return command
         pattern = re.escape(self.origin_cwd) + r"(?![a-zA-Z0-9_.-])"

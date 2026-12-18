@@ -50,9 +50,13 @@ class SessionPool:
             "loop_status": session.loop_status,
             "stop_reason": session.stop_reason,
             "loop_hold": session.loop_hold,
-            # config_json 附带运行时长记账（非 SessionConfig 字段，恢复时读出）
+            # 运行时绑定和时长随配置存取，用户请求的 runtime 保持独立。
             "config_json": json.dumps(
-                {**session.config.model_dump(), "active_seconds": session.active_seconds},
+                {
+                    **session.config.model_dump(),
+                    "active_seconds": session.active_seconds,
+                    "driver_id": session.driver_id,
+                },
                 default=str,
             ),
             "native_session_id": session.native_session_id,
@@ -345,15 +349,19 @@ def _ghost_session_from_entry(
 ) -> Session:
     """entry dict → ghost Session（config 解析、终态保留与字段回填）。"""
     from workflow_controller.config.settings import SessionConfig
+    from workflow_controller.driver.factory import canonical_driver_id
 
     # events.db 存的是 config_json (str)，sessions.json 存的是 config (dict)
     cfg_raw = entry.get("config_json") or entry.get("config")
     if isinstance(cfg_raw, str):
         cfg_raw = json.loads(cfg_raw)
-    # 运行时长记账随 config_json 存取（非 SessionConfig 字段）
-    active_seconds = 0.0
-    if isinstance(cfg_raw, dict):
-        active_seconds = float(cfg_raw.pop("active_seconds", 0) or 0)
+    if not isinstance(cfg_raw, dict):
+        raise ValueError("Invalid session configuration")
+    cfg_raw = cfg_raw.copy()
+    active_seconds = float(cfg_raw.pop("active_seconds", 0) or 0)
+    driver_id = cfg_raw.pop("driver_id", None)
+    if driver_id is not None and (not isinstance(driver_id, str) or not driver_id):
+        raise ValueError("Invalid session driver_id")
     config = SessionConfig(**cfg_raw)
     session = Session(
         session_id=entry["id"],
@@ -374,6 +382,7 @@ def _ghost_session_from_entry(
     else:
         session.state = SessionState.IDLE
     _apply_entry_fields(session, entry, active_seconds)
+    session.driver_id = canonical_driver_id(driver_id) if driver_id else session.bound_driver_id
     return session
 
 

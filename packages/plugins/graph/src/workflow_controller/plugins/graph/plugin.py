@@ -408,6 +408,7 @@ class GraphPlugin(Plugin):
             _publish_workflow_status(work_dir, workflow_source or yaml_path, user_prompt_path)
         state = _build_graph_state(graph_id, program, initial_payload)
         return GraphDriver(
+            agent_setup=ctx.services.agent_setup_command,
             graph_id=graph_id,
             program=program,
             state=state,

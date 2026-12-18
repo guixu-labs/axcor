@@ -293,7 +293,9 @@ class ConfigAPI:
     @property
     def claude_scan_user_homes(self) -> bool:
         """Claude 会话定位是否扫描其他用户主目录。"""
-        return bool(self._orch.config.claude_scan_user_homes)
+        from workflow_controller.driver.transcript import scan_user_homes_enabled
+
+        return scan_user_homes_enabled(self._orch.config)
 
     @property
     def _recent_dirs_path(self) -> Path:

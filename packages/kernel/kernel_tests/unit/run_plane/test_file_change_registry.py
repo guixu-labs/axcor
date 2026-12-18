@@ -21,7 +21,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from workflow_controller.core.file_changes import FileChangeRegistry
+from workflow_controller.core.file_changes import FileChangeRegistry, is_mutating_tool, path_hints
 from workflow_controller.event.event_bus import EventBus
 from workflow_controller.event.type_registry import EventTypeRegistry
 from workflow_controller.plugin.file_changes import (
@@ -269,3 +269,15 @@ async def test_cancelled_after_waits_for_capture_cleanup(tmp_path):
     with pytest.raises(asyncio.CancelledError):
         await task
     assert completed.is_set()
+
+
+def test_file_change_tool_names_and_path_hints(tmp_path):
+    """兼容已有工具别名，并同时保留项目相对路径和绝对路径。"""
+    assert all(is_mutating_tool(name) for name in ("Write", "multi_edit", "apply-patch", "BASH"))
+    assert not is_mutating_tool("Read")
+    args = {"file_path": "main.py", "path": str(tmp_path / "docs"), "notebook_path": "a.ipynb"}
+    assert path_hints(args, tmp_path) == (
+        tmp_path / "main.py",
+        tmp_path / "docs",
+        tmp_path / "a.ipynb",
+    )

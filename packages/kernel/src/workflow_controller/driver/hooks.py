@@ -15,11 +15,10 @@
 """Driver-agnostic hook contract.
 
 Each driver runtime exposes tool-use / stop interception differently:
-  - claude_cli  : tool/stop hooks POST to the HTTP hook server; subagent
-                  lifecycle callbacks come from the transcript poller.
+  - claude_cli  : tool, stop and subagent hooks POST to the HTTP hook server.
   - claude_sdk  : claude_agent_sdk's in-process Python hook callbacks
                   (ClaudeAgentOptions.hooks).
-  - opencode    : (future) its own mechanism.
+  - opencode    : MCP questions and per-process file change callbacks.
   - codex_cli   : command hook 回流 Stop / Subagent 事件。
 
 The orchestrator supplies a single ``DriverHooks`` bundle with callbacks keyed
@@ -33,7 +32,20 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+from workflow_controller.driver.claude import hooks as claude
+from workflow_controller.driver.claude.hook_config import HookConfigGenerator
+from workflow_controller.driver.codex.hooks import CodexHookConfigWriter
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+# HTTP 工具钩子和 SDK 回调共用相同的工具协议，控制层只消费解码结果。
+is_question_tool = claude.is_question_tool
+pre_tool_use_denial = claude.pre_tool_use_denial
+post_tool_summary = claude.post_tool_summary
+post_tool_result = claude.post_tool_result
 
 # (workflow_controller_session_id, data) -> CC hook output dict | None
 # PreToolUse data carries at least {"tool_name", "tool_input"}.
@@ -41,7 +53,7 @@ from typing import Any
 HookHandler = Callable[[str, dict[str, Any]], Awaitable[dict[str, Any] | None]]
 
 # (workflow_controller_session_id, data) -> None — notification only (no CC decision).
-# Subagent data carries {"agent_id", "agent_type"} (+ "agent_transcript_path"
+# Subagent data carries {"agent_id", "agent_type"} (+ "content" and "total_tokens"
 # on stop; + "messages" (incremental new blocks) on progress). Used to track
 # in-flight sub-agents, wake waiting sessions, and emit subagent events.
 SubagentHandler = Callable[[str, dict[str, Any]], Awaitable[None]]
@@ -102,12 +114,56 @@ class DriverHooks:
     on_subagent_progress: SubagentHandler | None = None
     on_subagent_stop: SubagentHandler | None = None
     subagent_progress_bridge: SubagentProgressBridge | None = None
-    # opencode only (cc has native AskUserQuestion). When set, the opencode
-    # driver starts a per-query in-process MCP gate server (see opencode.gate)
-    # so the worker can call the gate tool; None → no gate (graceful).
+    # Codex and OpenCode install the question tool when this callback is present.
     on_gate_question: GateQuestionHandler | None = None
     # Overlay seam (opencode-only; SDK/CLI get empty). See OverlaysGetter.
     get_overlays: OverlaysGetter | None = None
     auto_compaction: bool = False
     # 当前 runtime 的 hooks 配置已通过托管校验。
     runtime_hook_config_valid: Callable[[], bool] | None = None
+
+
+def run_command_hook(driver_id: str, event: str) -> int:
+    """把现有的 CLI 命令交给对应的原生 Hook 适配器。"""
+    if driver_id == "codex_cli":
+        from workflow_controller.driver.codex.hooks import run_codex_hook
+
+        return run_codex_hook(event)
+    raise ValueError(f"Unsupported command hook driver: {driver_id}")
+
+
+def managed_hook_validator(
+    driver_id: str | None,
+    current: Callable[[], tuple[Path, str, int] | None],
+) -> Callable[[], bool] | None:
+    """按已选驱动装配配置检查，每次查询重新确认服务、目录和磁盘配置。"""
+    if driver_id not in {"codex_cli", "claude_cli"}:
+        return None
+    initial = current()
+    if initial is None:
+        return None
+    if driver_id == "codex_cli":
+        CodexHookConfigWriter().prepare(initial[0])
+
+    def check() -> bool:
+        active = current()
+        if active is None:
+            return False
+        project, host, port = active
+        if driver_id == "codex_cli":
+            return CodexHookConfigWriter().is_managed(project)
+        return HookConfigGenerator(port=port, host=host).has_managed_hooks(project)
+
+    return check
+
+
+def block_stop(feedback: str) -> dict[str, str]:
+    """编码 CLI 与 SDK 共用的 Stop 拒绝响应。"""
+    return {"decision": "block", "reason": feedback}
+
+
+async def normalize_subagent_stop(driver_id: str | None, data: dict[str, Any]) -> dict[str, Any]:
+    """按绑定驱动解码子代理回调，兼容仅带原生路由 ID 的旧 HTTP 回调。"""
+    if driver_id in (None, "claude_cli", "claude_sdk") and "codex_input" not in data:
+        return await claude.normalize_subagent_stop(data)
+    return data

@@ -36,7 +36,7 @@ _REPLAY = "plugins/agent_traceback/traceback_runner.py"
 # 函数，而非 driver/factory.py 的 resolve_runtime 本体；扫描器按名字匹配、
 # 不区分被引用者，对本不变量是保守正确的。
 _ALLOWED = {
-    ("driver/factory.py", "create_driver"): 1,
+    ("driver/factory.py", "resolve_driver_id"): 1,
     ("api/session_api.py", "SessionAPI.effective_runtime"): 2,
     ("plugin/context.py", "PluginServices.resolve_runtime"): 2,
     ("plugin/registry.py", "_driver_factories"): 1,

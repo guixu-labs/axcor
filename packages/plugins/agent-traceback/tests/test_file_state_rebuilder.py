@@ -26,6 +26,7 @@ from pathlib import Path
 
 import pytest
 
+from workflow_controller.driver.transcript.archive import ArchiveTools
 from workflow_controller.plugins.agent_traceback.session_reconstructor.db_reader import (
     TimelineEntry,
 )
@@ -74,7 +75,7 @@ def _rebuilder_under(tmp_path: Path, **kw) -> tuple[Path, FileStateRebuilder]:
     """重放测试的固定开场：建 target 目录 + 按参数构造 rebuilder。"""
     target = tmp_path / "target"
     target.mkdir()
-    return target, FileStateRebuilder(target_cwd=target, **kw)
+    return target, FileStateRebuilder(target_cwd=target, archive_tools=ArchiveTools(), **kw)
 
 
 # ── 命令分类 ────────────────────────────────────────────────────────
@@ -417,14 +418,14 @@ class TestReplay:
 
     @staticmethod
     def test_edit_replays_exact_replace(tmp_path: Path):
-        """edit 重放：oldString 精确匹配后替换（§6.2）。"""
+        """单次 edit 替换全部精确匹配。"""
         target, rebuilder = _rebuilder_under(tmp_path, origin_cwd="/workspace/orig")
         tl = [
-            _make_write_entry(1, "/workspace/orig/f.txt", "foo bar baz"),
+            _make_write_entry(1, "/workspace/orig/f.txt", "foo bar baz bar"),
             _make_edit_entry(2, "/workspace/orig/f.txt", "bar", "BAR"),
         ]
         rebuilder.replay(tl)
-        assert (target / "f.txt").read_text() == "foo BAR baz"
+        assert (target / "f.txt").read_text() == "foo BAR baz BAR"
 
     @staticmethod
     def test_edit_oldstring_mismatch_skips(tmp_path: Path):
@@ -457,7 +458,7 @@ class TestReplay:
         assert (target / "f.txt").read_text() == "FOO bar BAZ"
 
     @staticmethod
-    def test_multi_edit_mismatch_edit_skips_rest_continue(tmp_path: Path):
+    def test_multi_edit_mismatch_edit_skips_rest_continue(tmp_path: Path, caplog):
         """multi_edit 单条不匹配 best-effort 跳过，其余条继续应用。"""
         target, rebuilder = _rebuilder_under(tmp_path, origin_cwd="/workspace/orig")
         tl = [
@@ -473,6 +474,7 @@ class TestReplay:
         ]
         rebuilder.replay(tl)
         assert (target / "f.txt").read_text() == "aaa BBB"
+        assert "edit #0 not matched" in caplog.text
 
     @staticmethod
     def test_multi_edit_default_replaces_first_only(tmp_path: Path):
@@ -492,7 +494,8 @@ class TestReplay:
         assert (target / "f.txt").read_text() == "FOO foo foo"
 
     @staticmethod
-    def test_multi_edit_replace_all_true_replaces_all(tmp_path: Path):
+    @pytest.mark.parametrize("flag", ["replace_all", "replaceAll"])
+    def test_multi_edit_replace_all_true_replaces_all(tmp_path: Path, flag: str):
         """单条 edit 带 replace_all=true：替换全部匹配。"""
         target, rebuilder = _rebuilder_under(tmp_path, origin_cwd="/workspace/orig")
         tl = [
@@ -501,7 +504,7 @@ class TestReplay:
                 2,
                 "/workspace/orig/f.txt",
                 [
-                    {"old_string": "foo", "new_string": "FOO", "replace_all": True},
+                    {"old_string": "foo", "new_string": "FOO", flag: True},
                 ],
             ),
         ]
@@ -811,6 +814,7 @@ class TestRewriteCommandPaths:
         路径插进命令几乎每个非词边界位置（cpx 导出 directory 常为空）。
         """
         rebuilder = FileStateRebuilder(
+            archive_tools=ArchiveTools(),
             target_cwd=Path("/target"),
             origin_cwd="",
         )
@@ -820,6 +824,7 @@ class TestRewriteCommandPaths:
     @staticmethod
     def test_origin_prefix_rewrites_to_target():
         rebuilder = FileStateRebuilder(
+            archive_tools=ArchiveTools(),
             target_cwd=Path("/target"),
             origin_cwd="/home/u/proj",
         )

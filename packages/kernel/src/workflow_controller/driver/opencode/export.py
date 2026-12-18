@@ -14,7 +14,7 @@
 
 """opencode 会话 → claude-jsonl 行流写出（.native 单元的转换轨）。
 
-读入复用 opencode_db 读取轨（RawInteraction 流）；assistant 行带
+读入复用 opencode.transcript 读取轨（RawInteraction 流）；assistant 行带
 message.id/model（provider 前缀）/usage、thinking 独立块、tool_result 带
 is_error，顶层 duration_ms/stopReason 与 cc-db-turn 元数据信封；
 system 行独立类型；无正文行不写；source 字段不写（Insight 侧生产者
@@ -29,7 +29,8 @@ import sqlite3
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
-from .opencode_db import (
+from .transcript import (
+    _open_ro,
     _subagent_name_from_title,
     _table_exists,
     _v2_session_row,
@@ -39,20 +40,15 @@ from .opencode_db import (
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from .types import RawInteraction, TokenUsage, ToolCallInfo
+    from workflow_controller.driver.transcript.types import RawInteraction, TokenUsage, ToolCallInfo
 
 logger = logging.getLogger(__name__)
-
-# content 由 _extract_content 以该前缀并入 reasoning（见 opencode_db）；
-# 此处拆回独立块时按同款构造剥离
-_THINKING_WRAP = "<thinking>{}</thinking>"
 
 
 def write_opencode_session(db_path: Path, session_id: str, out_path: Path) -> bool:
     """opencode.db 会话转换为 claude-jsonl；会话不在库内返回 False。"""
     try:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-        conn.row_factory = sqlite3.Row
+        conn = _open_ro(db_path)
     except sqlite3.Error:
         return False
     try:
@@ -77,13 +73,13 @@ def _subagent_rows(db: sqlite3.Connection, session_id: str) -> list[sqlite3.Row]
     """按父会话定位子代理会话（v2 优先，回落 v1），与 read_session 双轨一致。"""
     if _v2_session_row(db, session_id) is not None:
         return db.execute(
-            "SELECT id, title, version FROM session_v2 WHERE parent_id = ?",
+            "SELECT id, title FROM session_v2 WHERE parent_id = ?",
             (session_id,),
         ).fetchall()
     if not _table_exists(db, "session"):
         return []
     return db.execute(
-        "SELECT id, title, version FROM session WHERE parent_id = ?",
+        "SELECT id, title FROM session WHERE parent_id = ?",
         (session_id,),
     ).fetchall()
 
@@ -143,8 +139,7 @@ def write_opencode_subagents(db_path: Path, session_id: str, session_dir: Path) 
     未命中时静默产出 0 个子代理。
     """
     try:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-        conn.row_factory = sqlite3.Row
+        conn = _open_ro(db_path)
     except sqlite3.Error as e:
         logger.warning("subagent export: cannot open %s: %s", db_path, e)
         return 0
@@ -184,24 +179,12 @@ def _interactions_to_lines(interactions: list[RawInteraction]) -> list[dict]:
     return lines
 
 
-def _text_only(interaction: RawInteraction) -> str | None:
-    """content 剥离 <thinking> 段后的纯文本（无 reasoning 或非拼接态原样返回）。"""
-    content = interaction.content
-    if not content or not interaction.reasoning:
-        return content
-    prefix = _THINKING_WRAP.format(interaction.reasoning)
-    if content.startswith(prefix):
-        # 段间分隔符兼容 \n 与 \x14（_extract_content 的 chr(10+10) 实为 DC4）
-        return content[slice(len(prefix), None)].lstrip("\n\x14") or None
-    return content
-
-
 def _assistant_line(interaction: RawInteraction) -> dict:
     """assistant 行：thinking/text/tool_use 块合成 content 列表。"""
     blocks: list[dict] = []
     if interaction.reasoning:
         blocks.append({"type": "thinking", "thinking": interaction.reasoning})
-    text = _text_only(interaction)
+    text = interaction.content
     if text:
         blocks.append({"type": "text", "text": text})
     for call in interaction.tool_calls or []:
@@ -292,7 +275,7 @@ def _tool_result_line(interaction: RawInteraction) -> dict | None:
                     "type": "tool_result",
                     "tool_use_id": c.tool_call_id,
                     "content": c.result_json,
-                    "is_error": c.state not in ("completed", "ok"),
+                    "is_error": c.state in ("error", "failed", "cancelled"),
                 }
                 for c in results
             ],

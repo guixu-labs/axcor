@@ -80,6 +80,7 @@ def build_driver(tmp_path: Path, nodes: list[dict], **cfg: object) -> GraphDrive
         node_ids=program.dag.all_ids(),
     )
     return GraphDriver(
+        agent_setup=lambda path, runtime: f"prepare-agents {runtime}",
         graph_id="g1",
         program=program,
         state=state,
@@ -429,6 +430,19 @@ def test_prep_round_keeps_running_status_until_first_node(tmp_path: Path):
     )
     assert any(isinstance(action, StartSession) for action in ready)
     assert graph_status(driver) == "running"
+
+
+def test_runtime_changed_during_setup_prepares_the_new_driver(tmp_path: Path):
+    """旧驱动的准备回执不能跳过当前驱动的项目初始化。"""
+    (tmp_path / "agents").mkdir()
+    driver = build_driver(tmp_path, [agent_node("a")], agents_dir="agents")
+    start_process_for(decide(driver), "prep:agents")
+    driver.apply_runtime_config({"runtime": "second"})
+    actions = decide(driver, [proc_exit("prep:agents", 0, proc_id="p1")])
+    assert start_process_for(actions, "prep:agents").cmd == "prepare-agents second"
+    assert not pick(actions, StartSession)
+    ready = decide(driver, [proc_exit("prep:agents", 0, proc_id="p2")])
+    assert pick(ready, StartSession)
 
 
 def test_paused_node_does_not_discard_resumable_session(tmp_path: Path):

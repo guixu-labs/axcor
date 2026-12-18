@@ -69,6 +69,7 @@ from workflow_controller.driver.opencode.session import (
     read_subagent_parts,
     read_subagent_type,
 )
+from workflow_controller.driver.opencode.transcript import tool_status
 from workflow_controller.driver.provider_env_builder import ProviderEnvBuilder
 
 if TYPE_CHECKING:
@@ -77,6 +78,8 @@ if TYPE_CHECKING:
     from workflow_controller.driver.hooks import DriverHooks
     from workflow_controller.driver.opencode.gate import PerQueryGate
     from workflow_controller.driver.provider_env_builder import ProviderSettings
+    from workflow_controller.driver.transcript.replay import ForkRequest, ForkResult
+    from workflow_controller.plugin.session_history import SessionHistory, SessionWriteResult
     from workflow_controller.session.events import Event
 
 logger = logging.getLogger(__name__)
@@ -275,7 +278,36 @@ class _OpenCodeProviderEnvBuilder(ProviderEnvBuilder):
 class OpenCodeDriver(CLIDriverBase):
     """Runs the opencode agent via the `opencode run` CLI (subprocess)."""
 
+    driver_id = "opencode"
     provider_env_builder = _OpenCodeProviderEnvBuilder()
+
+    @staticmethod
+    def project_config_exists(cwd: Path) -> bool:
+        """向调用方提供项目配置目录的归属检查，避免清理用户已有目录。"""
+        return (cwd / ".opencode").exists()
+
+    @staticmethod
+    def remove_project_config(cwd: Path) -> list[str]:
+        """仅清理当前工作区下由重建流程创建的配置目录，拒绝跟随软链接。"""
+        path = cwd / ".opencode"
+        if path.is_symlink() or not path.is_dir():
+            return []
+        shutil.rmtree(path, ignore_errors=True)
+        return [str(path)] if not path.exists() else []
+
+    def write_session(
+        self, history: SessionHistory, *, target_cwd: Path, source_db: Path | None = None
+    ) -> SessionWriteResult:
+        """将导入的历史写为独立的 OpenCode 会话。"""
+        from workflow_controller.driver.opencode.writer import write_session
+
+        return write_session(history, target_cwd=target_cwd, source_db=source_db)
+
+    def fork_history(self, request: ForkRequest) -> ForkResult:
+        """在独立目录准备可由 OpenCode 续接的原生历史。"""
+        from workflow_controller.driver.opencode.replay import fork_history
+
+        return fork_history(request)
 
     def __init__(
         self,
@@ -1274,11 +1306,10 @@ def _parse_tool(data: dict[str, Any], session_id: str, iteration: int) -> list[E
 
     part = data.get("part", {})
     state = part.get("state", {}) or {}
-    metadata = state.get("metadata", {}) or {}
-    tool_id = part.get("id", "")
+    tool_id = part.get("callID") or part.get("id", "")
     tool_name = part.get("tool", "")
     tool_input = state.get("input", {})
-    is_error = state.get("status") == "error" or metadata.get("exit", 0) != 0
+    is_error = tool_status(state) in ("error", "cancelled")
     events = _tool_use_result_events(
         tool_id=tool_id,
         tool_name=tool_name,

@@ -272,8 +272,8 @@ async def test_claude_worker_probe_uses_probe_driver(
     """Claude worker 探测在构造驱动时指定探测用途，查询使用公共接口。"""
     captured: dict = {}
 
-    def fake_create(runtime, *, for_provider_probe=False):
-        captured["creation"] = (runtime, for_provider_probe)
+    def fake_create(runtime, *, driver_id=None, for_provider_probe=False):
+        captured["creation"] = (runtime, driver_id, for_provider_probe)
         return _ProbeDriver(captured, runtime=runtime)
 
     monkeypatch.setattr("workflow_controller.driver.factory.create_driver", fake_create)
@@ -285,7 +285,7 @@ async def test_claude_worker_probe_uses_probe_driver(
     )
 
     assert result["success"] is True
-    assert captured["creation"] == ("claude_cli", True)
+    assert captured["creation"] == ("claude_cli", "claude_cli", True)
     assert "pre_trust" not in captured["query"]
 
 
@@ -2595,3 +2595,26 @@ async def test_stale_codex_probe_does_not_write_catalog_to_replacement(tmp_path,
 
     assert GlobalSettings.load(tmp_path / "settings.conf").api_keys == [subscription]
     assert _rotator(tmp_path).get_provider(0).provider_type == AuthProviderType.CHATGPT_SUBSCRIPTION
+
+
+async def test_bound_provider_probe_uses_session_driver_after_override(tmp_path, monkeypatch):
+    """已绑定 Worker 的探测、缓存和提供方筛选与同进程的新候选互不串用。"""
+    rotator = _rotator(tmp_path)
+    rotator.set_keys([{"key": "sk", "runtime": "claude_sdk", "model": "m"}])
+    probes = []
+
+    def record_probe(runtime, *, driver_id, for_provider_probe):
+        """记录工厂实际使用的探测驱动键。"""
+        assert for_provider_probe
+        probes.append(driver_id)
+        return _ProbeDriver({}, runtime=runtime)
+
+    monkeypatch.setattr("workflow_controller.driver.factory.create_driver", record_probe)
+    monkeypatch.setenv("WORKFLOW_CONTROLLER_DRIVER", "opencode")
+    await rotator.validate_candidate("sk", "m", "", "claude_sdk")
+    await rotator.ensure_provider_capability(0, "worker", runtime="claude_code")
+    await rotator.ensure_provider_capability(0, "reviewer", runtime="claude_sdk")
+    await rotator.ensure_provider_capability(0, "worker", runtime="claude_sdk")
+    assert rotator.resolve_available_provider(0, "claude_code") == 0
+    assert probes == ["opencode", "claude_sdk"]
+    assert rotator.get_provider(0).worker_validation.capability == "worker/claude_sdk"

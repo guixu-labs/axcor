@@ -31,3 +31,21 @@ def context_input_tokens(usage: object) -> int | None:
     ):
         return None
     return int(sum(values))
+
+
+def context_window_tokens(data: dict) -> int | None:
+    """读取标准事件中最大的有效上下文窗口，兼容未报告的旧事件。"""
+    model_usage = data.get("modelUsage")
+    if not isinstance(model_usage, dict):
+        return None
+    windows: list[int] = []
+    for entry in model_usage.values():
+        size = entry.get("contextWindow") if isinstance(entry, dict) else None
+        if (
+            isinstance(size, (int, float))
+            and not isinstance(size, bool)
+            and math.isfinite(size)
+            and size >= 1
+        ):
+            windows.append(int(size))
+    return max(windows, default=None)

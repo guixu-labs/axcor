@@ -18,9 +18,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
+from workflow_controller.driver.tool_events import MUTATING_TOOL_NAMES, is_mutating_tool, path_hints
 from workflow_controller.plugin.file_changes import (
     TOOL_EXECUTION_ABORTED,
     TOOL_EXECUTION_FINISHED,
@@ -34,6 +34,8 @@ from workflow_controller.plugin.file_changes import (
 if TYPE_CHECKING:
     from workflow_controller.event.event_bus import EventBus
     from workflow_controller.session.events import Event
+
+__all__ = ["MUTATING_TOOL_NAMES", "FileChangeRegistry", "is_mutating_tool", "path_hints"]
 
 logger = logging.getLogger(__name__)
 
@@ -208,31 +210,3 @@ class FileChangeRegistry:
                 self._closing.discard(context.capture_id)
         if cancelled:
             raise asyncio.CancelledError
-
-
-MUTATING_TOOL_NAMES = frozenset(
-    {
-        "edit",
-        "write",
-        "bash",
-        "shell",
-        "multiedit",
-        "notebookedit",
-        "patch",
-        "applypatch",
-    }
-)
-
-
-def is_mutating_tool(name: str) -> bool:
-    return name.replace("_", "").replace("-", "").lower() in MUTATING_TOOL_NAMES
-
-
-def path_hints(tool_input: dict[str, Any], cwd: Path) -> tuple[Path, ...]:
-    hints: list[Path] = []
-    for key in ("file_path", "path", "notebook_path"):
-        value = tool_input.get(key)
-        if isinstance(value, str) and value:
-            path = Path(value).expanduser()
-            hints.append(path if path.is_absolute() else cwd / path)
-    return tuple(hints)

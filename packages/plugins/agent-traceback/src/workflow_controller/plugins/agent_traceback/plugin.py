@@ -89,11 +89,6 @@ def _reconstruct_subset_clean(session_id: str, base: Path, birth: dict[str, Any]
     if workflow_controller_p.is_dir():
         shutil.rmtree(workflow_controller_p, ignore_errors=True)
         removed.append(str(workflow_controller_p))
-    if birth.get("created_opencode_dir"):
-        opencode_p = base / ".opencode"
-        if opencode_p.is_dir():
-            shutil.rmtree(opencode_p, ignore_errors=True)
-            removed.append(str(opencode_p))
     # .git 仅当重建产生（created_git_dir=True）。旧 session 无此标记 → 不清。
     if birth.get("created_git_dir"):
         git_p = base / ".git"
@@ -284,17 +279,13 @@ class AgentTracebackPlugin(Plugin):
 
     async def replay_runtime(self, session_id: str) -> str:
         """Return the source conversation runtime for the replay form."""
-        from workflow_controller.plugins.agent_traceback.claude_session_seed import (
-            detect_replay_runtime,
-        )
-
         session = self._services.find_session(session_id)
         if session is not None:
             config = session.config
             native_session_id = session.native_session_id or ""
             cwd = config.cwd
-            runtime = config.runtime
-            config_dir = (config.env_overrides or {}).get("CLAUDE_CONFIG_DIR")
+            runtime = getattr(session, "driver_id", None) or config.runtime
+            source_env = config.env_overrides or {}
         else:
             row = await self._services.load_roster_session(session_id)
             if row is None:
@@ -305,15 +296,15 @@ class AgentTracebackPlugin(Plugin):
                 config = {}
             native_session_id = row.get("native_session_id") or ""
             cwd = config.get("cwd") or ""
-            runtime = config.get("runtime")
-            config_dir = (config.get("env_overrides") or {}).get("CLAUDE_CONFIG_DIR")
+            runtime = config.get("driver_id") or config.get("runtime")
+            source_env = config.get("env_overrides") or {}
         return await asyncio.to_thread(
-            detect_replay_runtime,
+            self._services.replay_source,
             native_session_id=native_session_id,
             cwd=cwd,
             configured_runtime=runtime,
-            default_runtime=self._services.default_runtime() or "claude_sdk",
-            source_config_dir=config_dir,
+            default_runtime=self._services.default_runtime(),
+            source_env=source_env,
         )
 
     async def run_traceback(
@@ -606,7 +597,11 @@ class AgentTracebackPlugin(Plugin):
             if aggressive:
                 return _reconstruct_aggressive_clean(session_id, target_cwd, base)
             # 默认：只清 Workflow Controller 产物子集
-            return _reconstruct_subset_clean(session_id, base, birth)
+            removed = _reconstruct_subset_clean(session_id, base, birth)
+            # 兼容旧会话的所有权标记。原生目录的定位和清理仅由写入驱动执行。
+            if birth.get("created_opencode_dir"):
+                removed.extend(self._services.history_writer().remove_project_config(base))
+            return removed
         except Exception:
             logger.warning(
                 "traceback: _clean_reconstruct_artifacts failed for %s",

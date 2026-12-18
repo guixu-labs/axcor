@@ -28,6 +28,7 @@ if TYPE_CHECKING:
     from workflow_controller.hooks.server import HookServer
     from workflow_controller.plugin.base import Plugin
     from workflow_controller.plugin.file_changes import FileChangeCapture
+    from workflow_controller.plugin.session_history import ArchiveToolAdapter, HistoryWriter
 
 
 @dataclass
@@ -45,6 +46,13 @@ class PluginServices:
     # 稳定能力端口：由组合根装配 driver 创建能力，插件不依赖具体 driver 工厂模块。
     create_driver: Callable[..., Any] | None = None
     runtime_resolver: Callable[[str | None], str] | None = None
+    agent_setup_command: Callable[[Path, str | None], str | None] | None = None
+    replay_checker: Callable[[str], bool] | None = None
+    context_monitor_checker: Callable[[str | None], bool] | None = None
+    replay_source_resolver: Callable[..., str] | None = None
+    archive_tools: ArchiveToolAdapter | None = None
+    history_writer_factory: Callable[[], HistoryWriter] | None = None
+    history_forker: Callable[..., tuple[str, dict[str, str]]] | None = None
     # 驱动工厂按名解析当前活跃插件实例（toggle 重载换实例所迫）
     find_plugin: Callable[[str], Plugin | None] | None = None
     get_provider_model: Callable[[int | None], str | None] | None = None
@@ -79,7 +87,7 @@ class PluginServices:
     event_storer: Callable[[list[Any]], Awaitable[None]] | None = None
     session_creator: Callable[..., Awaitable[Any]] | None = None
     resume_session_starter: Callable[..., Awaitable[Any]] | None = None
-    hook_config_writer: Callable[[Any], None] | None = None
+    hook_config_writer: Callable[..., None] | None = None
     default_runtime_getter: Callable[[], str | None] | None = None
     # 最近项目清单维护（删除 fork/重建 session 时同步侧边栏）
     recent_dir_remover: Callable[[str], None] | None = None
@@ -90,6 +98,32 @@ class PluginServices:
     handoff_relation_adder: Callable[[str, str], Awaitable[None]] | None = None
     loop_status_updater: Callable[..., Awaitable[None]] | None = None
     starting_prompt_getter: Callable[[], str | None] | None = None
+
+    def history_writer(self) -> HistoryWriter:
+        """获取能写入可续跑历史的目标驱动。"""
+        if self.history_writer_factory is None:
+            raise RuntimeError("History writer service is not available")
+        return self.history_writer_factory()
+
+    def supports_context_monitor(self, runtime: str | None) -> bool:
+        """驱动是否支持子会话用量与快照读取。"""
+        return self.context_monitor_checker is not None and self.context_monitor_checker(runtime)
+
+    def supports_replay(self, driver_id: str) -> bool:
+        """驱动是否能派生检查点分支。"""
+        return self.replay_checker is not None and self.replay_checker(driver_id)
+
+    def replay_source(self, **source: Any) -> str:
+        """解析原生会话所属的驱动，兼容旧会话未记录绑定的情况。"""
+        if self.replay_source_resolver is None:
+            raise RuntimeError("Replay source resolver is not available")
+        return self.replay_source_resolver(**source)
+
+    def fork_history(self, driver_id: str, **options: Any) -> tuple[str, dict[str, str]]:
+        """按检查点复制原生会话，获得独立的续跑 ID 和环境覆盖。"""
+        if self.history_forker is None:
+            raise RuntimeError("History replay service is not available")
+        return self.history_forker(driver_id, **options)
 
     def session_events(self, session_id: str) -> list[Any]:
         if self.get_session_events is None:
@@ -308,11 +342,14 @@ class PluginServices:
             raise RuntimeError("session resume service is not available")
         return await self.resume_session_starter(config, **kwargs)
 
-    def write_hook_config(self, project_dir: Any) -> None:
+    def write_hook_config(self, project_dir: Any, *, runtime: str | None = None) -> None:
         """在项目目录写 hook 配置（fork 工作目录接上 worker 钩子）。"""
         if self.hook_config_writer is None:
             raise RuntimeError("hook config service is not available")
-        self.hook_config_writer(project_dir)
+        if runtime is None:
+            self.hook_config_writer(project_dir)
+        else:
+            self.hook_config_writer(project_dir, runtime=runtime)
 
     def default_runtime(self) -> str | None:
         """全局默认 runtime；未装配返回 None，调用方按无注入回落。"""

@@ -193,31 +193,14 @@ class HookServer:
         """Emit a normalized tool_call event from hook server post-tool-use data."""
         if self.on_event is None:
             return
-        from workflow_controller.session.events import extract_tool_arg, extract_tool_error
+        from workflow_controller.driver.hooks import post_tool_summary
 
         session_id = data.get("session_id", data.get("session", "unknown"))
-        tool_input = data.get("tool_input", {})
-        tool_response = (
-            data.get("tool_response", {}) if isinstance(data.get("tool_response"), dict) else {}
-        )
-        is_error = data.get("is_error", False) or tool_response.get("is_error", False)
-        tool_call_data: dict[str, Any] = {
-            "name": data.get("tool_name", ""),
-            "arg": extract_tool_arg(tool_input if isinstance(tool_input, dict) else {}),
-            "tool_use_id": data.get("tool_use_id", ""),
-            "is_error": is_error,
-        }
-        if is_error:
-            error_reason = extract_tool_error(tool_response.get("content", ""))
-            if not error_reason:
-                error_reason = extract_tool_error(data.get("tool_error", ""))
-            if error_reason:
-                tool_call_data["error"] = error_reason
         await self.on_event(
             {
                 "session_id": session_id,
                 "event_type": "tool_call",
                 "iteration": 0,
-                "data": tool_call_data,
+                "data": post_tool_summary(data),
             }
         )

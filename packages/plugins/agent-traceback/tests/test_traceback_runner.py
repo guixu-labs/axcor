@@ -42,8 +42,8 @@ from workflow_controller.config.settings import (
     ReviewerConfig as _ReviewerConfig,
 )
 from workflow_controller.core.orchestrator import Orchestrator
+from workflow_controller.driver.claude.sources import claude_project_key as _project_key
 from workflow_controller.plugins.agent_traceback.checkpoint_store import Checkpoint
-from workflow_controller.plugins.agent_traceback.claude_session_seed import _project_key
 from workflow_controller.plugins.agent_traceback.traceback_runner import TracebackRunner
 
 from ._fixtures import build_opencode_db
@@ -533,6 +533,34 @@ async def _prepare_nested_replay(orch, fork1, fork1_cwd: Path, f1_sid: str) -> C
 
 
 class TestTracebackRunner:
+    async def test_resume_uses_driver_result_without_native_files(
+        self, orch, tmp_path, monkeypatch
+    ):
+        """插件只传检查点，续接标识与环境完全取自 Driver。"""
+        origin = await _origin_session(orch, tmp_path)
+        origin.driver_id = "opencode"
+        origin.native_session_id = "opaque-origin"
+        origin.config.runtime = "claude_cli"
+        cp = _checkpoint_for(origin, await _seed_snapshot(orch, tmp_path), main_part_id=None)
+        await _store_checkpoint(orch, cp)
+        env = {"REPLAY_LOCATION": "private"}
+
+        def fork(driver_id, **options):
+            assert driver_id == "opencode"
+            assert options["source_session_id"] == "opaque-origin"
+            assert options["agent_id"] == cp.agent_id
+            assert options["main_part_id"] is None
+            return "opaque-fork", env
+
+        plugin = _get_plugin(orch)
+        monkeypatch.setattr(plugin._services, "history_forker", fork)
+        result = await TracebackRunner(plugin).run(origin.id, cp.checkpoint_id)
+        assert result["ok"], result
+        resumed = orch.pool.get(result["session_id"])
+        assert resumed.native_session_id == "opaque-fork"
+        assert resumed.config.runtime == "opencode"
+        assert resumed.config.env_overrides == env
+
     async def test_run_seeds_and_resumes(self, orch, tmp_path, monkeypatch):
         # The orchestrator's _activate_session is mocked, so no real opencode is
         # spawned — this tests the seed+resume wiring end to end.
@@ -689,10 +717,12 @@ class TestTracebackRunner:
         monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg"))
         stream_parts, stream_messages = _two_part_stream()
         _seed_origin_db(tmp_path / "xdg", tmp_path, stream_parts, stream_messages)
-        # Force seed to fail by patching the name bound into traceback.py.
+        # 在 Driver 内模拟原生写入失败，核对插件清理未登记的分支。
         import workflow_controller.plugins.agent_traceback.traceback_runner as tb_mod
 
-        monkeypatch.setattr(tb_mod, "seed_prebuilt_session", lambda **kw: False)
+        monkeypatch.setattr(
+            "workflow_controller.driver.opencode.replay.seed_prebuilt_session", lambda **kw: False
+        )
         failed_fork_root = tmp_path / "workflow-controller-tb-seed-failure"
 
         def make_failed_fork_root(*, prefix):
@@ -973,9 +1003,8 @@ class TestTracebackRunner:
         fork1.native_session_id = r1["resume_native_session_id"]
         fork1.loop_status = "no"
         fork1.stop_reason = "reviewer_complete"
-        # Verify _resolve_origin_env(fork1_cwd) now returns the fork env (nested replay
-        # detects fork1's .workflow-controller/opencode/opencode.db)
-        assert getattr(runner, "_resolve_origin_env")(str(fork1_cwd)) == {
+        # 嵌套回放使用 Driver 返回的隔离环境。
+        assert fork1.config.env_overrides == {
             "XDG_DATA_HOME": str(fork1_cwd / ".workflow-controller"),
         }
 
@@ -1511,7 +1540,7 @@ class TestSeedHostAuth:
 
         origin, cp, runner = await _replay_runner(orch, tmp_path, monkeypatch)
         # 模拟宿主 auth.json：写到 _opencode_db_path(None).parent / "auth.json"。
-        # l2_reader 的 _opencode_db_path 读 XDG_DATA_HOME，_replay_runner 已 setenv 到
+        # OpenCode Driver 从 XDG_DATA_HOME 定位宿主配置，_replay_runner 已 setenv 到
         # tmp_path/"xdg" —— host 路径解析走同一 env。
         host_auth_dir = tmp_path / "xdg" / "opencode"
         host_auth_dir.mkdir(parents=True, exist_ok=True)

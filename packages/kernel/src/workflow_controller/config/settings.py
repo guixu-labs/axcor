@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from workflow_controller.config.bootstrap import DEFAULT_STARTING_PROMPT, DEFAULT_TASK_GOAL
+from workflow_controller.driver.defaults import DEFAULT_REVIEW_MODEL, DEFAULT_WORKER
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -74,7 +75,7 @@ class SessionReviewerConfig(BaseModel):
 
     enabled: bool = True
     mode: str = "auto"
-    model: str = "claude-opus-4-6"
+    model: str = DEFAULT_REVIEW_MODEL
     provider_index: int | None = None
     timeout_seconds: float = 300.0
     thinking_mode: ThinkingMode = "disabled"
@@ -150,6 +151,16 @@ class SessionConfig(BaseModel):
     run_id: str | None = None
     labels: dict[str, str] = {}
 
+    @property
+    def subscription_home(self) -> str | None:
+        """读取已绑定的订阅目录，沿用已有配置与持久化字段名。"""
+        return self.codex_subscription_home
+
+    @subscription_home.setter
+    def subscription_home(self, home: str | None) -> None:
+        """更新准备阶段确认的订阅目录。"""
+        self.codex_subscription_home = home
+
 
 class HookServerConfig(BaseModel):
     """Hook Server 配置；端口不属于 YAML，由 CLI 启动参数提供。"""
@@ -162,7 +173,7 @@ class HookServerConfig(BaseModel):
 
 class ReviewerConfig(BaseModel):
     enabled: bool = True
-    model: str = "claude-opus-4-6"
+    model: str = DEFAULT_REVIEW_MODEL
     timeout_seconds: float = 300.0
     thinking_mode: ThinkingMode = "disabled"
     thinking_budget_tokens: int = 2048
@@ -219,7 +230,7 @@ class AppConfig(BaseModel):
     agents_path: str = ""
     # 用户可见品牌名（侧边栏标识、浏览器标签标题、Swagger 标题、CLI help 头），空值回落默认。
     brand_name: str = DEFAULT_BRAND_NAME
-    runtime: str = "claude_sdk"  # claude_sdk | claude_cli | opencode | codex_cli | dsh
+    runtime: str = DEFAULT_WORKER
     cli_wrapper: str = ""  # Claude CLI / OpenCode 可选命令前缀
     model: str = ""  # model name (e.g. "alibaba-cn/deepseek-v4-pro" for opencode)
     loop: LoopConfig = LoopConfig()  # 顶层 loop（evaluator / max_iterations，yaml 可配）

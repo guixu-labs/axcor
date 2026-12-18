@@ -12,11 +12,35 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from workflow_controller.driver.claude import ClaudeCLIDriver, ClaudeSDKDriver
-from workflow_controller.driver.codex import CodexCLIDriver
+"""驱动的公共入口。单独读取消息结构时不加载 CLI 或 SDK。"""
+
+from typing import TYPE_CHECKING, Any
+
 from workflow_controller.driver.factory import create_driver
-from workflow_controller.driver.opencode import OpenCodeDriver
 from workflow_controller.driver.protocol import Driver
+
+if TYPE_CHECKING:
+    from workflow_controller.driver.claude import ClaudeCLIDriver, ClaudeSDKDriver
+    from workflow_controller.driver.codex import CodexCLIDriver
+    from workflow_controller.driver.opencode import OpenCodeDriver
+
+
+def __getattr__(name: str) -> Any:
+    """按需加载公开的具体驱动类。"""
+    if name in {"ClaudeCLIDriver", "ClaudeSDKDriver"}:
+        from workflow_controller.driver.claude import ClaudeCLIDriver, ClaudeSDKDriver
+
+        return ClaudeCLIDriver if name == "ClaudeCLIDriver" else ClaudeSDKDriver
+    if name == "CodexCLIDriver":
+        from workflow_controller.driver.codex import CodexCLIDriver
+
+        return CodexCLIDriver
+    if name == "OpenCodeDriver":
+        from workflow_controller.driver.opencode import OpenCodeDriver
+
+        return OpenCodeDriver
+    raise AttributeError(name)
+
 
 __all__ = [
     "ClaudeCLIDriver",

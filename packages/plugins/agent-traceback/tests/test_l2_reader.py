@@ -22,15 +22,20 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from typing import TYPE_CHECKING
+from pathlib import Path
 
-from workflow_controller.plugins.agent_traceback.l2_reader import (
+import pytest
+
+from workflow_controller.driver.opencode.replay import (
     find_exclude_message_id,
     find_main_part_id_for_subagent,
+    fork_history,
+    init_fork_db_from_source,
     read_main_session_messages,
     read_main_session_parts,
     seed_prebuilt_session,
 )
+from workflow_controller.driver.transcript.replay import ForkRequest
 
 from ._fixtures import OpencodePartRow
 from ._fixtures import build_opencode_db as _make_opencode_db
@@ -46,9 +51,6 @@ from ._fixtures import (
 from ._fixtures import (
     opencode_user_message_row as _user_msg,
 )
-
-if TYPE_CHECKING:
-    from pathlib import Path
 
 
 def _main_db_env(tmp_path: Path, parts: list, messages: list | None = None) -> dict:
@@ -751,6 +753,49 @@ class TestSeedPrebuiltSession:
         assert not any("I'll call X" in p[0] for p in new_parts)
 
 
+@pytest.mark.parametrize("db_setting", ["XDG_DATA_HOME", "OPENCODE_DB_PATH", "OPENCODE_DB"])
+def test_fork_history_reads_bound_db_and_refuses_to_overwrite(
+    tmp_path: Path, monkeypatch, db_setting
+):
+    """普通会话优先读取指定环境，重复写同一目标不能覆盖已有分支。"""
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "host"))
+    source = tmp_path / "origin"
+    target = tmp_path / "fork"
+    source_env = _origin_db_env(
+        tmp_path / "bound",
+        [_text_part("p1", "ses_orig", 1, "original")],
+        [_user_msg("m_p1", "ses_orig", 1)],
+        directory=str(source),
+    )
+    if db_setting != "XDG_DATA_HOME":
+        source_db = tmp_path / "recorded #1.db"
+        (Path(source_env["XDG_DATA_HOME"]) / "opencode/opencode.db").rename(source_db)
+        source_env = {db_setting: str(source_db)}
+    request = ForkRequest(
+        source_session_id="ses_orig",
+        source_cwd=str(source),
+        source_env=source_env,
+        target_cwd=target,
+        fork_id="abc123",
+        title="test",
+        checkpoint_at="",
+        agent_id="",
+        agent_type="main",
+        final_checkpoint=True,
+        main_part_id=None,
+        snapshot_timeout_seconds=10,
+    )
+    result = fork_history(request)
+    assert result.native_session_id == "ses_tb_abc123"
+    assert result.env == {"XDG_DATA_HOME": str(target.resolve() / ".workflow-controller")}
+    with pytest.raises(ValueError, match="separate, unused"):
+        fork_history(request)
+    assert read_main_session_messages(result.native_session_id, result.env) == [
+        {"type": "text", "text": "original"}
+    ]
+    assert not read_main_session_messages(result.native_session_id, source_env)
+
+
 # ── schema-only fork db init ───────────────────────────────────────────
 
 
@@ -758,8 +803,6 @@ class TestInitForkDbSchemaOnly:
     @staticmethod
     def test_schema_only_copy_skips_session_data(tmp_path: Path):
         # schema-only 初始化：只拷 schema + 全局小表行，session 表建空
-        from workflow_controller.plugins.agent_traceback.l2_reader import _init_fork_db_from_source
-
         # Build a source db with a big 'part' table (lots of rows → big file)
         src_db = tmp_path / "opencode" / "opencode.db"
         src_db.parent.mkdir(parents=True)
@@ -786,7 +829,7 @@ class TestInitForkDbSchemaOnly:
 
         dest_db = tmp_path / "fork" / "opencode.db"
         dest_db.parent.mkdir(parents=True)
-        ok = _init_fork_db_from_source(dest_db, src_db)
+        ok = init_fork_db_from_source(dest_db, src_db)
         assert ok is True
         dest_size = dest_db.stat().st_size
         # 不拷 session 数据 → dest 远小于 source
@@ -805,12 +848,10 @@ class TestInitForkDbSchemaOnly:
     @staticmethod
     def test_init_failure_cleans_partial_dest(tmp_path: Path):
         # 初始化失败不留半成品（残留文件会毒化下次 need_init 判断）
-        from workflow_controller.plugins.agent_traceback.l2_reader import _init_fork_db_from_source
-
         dest_db = tmp_path / "fork" / "opencode.db"
         dest_db.parent.mkdir(parents=True)
         # source 不存在 → 初始化失败
-        ok = _init_fork_db_from_source(dest_db, tmp_path / "nope" / "src.db")
+        ok = init_fork_db_from_source(dest_db, tmp_path / "nope" / "src.db")
         assert ok is False
         assert not dest_db.exists()
 
@@ -823,8 +864,6 @@ class TestInitForkDbSchemaSelfCheck:
     def test_warns_on_unknown_table(tmp_path: Path, caplog):
         # 源库出现未知表时打 warning（schema 漂移提醒）
         import logging
-
-        from workflow_controller.plugins.agent_traceback.l2_reader import _init_fork_db_from_source
 
         src_db = tmp_path / "opencode" / "opencode.db"
         src_db.parent.mkdir(parents=True)
@@ -840,11 +879,11 @@ class TestInitForkDbSchemaSelfCheck:
         con.close()
         dest_db = tmp_path / "fork" / "opencode.db"
         dest_db.parent.mkdir(parents=True)
-        logger = logging.getLogger("workflow_controller.plugins.agent_traceback.l2_reader")
+        logger = logging.getLogger("workflow_controller.driver.opencode.replay")
         logger.addHandler(caplog.handler)
         try:
             with caplog.at_level(logging.WARNING):
-                ok = _init_fork_db_from_source(dest_db, src_db)
+                ok = init_fork_db_from_source(dest_db, src_db)
             assert ok is True
             # Warning mentions the unknown table
             assert any(

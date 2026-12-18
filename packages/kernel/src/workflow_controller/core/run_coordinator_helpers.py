@@ -981,6 +981,8 @@ def build_export_service(
     config: Any,
 ) -> RunExportService:
     """装配导出服务：全局 runtime 与用户目录扫描开关取自宿主配置。"""
+    from workflow_controller.driver.transcript import scan_user_homes_enabled
+
     return RunExportService(
         run_store=run_store,
         event_store=event_store,
@@ -988,7 +990,7 @@ def build_export_service(
         factory_lookup=factory_lookup,
         guarded_call=guarded_call,
         default_runtime=getattr(config, "runtime", "") or "",
-        scan_user_homes=getattr(config, "claude_scan_user_homes", False),
+        scan_user_homes=scan_user_homes_enabled(config),
     )
 
 

@@ -140,6 +140,7 @@ class GraphDriver:
         yaml_path: Path,
         input_variables: Mapping[str, Any] | None = None,
         agents_dir_base: Path | None = None,
+        agent_setup: Callable[[Path, str | None], str | None] | None = None,
         starting_prompt: str | None = None,
         user_prompt_path: Path | None = None,
         applied_reopen_at: str | None = None,
@@ -158,6 +159,7 @@ class GraphDriver:
         self._input_variables = dict(input_variables or {})
         # 相对 agents 资源的解析基准（快照往返；直连 run 为原始程序目录）
         self._agents_dir_base = agents_dir_base
+        self._agent_setup = agent_setup
         self._starting_prompt = starting_prompt
         self._user_prompt_path = user_prompt_path
         self._applied_reopen_at = applied_reopen_at
@@ -176,6 +178,7 @@ class GraphDriver:
         self._retired_prepare_scopes: set[str] = set()
         self._agents_ready = program.agents_dir is None
         self._agents_prep_inflight = False
+        self._agents_prep_runtime: str | None = None
         self._agents_prep_failures = 0
         self._started = False
         self._group_paused = False
@@ -532,6 +535,9 @@ class GraphDriver:
 
     def apply_runtime_config(self, cfg: Mapping[str, Any]) -> None:
         """运行配置热切换：仅覆盖给出的键，新出生成员即时生效。"""
+        if "runtime" in cfg and cfg["runtime"] != self._options.get("runtime"):
+            self._agents_ready = self._program.agents_dir is None
+            self._agents_prep_failures = 0
         for key in RUNNER_OPTION_KEYS:
             if key in cfg:
                 self._options[key] = cfg[key]
@@ -1011,8 +1017,11 @@ class GraphDriver:
 
     def _on_agents_prep_exit(self, note: ProcessExit) -> None:
         """agents 软链准备退出：失败重试有界，超限后放行调度。"""
-        self._agents_ready = note.returncode == 0
         self._agents_prep_inflight = False
+        if self._agents_prep_runtime != self._options.get("runtime"):
+            # 准备期间切换了驱动，旧回执不能放行尚未准备的新目录。
+            return
+        self._agents_ready = note.returncode == 0
         if not self._agents_ready:
             # 软链准备是尽力面：失败重试有界，超限后放行调度
             # （缺链的成员问题由其自身的执行失败呈现）
@@ -1314,19 +1323,24 @@ class GraphDriver:
             agents_link_needed = any(activity.node_needs_member(n) for n in ready) or (
                 self._workspace_config is not None and self._dag_needs_members
             )
-            if agents_link_needed:
-                # agent 成员出生前先备好 cwd 下的 agents 软链（opencode 发现面）
-                if not self._agents_prep_inflight:
+            if agents_link_needed and self._program.agents_dir is not None:
+                if self._agents_prep_inflight:
+                    return actions
+                cmd = (
+                    self._agent_setup(self._program.agents_dir, self._options.get("runtime"))
+                    if self._agent_setup
+                    else None
+                )
+                if cmd:
+                    self._agents_prep_runtime = self._options.get("runtime")
                     self._agents_prep_inflight = True
                     actions.append(
                         StartProcess(
-                            cmd=activity.agents_link_command(self._program.agents_dir),
-                            cwd=str(self._work_dir),
-                            context="prep:agents",
-                            stream=False,
+                            cmd=cmd, cwd=str(self._work_dir), context="prep:agents", stream=False
                         )
                     )
-                return actions
+                    return actions
+                self._agents_ready = True
         for node in ready:
             if len(self._nodes) >= self._program.max_parallel:
                 break

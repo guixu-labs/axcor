@@ -21,13 +21,13 @@ import re
 from typing import TYPE_CHECKING, NamedTuple, Protocol
 
 from workflow_controller.config.settings import MIN_REVIEWER_MAX_TOKENS
+from workflow_controller.driver.models import request_review
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
     from pathlib import Path
 
     from workflow_controller.core.auth_rotator import AuthRotator
-    from workflow_controller.driver.claude.anthropic_http import AnthropicHttpClient
 
 logger = logging.getLogger(__name__)
 
@@ -70,14 +70,7 @@ class ReviewerRunner(Protocol):
 
 
 class DriverReviewerRunner(ReviewerRunner):
-    """Reviewer runner backed by the deterministic AnthropicHttpClient.
-
-    The reviewer is a single-call LLM judge, so it runs through the raw-HTTP
-    client (one ``/v1/messages`` POST, no sampling parameter, no agent loop /
-    tools / CC system-prompt framing) instead of the worker's agent-loop
-    driver. That removes the run-to-run variance (tool exploration + CC
-    framing) that made reviewer decisions flaky.
-    """
+    """负责评审的模型选择、超时和按供应商限流重试。"""
 
     def __init__(
         self,
@@ -105,14 +98,12 @@ class DriverReviewerRunner(ReviewerRunner):
         self._auth_rotator = rotator
 
     async def _run(self, request: _ReviewRequest) -> str:
-        from workflow_controller.driver.claude.anthropic_http import AnthropicHttpClient
 
         call_model = await self._resolve_call_model(request.model)
-        client = AnthropicHttpClient(timeout=request.timeout_seconds)
         for attempt in range(2):
             try:
                 return await asyncio.wait_for(
-                    self._call_review(client, request, call_model),
+                    self._call_review(request, call_model),
                     timeout=request.timeout_seconds,
                 )
             except TimeoutError:
@@ -133,12 +124,8 @@ class DriverReviewerRunner(ReviewerRunner):
                 )
         raise RuntimeError("reviewer request failed")
 
-    async def _call_review(
-        self, client: AnthropicHttpClient, request: _ReviewRequest, call_model: str
-    ) -> str:
-        # Whitelisted ANTHROPIC_* env when a rotator is present (production);
-        # otherwise fall back to the full os.environ (the test env carries the
-        # GLM creds there). The HttpClient reads base_url + token from this.
+    async def _call_review(self, request: _ReviewRequest, call_model: str) -> str:
+        """选择评审凭据和思考策略后交给 Driver 请求文本。"""
         if self._auth_rotator is not None:
             sdk_env = self._auth_rotator.env_for_driver(
                 dict(os.environ),
@@ -154,7 +141,8 @@ class DriverReviewerRunner(ReviewerRunner):
         else:
             sdk_env = dict(os.environ)
             thinking_type = request.thinking_mode
-        result = await client.request(
+        return await request_review(
+            timeout=request.timeout_seconds,
             prompt=request.prompt,
             model=call_model,
             env=sdk_env,
@@ -162,12 +150,6 @@ class DriverReviewerRunner(ReviewerRunner):
             max_tokens=max(MIN_REVIEWER_MAX_TOKENS, request.max_tokens),
             thinking_type=thinking_type,
         )
-        if result.is_error:
-            raise RuntimeError(f"reviewer HTTP error: {result.error[:200]}")
-        text = result.text.strip()
-        if not text:
-            raise RuntimeError("reviewer HTTP error: response has no text content")
-        return text
 
     async def _resolve_call_model(self, model: str) -> str:
         """按 rotator 可用性解析本轮调用的模型（含 provider 换绑回调）。"""
