@@ -15,12 +15,13 @@
 from __future__ import annotations
 
 import asyncio
+import json
 
 import pytest
 
 from workflow_controller.config.settings import SessionConfig
 from workflow_controller.driver import factory
-from workflow_controller.driver.codex_cli import CodexCLIDriver
+from workflow_controller.driver.codex import CodexCLIDriver
 from workflow_controller.driver.protocol import Driver
 from workflow_controller.driver.provider_env_builder import ProviderSettings
 from workflow_controller.session.session import Session, SessionState
@@ -311,7 +312,7 @@ class TestSession:
             pytest.fail("resume must not look up a native session ID in the OpenCode database")
 
         monkeypatch.setattr(
-            "workflow_controller.driver.opencode._resolve_opencode_db_path", fail_db_probe
+            "workflow_controller.driver.opencode.cli._resolve_opencode_db_path", fail_db_probe
         )
         await session.resume()
         assert session.resume_next
@@ -888,7 +889,7 @@ def test_from_cli_message_parses_rate_limit_event() -> None:
     """_cli_line_to_events returns a RATE_LIMIT with a normalized
     limit_signal (kind derived from status) + raw preserving rate_limit_info.
     """
-    from workflow_controller.driver.claude_cli import _cli_line_to_events
+    from workflow_controller.driver.claude.cli import _cli_line_to_events
     from workflow_controller.session.events import EventType
 
     line = (
@@ -914,7 +915,7 @@ def test_from_cli_message_rate_limit_event_missing_info_returns_empty_dict() -> 
     """Defensive: rate_limit_event without rate_limit_info still parses, with
     an `unknown` kind (no status to derive from) and an empty raw payload.
     """
-    from workflow_controller.driver.claude_cli import _cli_line_to_events
+    from workflow_controller.driver.claude.cli import _cli_line_to_events
     from workflow_controller.session.events import EventType
 
     line = '{"type":"rate_limit_event","uuid":"x","session_id":"y"}'
@@ -923,3 +924,38 @@ def test_from_cli_message_rate_limit_event_missing_info_returns_empty_dict() -> 
     assert ev.event_type == EventType.RATE_LIMIT
     assert ev.data["limit_signal"]["kind"] == "unknown"
     assert ev.data["raw"] == {}
+
+
+@pytest.mark.parametrize(
+    ("requested", "stored", "native_id", "expected"),
+    [
+        ("claude_cli", "opencode", "ses-native", "opencode"),
+        (None, "claude_cli", "cc-native", "claude_cli"),
+        ("claude_code", None, "sdk-native", "claude_sdk"),
+        ("claude_cli", None, None, "dsh"),
+        (None, "opencode", None, "opencode"),
+    ],
+)
+async def test_restored_driver_selection(monkeypatch, requested, stored, native_id, expected):
+    """恢复已绑定、旧格式及无原生 ID 记录，核对创建驱动实际收到的 ID。"""
+    from workflow_controller.session.manager import SessionPool
+
+    session = Session(config=SessionConfig(name="worker", runtime=requested))
+    session.native_session_id = native_id
+    session.driver_id = stored
+    row = SessionPool._roster_fields(session)
+    if stored is None:
+        config = json.loads(row["config_json"])
+        del config["driver_id"]
+        row["config_json"] = json.dumps(config)
+    monkeypatch.setenv("WORKFLOW_CONTROLLER_DRIVER", "dsh")
+    pool = SessionPool()
+    assert pool._restore_session_from_entry(row)
+    restored = pool.get(session.id)
+    assert restored is not None
+    assert restored.config.runtime == requested
+    assert restored.driver_id == (expected if native_id or stored else None)
+    await restored.resume()
+    driver = restored._create_driver_for_query(1)
+    assert driver.driver_id == expected
+    assert driver._resume == native_id

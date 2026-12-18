@@ -9,14 +9,14 @@
 
 ---
 
-## 0. 一句话
+## 0. 作用与边界
 
-本插件干两件事，**共享同一套重放底层**：
+插件管理检查点、文件快照和重放流程。原生对话历史由对应 Driver 读写。两种入口共用检查点存储和重放编排。
 
-- **实时检查点重放**：每个**主 agent 直接子代**的 subagent start 时刻在独立 git 仓给整个工程目录打一次文件态快照，session 跑完后用户可任选一个检查点发起「透明重放」——把文件态 restore 到隔离 tempdir、按 message 级截断主 agent 对话史、写回该 tempdir 内的独立 `opencode.db` 成预制 session、起新 worker `--resume` 它续跑。孙 agent（嵌套派发，事件带非空 `parent_agent_id`）不打检查点——检查点语义 = 主 agent 派发边界，重放截断点是其主 session 的 task part（`find_main_part_id_for_subagent`），孙的派发 part 在子会话里、主 session 无锚。
-- **从 cannbot session db 文件重建会话**：把一个只含 session 历史的 cannbot SQLite db 喂进来——按时间序逐字节回放所有 `write`/`edit`/`bash`（含 git）工具调用，重建每个检查点时刻的文件态（含项目 `.git` 历史），把主 agent 的 `Turn`/`ToolCall` 转写成 opencode.db 的 `session`/`message`/`part` 行，按 `task` 调用边界推导检查点——产出物与实时跑完的 session **结构完全一致**，于是 `TracebackRunner` 零改动复用。
+- **从检查点重放**。主 Agent 派发直接子 Agent 时，插件保存文件快照。嵌套派发发生在子会话内，不在主会话上另设检查点。重放时插件恢复文件，宿主选择源会话绑定的 Claude CLI 或 OpenCode Driver。Driver 创建独立的原生会话，返回新 ID 和运行环境，插件据此启动续跑。
+- **从 cannbot SQLite 归档重建**。插件按时间线恢复文件和 Git 历史，将主会话消息整理成 `SessionHistory` 交给 OpenCode Driver 写入目标工作区。重建完成后可以沿用同一套检查点重放流程。
 
-核心承诺：**重建产物与实时快照同构**。任何对实时链路的修改，都要同步考虑重建链路能否产出同构产物；反之亦然。
+[原生会话读取与恢复绑定](../../../docs/specs/driver-transcript-recovery.md) 定义了驱动选择与生命周期。普通查询可使用归一化的 `RawInteraction`。分支续跑还要保留原生行、消息关联和工具调用边界，交给 Driver 在原始记录上操作。
 
 ---
 
@@ -29,19 +29,18 @@ packages/plugins/agent-traceback/src/workflow_controller/plugins/agent_traceback
 ├── plugin.py              # AgentTracebackPlugin：钩子入口 + 引擎/存储 per-project 缓存 + 重放/重建入口
 ├── checkpoint_store.py    # Checkpoint dataclass + checkpoints 表 DDL/CRUD（与 events 同库）
 ├── snapshot_engine.py     # SnapshotEngine：rsync→git add→commit，restore/preview 文件态
-├── l2_reader.py           # 读 opencode.db 主 session part 流、按 message 级截断、seed 预制 session
-├── traceback_runner.py    # TracebackRunner：编排一次透明重放的 7 步流程
+├── traceback_runner.py    # 恢复检查点，委托宿主创建会话分支并启动续跑
 ├── web_api.py             # FastAPI router：列检查点 / 发起重放 / 预览文件态 / 导入 db
 └── session_reconstructor/ # 从 cannbot db 重建会话的子包
     ├── __init__.py
     ├── db_reader.py            # cannbot db 读取 + 统一时间线交错排序
-    ├── l2_transcriber.py      # Turn/ToolCall → opencode.db part/message 转写
+    ├── l2_transcriber.py       # Turn/ToolCall 与桥表 → SessionHistory
     ├── file_state_rebuilder.py # 重放 write/edit/bash + git 历史 + 快照仓
     ├── checkpoint_deriver.py  # task 边界推导检查点
     └── orchestrator.py        # 编排上述四步 + 注册 Workflow Controller session
 ```
 
-每个模块都遵循「**best-effort、绝不抛异常打断 workflow**」的总原则。快照失败、超时、git 不可用、db 写不进……全部降级为 `status=timeout/unavailable/error` 落库或返回 `ok=False`。改进时**必须保持这条底线**——插件永远不应该因为自己的故障把用户任务弄丢。
+原生历史操作位于内核 `packages/kernel/src/workflow_controller/driver/`。两个驱动的 `replay.py` 负责生成分支，`opencode/writer.py` 负责写入导入的历史。插件通过 `PluginServices` 使用这些能力。快照失败会记录状态，原生历史准备失败时不启动新 worker。
 
 ---
 
@@ -52,9 +51,8 @@ packages/plugins/agent-traceback/src/workflow_controller/plugins/agent_traceback
 ```
 ┌───────────────────────── 检查点写入（session 跑时） ─────────────────────────┐
 │ worker：「我要派 subagent X」                                                  │
-│   ↓ opencode poller 发现 opencode.db 新冒出 ses_X                              │
-│   ↓ driver hooks.on_subagent_start(sid, {agent_id: ses_X, ...})               │
-│   ↓ SubagentTracker.on_start → await plugin.on_subagent_start(...)     │
+│   ↓ Driver 从原生事件或子会话轮询中识别子 Agent 启动                          │
+│   ↓ SubagentTracker 发出 subagent_start，插件的拦截器等待快照                   │
 │   ↓    AgentTracebackPlugin._snapshot_subagent_start                          │
 │   ↓       ├─ _resolve_engine(cwd)              [per-project 缓存]              │
 │   ↓       ├─ cp_store.list_sync               [算 next_n / parent]            │
@@ -69,23 +67,19 @@ packages/plugins/agent-traceback/src/workflow_controller/plugins/agent_traceback
 │   ↓                                                                          │
 │   钩子返回，worker 继续，subagent X 真正动手写文件                              │
 └──────────────────────────────────────────────────────────────────────────────┘
+```
 
-┌───────────────────────── 透明重放（用户主动） ───────────────────────────────┐
-│ 用户在 web 点「从 checkpoint cp_xxx_003 重放」                                  │
-│   ↓ POST /api/sessions/{sid}/traceback  body={checkpoint_id}                  │
-│   ↓ plugin.run_traceback → TracebackRunner.run                                │
-│   ↓   1. cp_store.get_sync(checkpoint_id) → 拿 git_ref + main_part_id + agent_id │
-│   ↓   2. 解析 origin session（pool 或 event_router 的 config_json）             │
-│   ↓   3. engine.restore(cp.git_ref, fork_cwd)  [git archive | tar -x]        │
-│   ↓      + _init_git_sandbox(fork_cwd, origin_cwd)  [复制 .git + remote rm]   │
-│   ↓   4. _resolve_origin_env(origin_cwd) → 命中 origin 的 opencode.db          │
-│   ↓      + find_main_part_id_for_subagent → 定位 task part                    │
-│   ↓      + find_exclude_message_id → message 级截断                          │
-│   ↓   5. seed_prebuilt_session(...)  [截断 part 流写回 fork 独立 opencode.db]  │
-│   ↓   6. 构造 base_config + _write_permission_config (external_directory: allow) │
-│   ↓   7. orch.start_session_with_resume(...)  [带 birth_traceback 溯源]        │
-│   ↓      └─ worker 收到首轮 prompt「请继续你之前的工作。」→ 从 L2 自然续跑       │
-└──────────────────────────────────────────────────────────────────────────────┘
+透明重放由 `TracebackRunner.run` 编排。
+
+```text
+POST /api/sessions/{sid}/traceback
+  → 验证检查点、原生会话 ID 和来源驱动
+  → 恢复文件快照，在独立工作目录准备 Git
+  → PluginServices.fork_history(driver_id, ...)
+      → Claude CLI 或 OpenCode Driver 生成分支
+      ← 新原生会话 ID、分支环境变量
+  → PluginServices.start_resumed_session(...)
+  → 登记临时目录，供会话删除时清理
 ```
 
 ### 2.2 从 cannbot db 重建会话
@@ -96,25 +90,25 @@ POST /api/sessions/import-db {db_path, target_cwd, confirm: true}
   ↓ plugin.import_session → ReconstructOrchestrator.import_session
   ↓   0. CannbotDbReader.validate + read_session + read_timeline + read_bridges
   ↓        └─ framework 校验（opencode / claude-code-proxy，见 §4.8.1 方言归一化）
-  ↓   1. L2Transcriber.transcribe(timeline, meta, sdk_sid, bridges)
-  ↓        → <target_cwd>/.opsbot/opencode/opencode.db
+  ↓   1. build_history(timeline, meta, origin_cwd, bridges) → SessionHistory
+  ↓      PluginServices.history_writer().write_session(...)
+  ↓        → SessionWriteResult（分支环境、输出路径、派发位置、消息数、片段数）
   ↓   2. FileStateRebuilder.replay(timeline)
-  ↓        → <target_cwd>/.opsbot/snapshots/.git + <target_cwd>/.git + list[CheckpointFileState]
+  ↓        → <target_cwd>/.workflow-controller/snapshots/.git + <target_cwd>/.git + list[CheckpointFileState]
   ↓   3. CheckpointDeriver.derive(...)
   ↓        → list[Checkpoint]（用临时 session_id 占位）
-  ↓   4. pool.create(SessionConfig) → session（持久化到 events.db sessions 表）
-  ↓        ├─ session.native_session_id = native_session_id
-  ↓        ├─ session.loop_status = "yes"（已跑完态，不进运行队列）
-  ↓        ├─ session.plugin_metadata["agent_traceback"]["birth_traceback"] = {...}
-  ↓        └─ event_router.store(Event(reconstructed_session_imported))
+  ↓   4. PluginServices.create_session(SessionConfig) → session
+  ↓        ├─ 设置 driver_id="opencode"、native_session_id 和 loop_status="yes"
+  ↓        ├─ 登记 birth_traceback，调用 persist_session 保存归属
+  ↓        └─ store_events 写入 reconstructed_session_imported
   ↓   5. dataclasses.replace(cp, session_id=session.id) → CheckpointStore.store_sync
-  ↓        → 守护进程库（event_router.db_path_for(session.id)）的 checkpoints 表
+  ↓        → 守护进程库（PluginServices.events_db_path(session.id)）的 checkpoints 表
   ↓   6. _synthesize_historical_events → 合成 SUBAGENT/STEP_FINISH 事件供 Dashboard 展示（Phase 1.7 后；之前为 RESULT）
   ↓
   返回 {ok, session_id, native_session_id, checkpoints[], fork_cwd, opencode_db_path}
 ```
 
-重建完成后，**重放复用 `TracebackRunner.run`，零改动**——这是「同构承诺」的直接收益。
+重建完成后可以通过 `TracebackRunner.run` 从已生成的检查点重放。
 
 ---
 
@@ -122,48 +116,41 @@ POST /api/sessions/import-db {db_path, target_cwd, confirm: true}
 
 改进任何一处前，先确认没有破坏下面这些不变量。
 
-### 3.1 四类存储
+### 3.1 存储与归属
 
 | 存储 | 路径 | 谁建/写 | 谁读 |
 |---|---|---|---|
-| `events.db` 的 `events` 表 | 守护进程库（启动目录 `.opsbot/events.db`） | 核心 `EventStore` | web、traceback 反查 `event_rowid` |
+| `events.db` 的 `events` 表 | 守护进程库（启动目录 `.workflow-controller/events.db`） | 核心 `EventStore` | web、traceback 反查 `event_rowid` |
 | `events.db` 的 `checkpoints` 表 | 同上（同库） | **插件 `CheckpointStore`** | web 列检查点、重放查 cp |
-| 快照仓 git repo | `<cwd>/.opsbot/snapshots/.git` | **`SnapshotEngine`** | restore / list_files / read_file |
-| origin 的 `opencode.db` | `~/.local/share/opencode/` 或 `<fork_cwd>/.opsbot/opencode/` | opencode 子进程 | `l2_reader` 读 L2 |
-| fork 的 `opencode.db` | `<fork_cwd>/.opsbot/opencode/opencode.db` | **`l2_reader.seed_prebuilt_session`** | fork 的 worker 子进程 |
+| 快照仓 git repo | `<cwd>/.workflow-controller/snapshots/.git` | **`SnapshotEngine`** | restore / list_files / read_file |
+| OpenCode 原生会话 | 来源库或 `<fork_cwd>/.workflow-controller/opencode/opencode.db` | OpenCode 运行时和 OpenCode Driver | OpenCode Driver 与续跑进程 |
+| Claude CLI 原生会话 | 来源项目的 JSONL 或分支 `CLAUDE_CONFIG_DIR/projects/` 下的 JSONL | Claude CLI 和 Claude Driver | Claude Driver 与续跑进程 |
 
 **关键约束**：
 
 - `checkpoints` 表**物理上**留在 `events.db`（与 `events` 同库，便于 `event_rowid` 双向可查、备份/迁移一致），但 **DDL + CRUD 全部归插件**——核心 `EventStore` 不含 checkpoint 概念。插件经 `PluginServices` 能力端口（`events_db_path`）拿 db 路径后**自己开连接**操作。
-- `.opsbot` 在快照 ignore 列表（`snapshot_engine.py:34-47`）——快照仓**不会**把自己镜像进 `working/`，每个 fork tempdir 的 `.opsbot/` 全新（无 origin 的快照仓残留）。**这对嵌套重放至关重要**：每层 opencode.db 仅凭 cwd 定位，无需在 session/checkpoint 上存额外字段。
-- fork opencode.db **必须从 origin 整库 backup**（`l2_reader._init_fork_db_from_source`），保留 schema + `__drizzle_migrations` + `project` 元数据，使真实 opencode 打开 fork db 时**不重跑 CREATE TABLE**；然后清空所有 session 范围表行，仅含本 fork 的 seeded session，实现隔离。
+- 快照忽略 `.workflow-controller/`。每次重放由 Driver 在新工作区内创建私有历史，嵌套重放时按上一层的工作目录与环境选择来源。
+- OpenCode Driver 只复制表结构和允许复制的全局元数据。已有会话、账户和凭据表中的记录不会随数据库初始化带入分支。运行时所需的独立认证文件由驱动另行处理，见 §4.5。
 
 ### 3.2 透明重放首轮信号
 
-首轮 prompt **必须**是通用「请继续你之前的工作。」（`traceback_runner.py:64`）——不注入任何「re-call X」「磁盘已回到 X 前」「前次产物不在盘上」之类暴露重放语义的指令。否则 LLM 会字面执行「重派 X」就停，破坏透明重放。worker 收到此信号后从 L2 + system_prompt + stages + L2 第一条 user message（origin 的 starting_prompt）自然续跑——从检查点时刻的对话史重新决定派 X、派 Y、派 Z、写 summary。
+默认首轮提示为「请继续你之前的工作。」。用户可通过 `overrides.initial_prompt` 修改提示。历史由原生会话提供，重放不会重新发送历史指令。
 
-### 3.3 message 级截断（不可退回 part 级）
+### 3.3 OpenCode 按消息截断
 
 opencode 一条 assistant 消息可含多 part（reasoning + text + task）共享同一 `message_id`。part 级截断（只丢 task part）会留下同 message 的「我将调用 X」前置 text/reasoning——形成「孤儿文本」，worker 误以为自己已派过 X → 跳过 X。
 
-**message 级截断**（`l2_reader.read_main_session_parts` 的 `exclude_message_id`）丢弃该 message 的全部 part 及其之后，worker 看不到「我将调用 X」的声明，从上一条完整 message 自然续跑。`exclude_part_id` 仅作为 schema 漂移/旧 db 无 `message_id` 时的退化回退。
+OpenCode Driver 的 `read_main_session_parts` 优先按 `exclude_message_id` 丢弃整条派发消息及其后的记录。旧库无法取得消息 ID 时可按 `exclude_part_id` 截断。Claude CLI 根据派发工具所在的 JSONL 行截断，见 §4.5。
 
-### 3.4 task part 的 `state.output` 必须含子 session id
+### 3.4 子会话与派发位置
 
-`l2_reader.find_main_part_id_for_subagent` 的匹配逻辑（`l2_reader.py:135`）：
-
-```python
-if sub_agent_id in str((part.get("state") or {}).get("output", "")):
-    return str(pid)   # ← 定位到截断点
-```
-
-这是整个重放链路**最关键的一条不变量**：子 session id 必须出现在 task part 的 `state.output` 字符串里。`l2_transcriber` 对 `task` 工具显式回退（`l2_transcriber.py:374-381`）——若 `resultJson` 不含子 session id，强制构造 `task_id: <sub_sid>\n<result>` 注入。
+OpenCode Driver 优先使用检查点保存的 `main_part_id`。没有该字段时，`driver/opencode/replay.py` 的 `find_main_part_id_for_subagent` 查询主会话的 `task` 片段，在 `state.output` 中匹配子会话 ID。归档重建时，插件通过桥表或工具参数取得子会话 ID，写入 `HistoryToolCall.child_id`。Driver 在工具输出缺少该 ID 时添加 `task_id: <子会话 ID>`，并返回 `task_part_ids`，供插件登记检查点。
 
 ### 3.5 两个 git 仓严格分离
 
 重建时最容易踩坑。**项目 `.git` 与快照仓互不干扰**：
 
-| | 项目 `.git`（`<cwd>/.git`） | 快照仓（`<cwd>/.opsbot/snapshots/.git`） |
+| | 项目 `.git`（`<cwd>/.git`） | 快照仓（`<cwd>/.workflow-controller/snapshots/.git`） |
 |---|---|---|
 | 创建者 | session 的 git 命令重放 | `SnapshotEngine._ensure_repo` / `FileStateRebuilder._ensure_snapshot_repo` |
 | 内容 | 项目真实历史 | 检查点文件态快照（每检查点一 commit） |
@@ -178,7 +165,7 @@ if sub_agent_id in str((part.get("state") or {}).get("output", "")):
 |---|---|---|---|---|
 | `on_subagent_start` | driver hook 调用栈 | 是 | **是**（管道背压） | 快照超时/失败 → `status=timeout`，仍继续 workflow |
 | `on_session_complete` | loop 完成回调 | 是 | 否（best-effort） | 落 `status=error`，不阻塞 loop |
-| `on_session_delete` | event_router 删除回调 | **否** | — | try/except 回退，绝不抛 |
+| `_on_session_delete` | `session_delete` 事件拦截器 | 是 | — | 清理失败时记录日志 |
 | `run_traceback` | web API `POST /traceback` | 是 | 起 fork session 后即返回 | 失败返回 `{ok:false, error}` |
 | `import_session` | web API `POST /import-db`（仅回环客户端、须 `confirm:true`、`reconstruct.enabled` 开着；`reconstruction.log` 创建即 0600，被删重建亦 0600） | 是 | 同步走完后返回 | 失败返回 `{ok:false, error}` |
 
@@ -190,24 +177,24 @@ if sub_agent_id in str((part.get("state") or {}).get("output", "")):
 
 ### 4.1 `plugin.py` — 插件入口
 
-`AgentTracebackPlugin`（`plugin.py:41`）实现三个生命周期钩子 + 缓存 + 重放/重建入口。
+`AgentTracebackPlugin`实现三个生命周期钩子 + 缓存 + 重放/重建入口。
 
 #### 钩子
 
-- `on_subagent_start`（`plugin.py:120`，**异步、阻塞型**）：转发到 `_snapshot_subagent_start`。调用链见 §2.1。
-- `on_session_complete`（`plugin.py:136`，异步、非阻塞）：打终态检查点 `trigger=session_complete`、`agent_id=""`，让用户能从「workflow 跑完后的最终文件态」继续。幂等保护见 `plugin.py:312`：已有 session_complete 检查点直接 return。
-- `on_session_delete`（`plugin.py:142`，**同步**）：删 `checkpoints` 表里该 session 的所有行；若该 session 是重放产生的 fork（`_fork_roots` map 里有登记），`rmtree` 掉整个 fork_root（含 ~2GB 的 fork opencode.db + .git 副本 + 恢复的文件态）。同步是有意为之——删除 session 是同步 API，插件清理也必须同步完成。
+- `_on_subagent_start`（`plugin.py`，**异步、阻塞型**）：转发到 `_snapshot_subagent_start`。调用链见 §2.1。
+- `_on_session_complete`（`plugin.py`，异步、非阻塞）：打终态检查点 `trigger=session_complete`、`agent_id=""`，让用户能从「workflow 跑完后的最终文件态」继续。幂等保护见 `_snapshot_session_complete`：已有 session_complete 检查点直接 return。
+- `_on_session_delete` 清理检查点和已登记的重放目录。对用户指定的重建目录，插件依据 `birth_traceback` 记录的归属处理生成的文件，保留用户原有的 Git 仓库和项目配置。
 
 #### 缓存
 
-- `_engines: dict[str, SnapshotEngine]`（`plugin.py:47`）：按 `Path(cwd).resolve()` 做 key 缓存 `SnapshotEngine`——与 `EventStoreRouter` 的 per-project 路由对称：同一 cwd 的 session 共用一个 engine（共用一个快照仓）。`_resolve_engine` 见 `plugin.py:189-210`。
-- `_cp_stores: dict[str, CheckpointStore]`（`plugin.py:50`）：按 db 路径缓存 `CheckpointStore`。
-- `_fork_roots: dict[str, str]`（`plugin.py:55`）：fork session_id → fork_root path 的 in-memory 生命周期追踪。`TracebackRunner.run()` 注册成功后登记；`on_session_delete` 取出 rmtree。**进程崩溃时此 map 丢失**——由启动期 `_reap_orphan_fork_roots`（`plugin.py:78-116`）按 TTL（默认 7 天）扫描 host tempdir 里的 `opsbot-tb-*` 目录后备清理。活动集保护：reaper 跳过 pool 中且 `last_activity` 在 TTL 窗口内的 session 引用的 fork_root（liveness = `now - last_activity < TTL`），崩溃后 IDLE ghost 超 TTL 即回收。活动集不可判定（pool 枚举端口未装配或枚举失败）时该次启动整体跳过回收——liveness 保护不 fail-open，宁可孤儿目录堆积等下次可判定的启动再清。
+- `_engines: dict[str, SnapshotEngine]`：按 `Path(cwd).resolve()` 做 key 缓存 `SnapshotEngine`——与 `EventStoreRouter` 的 per-project 路由对称：同一 cwd 的 session 共用一个 engine（共用一个快照仓）。`_resolve_engine` 见 `plugin.py:189-210`。
+- `_cp_stores: dict[str, CheckpointStore]`：按 db 路径缓存 `CheckpointStore`。
+- `_fork_roots: dict[str, str]`：fork session_id → fork_root path 的 in-memory 生命周期追踪。`TracebackRunner.run()` 注册成功后登记；`on_session_delete` 取出 rmtree。**进程崩溃时此 map 丢失**——由启动期 `_reap_orphan_fork_roots`按 TTL（默认 7 天）扫描 host tempdir 里的 `workflow-controller-tb-*` 目录后备清理。活动集保护：reaper 跳过 pool 中且 `last_activity` 在 TTL 窗口内的 session 引用的 fork_root（liveness = `now - last_activity < TTL`），崩溃后 IDLE ghost 超 TTL 即回收。活动集不可判定（pool 枚举端口未装配或枚举失败）时该次启动整体跳过回收——liveness 保护不 fail-open，宁可孤儿目录堆积等下次可判定的启动再清。
 
 #### 重放 / 重建入口
 
-- `run_traceback`（`plugin.py:418`）：构造 `TracebackRunner` 转发。
-- `import_session`（`plugin.py:427`）：构造 `ReconstructOrchestrator` 转发，产出物落到 `target_cwd/.opsbot/` 下。
+- `run_traceback`：构造 `TracebackRunner` 转发。
+- `import_session`：构造 `ReconstructOrchestrator` 转发，产出物落到 `target_cwd/.workflow-controller/` 下。
 
 ### 4.2 `config.yaml` — 插件配置
 
@@ -256,7 +243,7 @@ def store_sync(self, cp):     with self._connect() as conn: conn.execute("INSERT
 
 ### 4.4 `snapshot_engine.py` — 文件态快照引擎
 
-`SnapshotEngine` 在独立快照仓 `<cwd>/.opsbot/snapshots/` 里为每个检查点打一次快照。
+`SnapshotEngine` 在独立快照仓 `<cwd>/.workflow-controller/snapshots/` 里为每个检查点打一次快照。
 
 #### `snapshot()` 的两层保护（`snapshot_engine.py:344-395`）
 
@@ -300,121 +287,69 @@ ref 本身先用 `git cat-file -e <ref>^{commit}` 校验：ref 不存在或快�
 
 `snapshot_engine.py:547-610`。用 `git ls-tree` / `git cat-file -s` / `git show`，不 restore 直接看。供前端在重放前浏览文件态决定从哪重放。
 
-### 4.5 `l2_reader.py` — L2 读取 + 预制 session seed
+### 4.5 Driver 负责原生历史
 
-#### `read_main_session_parts`（`l2_reader.py:36-82`）
+插件经 `PluginServices.replay_source` 查询来源，经 `PluginServices.fork_history` 创建分支。宿主将参数装入 `ForkRequest`，按指定的 `driver_id` 创建 Driver。驱动的 `fork_history` 返回 `ForkResult`，插件只接收新原生 ID 和环境变量。输入输出类型见 [driver/transcript/replay.py](../../kernel/src/workflow_controller/driver/transcript/replay.py)。
 
-读 opencode.db 主 session 的 part 流，按 `ORDER BY time_created ASC, id ASC` 排序。截断三选一（优先级 `exclude_message_id` > `exclude_part_id` > `up_to_part_id`）——见 §3.3。
+#### OpenCode
 
-#### `find_main_part_id_for_subagent` / `find_exclude_message_id`
+[driver/opencode/replay.py](../../kernel/src/workflow_controller/driver/opencode/replay.py) 的 `fork_history` 在源目录存在分支库时优先读取该库，支持重建会话的重放和分支上的再次重放。其他会话沿用来源环境。目标库必须独立且尚未使用。
 
-`l2_reader.py:108-165`。前者定位「`state.output` 含子 session id 的 `task` part」（§3.4 硬约束），后者取该 part 所属的 `message_id` 供 message 级截断。`find_exclude_message_id` 失败时返回 `None`，调用方退化为 part 级截断。
+1. 中间检查点按 §3.3 和 §3.4 定位派发边界。终态检查点跳过边界排除。
+2. `init_fork_db_from_source` 以只读方式打开模板，按依赖顺序复制表、视图、索引和触发器，保留 `user_version`、迁移信息和指定的全局元数据。新库的历史由本次写入提供。
+3. `seed_prebuilt_session` 将保留的片段和所属消息一起写入新库，维持 `message_id` 和 `parentID` 引用。新会话 ID 采用 `ses_tb_` 前缀，`parent_id` 置空，工作目录改为分支目录。
+4. 驱动设置 `XDG_DATA_HOME` 指向分支内的 `.workflow-controller/`。它会尝试复制宿主的 `auth.json`，并在分支内写入 `.opencode/opencode.json`。此配置可能允许访问工作区以外的路径，详见 §9.6。
 
-#### `_init_fork_db_from_source`（`l2_reader.py:196-267`）
+#### Claude CLI
 
-```python
-src.backup(dest)   # SQLite backup API，含 WAL 数据，比 shutil.copyfile 更可靠
-# 按 FK 依赖反序清空 session 范围表行（_FORK_DB_CLEANUP_TABLES）
-# VACUUM 回收 free page（~2GB host db 清空后仍是 ~2GB 空洞）
-# schema 自检：发现未知表时 warning（防 opencode schema 漂移新增 session 范围表残留）
-```
+[driver/claude/replay.py](../../kernel/src/workflow_controller/driver/claude/replay.py) 根据来源原生 ID、工作目录与环境定位 JSONL。中间检查点取检查点时间之前、匹配子 Agent 类型的最近一次 `Agent` 或 `Task` 工具调用，允许的时间差为快照超时加 30 秒。驱动保留派发行之前的历史。终态检查点保留全部完整记录。缺少源文件、找不到匹配的派发或截断后没有用户消息会导致重放失败。
 
-清理表清单**硬编码**（`l2_reader.py:182-188`），不动态发现全删——未来 opencode 可能新增非 session 范围的系统表（缓存/开关/全局配置），全删会破坏功能。未知表改用 schema 自检 + warning（`l2_reader.py:248-263`），让开发者评估是否加进清理清单。
+驱动为分支分配 UUID，把原生记录中的 `sessionId` 改为新值，并将 JSONL 写到 `<fork_cwd>/.workflow-controller/claude/projects/` 下。它把 `CLAUDE_CONFIG_DIR` 指向这份私有配置，按需复制来源配置和凭据。分支目录可能包含敏感文件。
 
-#### `seed_prebuilt_session`（`l2_reader.py:270-514`）
-
-整个重放里最复杂的函数，干 6 件事：
-
-1. **读写分离**：`source_env`（读 origin 的 db）与 `env`（写 fork 的 db）可不同；`env≠source_env` 且 fork db 不存在时调 `_init_fork_db_from_source`。
-2. **读源 session 行**（动态适配 schema 漂移）：`PRAGMA table_info(session)` 拿列名列表，`SELECT <cols> FROM session WHERE id=?`。
-3. **override 字段**：新 id、新 title、`parent_id=NULL`（重放 session 是顶层 workflow，不是源 session 的子 agent——否则 opencode 的 `task` 工具按 `parentID` 链算 subagent depth，重放 session 被算作 depth 1 → `subagent_depth` 默认 1 已满 → 无法再派 subagent）、fresh timestamps、`directory=path=fork_cwd`。
-4. **读截断后的 part 流**（message 级优先）+ 读 kept parts 所属的 message 行（role/parentID 链）。**必须复制 message 行**——否则 parts 的 `message_id` 悬空，opencode `--session` resume 无法重建对话 → 子进程活但零输出悬死。
-5. **路径重写**（`l2_reader.py:531-616`）：part/message 的 `data` JSON 树里，路径字段（`_PATH_FIELDS = filePath/path/filepath/directory/cwd/absPath/workdir`）做 `Path.resolve` + `is_relative_to(origin_cwd)` prefix 比对，命中替换为 `fork_cwd/rel`；**所有**其他字符串值做 path-prefix-aware 字符串替换（负向先行断言 `(?![a-zA-Z0-9_.-])`，消除 `/foo/bar` 匹配 `/foo/bar-baz` 的子串误伤）。**`origin_cwd` 是 source session 行的 `directory` 字段**——重建 session 的 `directory` 已被 `L2Transcriber` 改写为 `target_cwd`（见 §5.3），所以 seed 期 rewrite 只能把 `target_cwd/*` → `fork_cwd/*`；要消除原始 `origin_cwd/*`（cannbot 真实 cwd）路径，**必须由 `L2Transcriber` 在转写时把所有 `cannbot_origin_cwd/*` 字符串重写到 `target_cwd/*`**（见 §5.3 「全字段路径重写」）。若 transcriber 漏改字段，seed 期 rewrite 无法补救——worker 会在 L2 里看到原始 `cannbot_origin_cwd/*` 路径并直接读写原目录（**fs 并未隔离原目录**：origin cwd 是普通目录，worker 进程有权限访问），污染 ground truth。若不 rewrite，resume 后主 agent 沿用旧绝对路径读写 → 文件落到源目录而非 fork cwd → 快照引擎镜像 fork cwd 捕获不到 subagent 新产物 → 重放 session 的检查点不含新文件。
-6. **写入 fork db**：session 行（`INSERT OR REPLACE`）、part 行（新 part id + 新 session_id，保留 message_id/time/data）、message 行（保留原 id 使 parts 引用有效，改 session_id 指向新 session）。写入失败 best-effort 回滚（删可能写入的新行），记 `_last_seed_error`。
+两条路径都使用 [driver/transcript/paths.py](../../kernel/src/workflow_controller/driver/transcript/paths.py) 将原工作目录的引用改到分支目录，覆盖结构化路径字段、正文和嵌套工具参数。路径改写只改变对话记录里的引用，文件访问范围仍取决于运行时权限。
 
 ### 4.6 `traceback_runner.py` — 透明重放编排
 
-`TracebackRunner.run`（`traceback_runner.py:105-334`）7 步：
+#### 前置校验
 
-#### Step 1-2：查检查点 + 解析 origin session
+`TracebackRunner._preflight` 验证检查点归属和 `git_ref`，经 `PluginServices.find_session` 获取内存会话。会话已离开内存时，经 `load_roster_session` 读取持久化配置和 `native_session_id`。缺少有效文件快照、原生会话 ID 或来源仍在运行时拒绝重放。
 
-```python
-cp = self._plugin._cp_store_for_session(origin_session_id).get_sync(checkpoint_id)
-if cp is None: return {"ok": False, "error": "checkpoint not found"}
-if not cp.git_ref: return {"ok": False, "error": "no git_ref ... cannot replay"}
-```
+来源优先使用 `driver_id`，旧记录回退到配置的 `runtime`。两项都缺失时由宿主识别原生记录。当前支持 `claude_cli` 和 `opencode` 两种来源。有效目标运行时必须与来源一致，环境变量导致的冲突同样会被拒绝。
 
-`git_ref` 为空（`status=timeout/unavailable`）的检查点不可重放——文件态没存住。解析 origin session（`traceback_runner.py:131-156`）两条路径：在 pool 里直接拿 `origin.config` `model_copy(deep=True)`；重启后不在 pool 从 `event_router.get_session()` 读持久化的 `config_json`，反序列化 `SessionConfig(**cfg_dict)`。**完整继承** origin 的 `loop` / `system_prompt` / `stages` / `criteria` / `model` / `permission_mode` / `allowed_tools` / `skills_path` / `agents_path` / `extra_dirs` / `hooks` / `handoff_prompt_path` / `continuation_prompt_path`——不硬编码，iteration>1 的 prompt 走 origin 的 Jinja 模板。约束：仅对已整体跑完的 session 重放（`traceback_runner.py:166-167`）。
+#### 恢复文件和准备分支
 
-#### Step 3：restore 文件态 → fork cwd + git 软沙箱
+`_make_fork_cwd` 在系统临时目录创建 `workflow-controller-tb-<随机串>/cwd/` 并解析真实路径。插件恢复检查点的文件快照，优先采用快照中保存的 Git 历史，再按配置尝试复制源项目的 Git 历史，必要时执行 `git init`。插件随后将来源 ID、原工作目录、原环境和检查点交给宿主创建历史分支，详见 §4.5。
 
-布局约定（`traceback_runner.py:172-182`）：
+#### 启动续跑
 
-```
-/var/folders/.../T/opsbot-tb-<id>/   ← fork_root（tempfile.mkdtemp）
-└── cwd/                              ← fork_cwd（snapshot restore 目标 + worker --dir）
-    ├── .opsbot/opencode/opencode.db  ← 本 fork 独立 opencode.db（seed 写入）
-    ├── .opsbot/snapshots/            ← 本 fork 独立快照仓（fork 的 fork 用）
-    ├── .opencode/                     ← 随快照恢复（含 opencode.json 权限配置）
-    └── <工程文件>                     ← 检查点时刻的文件态
-```
-
-- **为什么 `fork_root/cwd/` 而不是直接 `fork_root/`？** 防 worker `ls ..` 看到 host tempdir 下兄弟 fork 的目录（跨重放泄漏）。`cwd/` 的父目录只有 `cwd/` 自己。
-- **为什么 `resolve()`？** 见 `traceback_runner.py:185-190`：opencode 对 `--dir` 做 symlink 展开（macOS `/var`→`/private/var`）算 project worktree。若 fork_cwd 未 resolve，seeded `session.directory` 与 L2 路径不匹配 opencode 的 resolved project worktree → fork cwd 内的文件访问被判 `external_directory` → 弹权限询问 → headless 无用户 → 工具调用悬死。
-
-Step 3b `_init_git_sandbox`（`traceback_runner.py:336-433`）在 fork cwd 内建可用的 git 工作树——`.git` 在快照 ignore 列表 → 快照恢复后 fork_cwd 无 git 历史 → worker 的 `git log`/`git diff`/`git commit` 失败。处理：
-
-- 若 origin `.git` 存在且不超 `git_history_max_mb` 阈值：复制到 `fork_cwd/.git`，让 worker 继承完整 git 历史；
-- 超阈值：跳过 copy，退化为 `git init`（无历史空树）；
-- copy 后 `git remote rm` 逐一移除 remote，防 worker `git fetch` 误连外部；
-- `git add -A && git commit --allow-empty` 把检查点时刻的文件态作为 baseline commit，让 `git status` 干净、历史连续。
-
-#### Step 4：读 L2 + 定位 message 级截断点
-
-`_resolve_origin_env`（`traceback_runner.py:78-103`）按 origin cwd 定位 origin 的 opencode.db 所在 env——支持嵌套重放。终态检查点（`is_final=True`）不排除任何 part，保留完整对话史 → 让重放 session 从原始 workflow 跑完后的最终文件态继续。
-
-#### Step 5：seed 预制 session → fork 独立 opencode.db
-
-见 §4.5。fork_env = `{"XDG_DATA_HOME": str(fork_cwd / ".opsbot")}` 注入 seed，让 worker 子进程的 opencode.db 指向 fork 独立路径。
-
-#### Step 6：构造 SessionConfig + 权限配置
+插件继承源会话配置，按分支更新工作目录、运行时、初始提示和环境。分支有独立的运行归属，`birth_traceback` 保存来源。设置覆盖项时采用用户指定值。未明确覆盖 `max_iterations` 且已有循环配置时，增加 10 轮余量。
 
 ```python
-base_config.initial_prompt = _TRACEBACK_CONTINUE_PROMPT   # "请继续你之前的工作。"
-base_config.env_overrides = dict(fork_env)
-# loop / max_iterations —— replay 直接继承 import 时固化的 LoopConfig，不做任何修改。
-# import 时从 checkpoints 推导 max_iterations（见 §4.5），replay 无需再处理。
-```
-
-**权限配置**（`_write_permission_config`，`traceback_runner.py:466-502`）：seed 的 session 行从 origin 克隆，`project_id` 继承自 origin → 指向 origin 的 project worktree，非 fork cwd。opencode 据此把 fork cwd 内的文件访问判为 `external_directory` → 默认 action `ask` → 等用户确认 → headless 无用户 → **subagent 工具调用悬死**（工具 status 永远停在 running）。在 `<fork_cwd>/.opencode/opencode.json` 写 `{"permission": {"external_directory": "allow"}}` 绕过。**安全**：fork cwd 是隔离 tempdir（快照恢复目标 + git 软沙箱 + 快照隔离），worker 无法逃逸。这条配置修 main agent 继承的 project_id 不匹配；上方的 `resolve(fork_root)` 修 subagent 的 tool call 路径不匹配——两者结合消除悬死。
-
-#### Step 7：起新 session
-
-```python
-session = await orch.start_session_with_resume(
+session = await self._services.start_resumed_session(
     config,
-    resume_native_session_id=resume_id,                       # seeded 的 ses_tb_xxx
+    resume_native_session_id=seed.new_native_session_id,
     plugin_metadata={"agent_traceback": {"birth_traceback": birth}},
     start_action="traceback_session_started",
-    inherit_overlays_from=origin_session_id,                # 继承 origin 的 subagent hints + 全局指令
-    initial_current_iteration=int(cp.iteration) if cp.iteration else None,
+    inherit_overlays_from=pre.origin_session_id,
+    initial_current_iteration=int(pre.cp.iteration) if pre.cp.iteration else None,
 )
-self._plugin.register_fork_root(session.id, str(fork_root))  # 清理责任移交 on_session_delete
 ```
 
-`inherit_overlays_from`：继承 origin session 的 session-scoped subagent hints + 全局 instructions——否则在 origin 重放前注册的 hint 到不了新 replay session，re-called subagent 的 system prompt 会丢用户的诊断。成功后 `register_fork_root` 把 `fork_session_id → fork_root` 登记到 in-memory map，由 `on_session_delete` 在 fork session 被显式删除时 rmtree。进程崩溃残留由启动期 `_reap_orphan_fork_roots` 按 TTL 后备清理。
+成功后，插件用 `register_fork_root` 登记临时目录并在删除会话时清理。启动前失败或取消时，`_execute_replay` 的 `finally` 清理未登记目录。启动时的孤儿目录回收器按配置的保留期处理崩溃残留。
 
 ### 4.7 `web_api.py` — FastAPI router
 
-`web_api.py:37-107`，5 个端点：
+`web_api.build_router` 注册以下端点。
 
 | Method | Path | 用途 |
 |---|---|---|
-| GET | `/api/sessions/{sid}/checkpoints` | 列检查点（供前端拓扑图节点点选） |
+| GET | `/api/sessions/{sid}/checkpoints` | 列出检查点 |
+| GET | `/api/sessions/{sid}/traceback/runtime` | 获取源会话的重放运行时 |
 | POST | `/api/sessions/{sid}/traceback` | 发起重放，body `{checkpoint_id, runtime?}` |
 | GET | `/api/sessions/{sid}/checkpoints/{cpid}/files` | 列某检查点文件态直接子项（`?path=<sub>` 下钻） |
 | GET | `/api/sessions/{sid}/checkpoints/{cpid}/file` | 读某检查点单文件内容（`?path=<rel>`） |
-| POST | `/api/sessions/import-db` | 从 cannbot db 重建，body `{db_path, target_cwd, confirm: true}`；仅回环客户端，`reconstruct.enabled: false` 时拒绝 |
+| POST | `/api/sessions/import-db` | 由归档重建，要求回环客户端、`confirm: true` 并启用 `reconstruct.enabled` |
+| GET | `/api/sessions/import-db/log` | 按 `target_cwd` 读取导入日志 |
 
 **插件 reload 友好**（`web_api.py`）：路由在 app 启动时注册一次，闭包持有**按名解析插件的回调**（`PluginServices.plugin_by_name`）而非插件实例。每个请求经该回调解析当前已加载的 `agent_traceback` 实例——Settings 页 runtime `reload_plugin`（卸载旧、装入新）后，API 端点仍然落到**活跃**实例，不会指向已卸载的实例。
 
@@ -422,7 +357,7 @@ self._plugin.register_fork_root(session.id, str(fork_root))  # 清理责任移�
 
 ### 4.8 `session_reconstructor/` — db 重建子包
 
-挂在现有 `agent_traceback` 插件下，与 traceback 共享 `SnapshotEngine` / `CheckpointStore` / `l2_reader`。
+重建与检查点重放共享 `SnapshotEngine` 和 `CheckpointStore`，原生历史写入由 Driver 提供。
 
 #### 4.8.1 `db_reader.py` — 时间线交错排序
 
@@ -451,38 +386,25 @@ self._plugin.register_fork_root(session.id, str(fork_root))  # 清理责任移�
 
 `_iso_to_ms`（`db_reader.py:69-97`）**手算** UTC 而非用 `datetime.fromisoformat`——样例 db 全部以 `Z` 结尾（UTC），用 `calendar.timegm` 公式避免 `datetime` 时区设置差异，毫秒部分补齐到 3 位（`frac + "000")[:3]`）。失败返回 0（排序时退到最早），保证不抛。
 
-#### 4.8.2 `l2_transcriber.py` — 转写对话态
+#### 4.8.2 `l2_transcriber.py` 与历史写入
 
-**只转写主 agent**（`l2_transcriber.py:137`）——`TracebackRunner` 重放时只读主 session 的 part 流，子 agent 由主 agent 重新派发（`task` part 的 `state.output` 引用子 session id，重放时主 agent 自然 re-call）。
+`build_history` 按原始顺序收集主 Agent 的 Turn，并以 `turnId` 关联工具调用。插件将 `<thinking>` 内容与正文分开，按桥表或参数解析子会话 ID，将工具参数解码为 JSON 值。归档中多个 Turn 的时间可能都等于导出时间，有工具调用时优先使用第一个有效的工具开始时间。子 Agent 的文件操作仍交给文件重建器。
 
-转写映射（`l2_transcriber.py:147-187`）：
+插件使用 [plugin/session_history.py](../../kernel/src/workflow_controller/plugin/session_history.py) 定义的 `SessionHistory`、`HistoryMessage` 和 `HistoryToolCall` 传递数据。它经 `PluginServices.history_writer()` 请求目标 Driver，调用 `write_session(history, target_cwd=..., source_db=...)`。归档即使来自 `claude-code-proxy`，重建出的目标会话也使用 OpenCode。
 
-| cannbot Turn | opencode message + part |
+[driver/opencode/writer.py](../../kernel/src/workflow_controller/driver/opencode/writer.py) 将输入整理为原生记录。
+
+| 输入 | OpenCode 写入规则 |
 |---|---|
-| `Turn(role=user, content=prompt)` | 1 message(role=user) + 1 part(type=text) |
-| `Turn(role=assistant, content="<thinking>…</thinking>正文")` | 1 message(role=assistant) + 若干 part：每个 `<thinking>` 块一个 `reasoning` part + 去掉 thinking 的正文一个 `text` part（非空才发） |
-| `Turn(role=assistant)` + 关联 ToolCall 列表 | 上述 reasoning/text part + 每个 ToolCall 一个 `tool` part |
+| 用户消息 | 保存正文，过滤已由工具输出表达的回注行。后续消息 ID 沿用来源序号 |
+| 助手消息 | 创建步骤起止片段，保留思考、正文及工具顺序，关联最近的用户消息 |
+| 工具调用 | 保存原生调用 ID、参数、结果、状态和时间。补充缺失的子会话引用，见 §3.4 |
 
-`<thinking>` 块用正则 `_THINKING_RE = re.compile(r"<thinking>(?P<text>.*?)</thinking>", re.DOTALL | re.IGNORECASE)`（`l2_transcriber.py:34`）非贪婪匹配，跨行覆盖。正文 = 去掉所有 thinking 块后 `.strip()`，空正文不发 text part 避免噪声。
+写入器将原工作目录引用改为 `target_cwd`，包括正文、思考内容、嵌套工具参数和输出。后续重放会再次将 `target_cwd` 改为新分支路径。两个阶段都需要处理各自的来源路径。
 
-**task part 的 `state.output` 必须含子 session id**（§3.4 硬约束）显式回退（`l2_transcriber.py:327-336`）。同时把 `sub_sid → part_id` 记进 `task_part_ids` 映射，供检查点推导**预填** `main_part_id`——免得重放时再 `find_main_part_id_for_subagent` 查一次。
+驱动在目标库的同级临时目录内初始化新库，沿用 §4.5 的结构复制逻辑。它按模板实际列写入占位项目和会话记录，拒绝源目标指向同一库或目标路径越出工作区。成功提交新库后才替换上一次导入的目标库。`SessionWriteResult` 返回输出路径、隔离环境、消息和片段数，以及供检查点推导使用的 `task_part_ids`。
 
-**全字段路径重写**：`L2Transcriber` 在转写时**必须把 `cannbot_origin_cwd/*` 字符串重写到 `target_cwd/*`**，覆盖**所有可能被 worker LLM 看到并复用的字段**——不止 `task` 工具的 `prompt`/`summary`/`output`，还包括：
-- `text` / `reasoning` part 的正文（worker 推理时会引用这些路径）
-- **所有** tool 的 `state.input`（如 `bash.command`、`edit.filePath`/`oldString`/`newString`、`write.path`、`read.filePath` 等）
-- **所有** tool 的 `state.output`（如 `bash` 的 stdout、`read` 的文件内容——其中常含绝对路径）
-
-实现：递归 walk `args_obj` / `output_str` / `body` / `ttext` 的 JSON 树（dict+list+str），对**每个字符串值**做 path-prefix-aware 替换（与 `l2_reader._rewrite_content_string` 同算法：负向先行断言 `(?![a-zA-Z0-9_.-])` 防子串误伤）。`_rewrite_prompt_paths` 是字符串级 helper；`_rewrite_obj_paths` 递归到字符串级。
-
-**为什么 seed 期的 rewrite 不能补救**：`l2_reader.seed_prebuilt_session` 的 rewrite 以 source session 行的 `directory` 为 `origin_cwd`——重建 session 的 `directory` 已是 `target_cwd`（如 `/root/.../ops3_reconstruct`），所以 seed 只能把 `target_cwd/*` → `fork_cwd/*`。原始 `cannbot_origin_cwd/*`（如 `/root/.../ops1`）路径若残留，seed 无法识别。**fs 也未隔离**：origin cwd 是普通目录，worker 进程对其有读写权限——若 transcriber 漏改，worker 会直接读写 origin cwd 的真实文件（**污染 ground truth**）。因此 transcriber 是唯一能彻底消除 origin 路径的环节。
-
-**opencode.db 初始化复用 `_init_fork_db_from_source`**（`l2_transcriber.py:119-131`）：不能裸建 `CREATE TABLE session (...)`——真实 opencode 打开 fork db 时不重跑 CREATE TABLE（依赖 `__drizzle_migrations` 版本号）；裸建表会让 opencode 认为是旧版 db 触发迁移，破坏 schema。**显式校验 source 存在**：`sqlite3.connect` 对不存在文件会建空 db，让 backup 看似成功但产出缺 schema——transcriber 早抛 `RuntimeError` 让 orchestrator 上报根因。**重复导入幂等（整库覆盖）**：schema 回放要求空 dest，而 `target_cwd` 由用户传入、可重复指向同一目录（`/api/sessions/import-db`），故 `transcribe()` 在 init 前先删旧 dest（含 `-wal`/`-shm`）——否则同 `target_cwd` 二次导入时首个 `CREATE TABLE` 撞 `table already exists` 失败，且失败清理会把**上次成功导入的有效 dest 一并误删**（events.db 注册项悬空指向不存在的 db）。先删后建等价恢复旧 `src.backup(dest)` 的覆盖语义：transcribe 本就写全量新 session，dest 最终只含本次导入的 session；kill -9 中断残骸同样被清掉。
-
-写入用动态列发现（`_insert_row`，`l2_transcriber.py:494-507`）：`PRAGMA table_info(<table>)` 拿列名 → `INSERT OR REPLACE`，schema 漂移友好。
-
-**占位 project 行**（`l2_transcriber.py:466-491`）：opencode 真实 schema 的 `session.project_id` 是 NOT NULL FK 指向 `project.id`。转写器 upsert 一行占位 project（`worktree=target_cwd`、`name="[reconstructed] <basename>"`），让 session 行能 INSERT。
-
-**LoopConfig 从 checkpoints 推导**（`orchestrator._build_session_config`）：cannbot db 不存 opsbot `LoopConfig`，若仅依赖 `target_cwd/opsbot.yaml`，yaml 不存在时 `loop=None` → replay 时 `loop.py` 默认 `max_iterations=10`，而检查点 `cp.iteration` 可能远大于 10（如 cp_025 iter=25）→ 首轮即触发 `max_iterations` 停。**解法**：import 时 `checkpoints` 已在手上（每个 `cp.iteration` 是主 agent 第 N 次 task 派发，最大值即原始 session 实际总轮数），`_build_session_config` 取 `max(最大 cp.iteration, 10)` 作为 `max_iterations`，构造非 None 的 `LoopConfig`。yaml 配了 `loop.max_iterations` 时 yaml 优先（用户显式覆盖）。replay 直接继承固化的 `config_json`，不再做任何修改。
+`ReconstructOrchestrator._build_session_config` 优先采用 `target_cwd/workflow-controller.yaml` 的循环配置。未配置时根据检查点推导 `max_iterations`，下限为 10。
 
 #### 4.8.3 `file_state_rebuilder.py` — 逐字节重放
 
@@ -520,7 +442,7 @@ git commit hash 保真（`file_state_rebuilder.py:255-290`）：git commit 的 h
 
 #### 4.8.4 `checkpoint_deriver.py` — 检查点推导
 
-`CheckpointDeriver.derive`（`checkpoint_deriver.py:49-146`）输入：`timeline` / `file_states`（重放产出的 `CheckpointFileState` 列表，含 git_ref）/ `task_part_ids`（转写器产出的 `{subagent_sdk_id → main_task_part_id}`）/ `session_id` / `native_session_id` / `bridges`。
+`CheckpointDeriver.derive`（`checkpoint_deriver.py:49-146`）输入：`timeline` / `file_states`（重放产出的 `CheckpointFileState` 列表，含 git_ref）/ `task_part_ids`（目标 Driver 返回的 `{子会话 ID → 主会话派发片段 ID}`）/ `session_id` / `native_session_id` / `bridges`。
 
 按 `file_states` 里 `trigger=subagent_start` 的 `checkpoint_index` 顺序遍历，每条构造一个 `Checkpoint` 行；末尾追加 `trigger=session_complete` 终态检查点。**关键回退**（`checkpoint_deriver.py:90-98`）：若 timeline 主 task 边界数 ≠ file_states 的 subagent_start 数（重放与转写偶尔对不齐），**以 file_states 为准**（重放才是真相）+ warning——避免 git_ref 错配。
 
@@ -528,53 +450,28 @@ git commit hash 保真（`file_state_rebuilder.py:255-290`）：git commit 的 h
 
 #### 4.8.5 `orchestrator.py` — 编排 + 注册
 
-`ReconstructOrchestrator.import_session`（`orchestrator.py:56-228`）编排五步，外加合成历史事件。`import_session` 整体 try/except，失败返回 `{"ok": False, "error": "..."}` 不抛——不让重建崩掉调用方。
+`ReconstructOrchestrator.import_session` 对同一目标目录互斥执行。原生写库和文件重建都移到工作线程。检查点先以临时会话 ID 推导，待 `PluginServices.create_session` 返回后，使用 `dataclasses.replace` 回填真实 ID。
 
-**临时 session_id → 真实 session.id 的回填**（`orchestrator.py:136-147, 185-191`）：`Checkpoint` 是 `@dataclass(frozen=True)`，无法原地改字段。检查点推导时 `session_id` 还未知（`pool.create` 后才知道）——先用 `rc_temp_<sdk[:12]>` 占位，`pool.create` 拿到真实 `session.id` 后用 `dataclasses.replace` 重建指向真实 session.id（`_replace_session_id`，`orchestrator.py:443-446`）。这避免了「先 pool.create 再 derive」的循环依赖。
+注册时保留驱动返回的 `env_overrides`，将 `driver_id="opencode"`、`native_session_id` 和 `birth_traceback` 写入会话记录并持久化。`PluginServices.events_db_path(session.id)` 返回守护进程的事件库，插件在该库保存检查点。原生会话库和快照仓位于 `<target_cwd>/.workflow-controller/`，项目 Git 仓库位于 `<target_cwd>/.git/`。
 
-**events.db 路径与插件读路径同源**（`orchestrator.py`）：
+**`_synthesize_historical_events`**：重建 session 无实时 driver 事件流，但 front-end「概览」tab 从 events 表的 subagent/step_finish 事件派生数据。**以 InteractionBridge 为驱动源**（bridge 是派发关系的完备真相，覆盖主/子/孙全层级）：每条含 `subagentSessionId` 的 bridge → 一对 SUBAGENT 事件（start/stop），时间戳用 bridge 的 `dispatchTimestamp`/`responseTimestamp`（比派发 ToolCall 的 `startedAt`/`completedAt` 可靠——cpx db 的 ToolCall 完成时刻会被钉到 query 结束或塌缩成毫秒级），token 用 `subagentTokens`，类型/名称用 `subagentType`/`subagentName`（`agent_name` 进事件 data，前端拓扑 label 优先用它）；start 事件另携带 `parent_agent_id`（派发者 agent id，主 agent 派发为空串）供前端拓扑边层级化，父级真相取 timeline 派发条目的 `subagent_session_id`——其语义随 role 而异（子 agent 的 task 条目携带所属会话 id = 派发者；主 agent 的 task 条目携带被派发子会话 id，是检查点链路语义，不可当父级），bridge-only 场景（派发 ToolCall 行缺失）回退 `dispatchTurnId → Turn.subagentSessionId` 索引，两级均无时回退空串（挂到 main）——**不可用 `bridge.dispatchExecutionId` 判父级**（cpx 录制形态下恒指根 execution，孙 agent 的 bridge 也指向 main 的 execution）；timeline 里能定位到的派发 ToolCall 提供后备时间戳，start 的完整回退链为 `dispatchTimestamp → startedAt → completedAt → 子 agent 首条 timeline entry 的 ts`（子 turn `createdAt`——旧 db 的派发 ToolCall 两列时间戳可能均为 NULL，缺这级回退会让子代理节点整条从拓扑消失）。stop 的回退：bridge `status=completed` 或无 bridge（纯 timeline 驱动）时回退 `completedAt`、再退 start_ms（重建 session 是已跑完态，stop 缺失会让节点一直显示 running）；仅 bridge 声明未返回（`status=dispatched` 且无 `responseTimestamp`）→ 只发 start，节点由前端按 session 终态归档为 stopped。bridge 表整体缺失时回退纯 timeline 驱动（主 agent 每个 `task` tool call → 一对事件）。末尾一个 `STEP_FINISH` 事件，`num_turns` = 主 agent turn 数，`usage` 留 0。Phase 1.7 前合成的是 RESULT 事件；Phase 1.7 后改合成 `STEP_FINISH`，与 driver 产出对齐。
 
-```python
-events_db_path = self._orch.event_router.db_path_for(session.id)
-cp_store = CheckpointStore(events_db_path)
-```
-
-`db_path_for` 恒解析守护进程库，检查点写入与插件读路径（`plugin.py` 的
-`_cp_store_for_session`）同源。`opencode.db` / `snapshots/.git` / 项目 `.git`
-仍在 `<target_cwd>/.opsbot/` 下——会话态与文件态跟 cwd 走，会话记录与检查点跟
-守护进程库走。
-
-**`_synthesize_historical_events`**（`orchestrator.py:363-538`）：重建 session 无实时 driver 事件流，但 front-end「概览」tab 从 events 表的 subagent/step_finish 事件派生数据。**以 InteractionBridge 为驱动源**（bridge 是派发关系的完备真相，覆盖主/子/孙全层级）：每条含 `subagentSessionId` 的 bridge → 一对 SUBAGENT 事件（start/stop），时间戳用 bridge 的 `dispatchTimestamp`/`responseTimestamp`（比派发 ToolCall 的 `startedAt`/`completedAt` 可靠——cpx db 的 ToolCall 完成时刻会被钉到 query 结束或塌缩成毫秒级），token 用 `subagentTokens`，类型/名称用 `subagentType`/`subagentName`（`agent_name` 进事件 data，前端拓扑 label 优先用它）；start 事件另携带 `parent_agent_id`（派发者 agent id，主 agent 派发为空串）供前端拓扑边层级化，父级真相取 timeline 派发条目的 `subagent_session_id`——其语义随 role 而异（子 agent 的 task 条目携带所属会话 id = 派发者；主 agent 的 task 条目携带被派发子会话 id，是检查点链路语义，不可当父级），bridge-only 场景（派发 ToolCall 行缺失）回退 `dispatchTurnId → Turn.subagentSessionId` 索引，两级均无时回退空串（挂到 main）——**不可用 `bridge.dispatchExecutionId` 判父级**（cpx 录制形态下恒指根 execution，孙 agent 的 bridge 也指向 main 的 execution）；timeline 里能定位到的派发 ToolCall 提供后备时间戳，start 的完整回退链为 `dispatchTimestamp → startedAt → completedAt → 子 agent 首条 timeline entry 的 ts`（子 turn `createdAt`——旧 db 的派发 ToolCall 两列时间戳可能均为 NULL，缺这级回退会让子代理节点整条从拓扑消失）。stop 的回退：bridge `status=completed` 或无 bridge（纯 timeline 驱动）时回退 `completedAt`、再退 start_ms（重建 session 是已跑完态，stop 缺失会让节点一直显示 running）；仅 bridge 声明未返回（`status=dispatched` 且无 `responseTimestamp`）→ 只发 start，节点由前端按 session 终态归档为 stopped。bridge 表整体缺失时回退纯 timeline 驱动（主 agent 每个 `task` tool call → 一对事件）。末尾一个 `STEP_FINISH` 事件，`num_turns` = 主 agent turn 数，`usage` 留 0。Phase 1.7 前合成的是 RESULT 事件；Phase 1.7 后改合成 `STEP_FINISH`，与 driver 产出对齐。
-
-> **拓扑层级（孙 agent 边层级化）**：嵌套派发（子 agent 派孙 agent）时，孙 agent 的 start 事件携带 `parent_agent_id`（见上），前端 `useTopology` 以它决定 dispatch 边的 `fromId`（字段缺失或父节点未注册时回退 `main`，兼容实时 driver 旧事件），`AgentTopologyGraph` 按 dispatch 边构建层级树：深度分行、tidy-tree 叶子槽位定位（父节点居中于子节点之上），孙 agent 渲染为其派发者的直接子节点，dispatch 边自真实父节点底部引出。实时路径（opencode runtime）由 driver 轮询器递归发现全层级后代并在 start 事件携带 `parent_agent_id`（`SubagentTracker` 透传），孙 agent 的 stop 在其父会话 part 流里检测补发——见 `../../../docs/ARCHITECTURE.md` §4.7；claude_sdk 实时事件暂无 parent 信息，孙 agent 仍挂 main（前端回退兼容）。
+> **拓扑层级（孙 agent 边层级化）**：嵌套派发（子 agent 派孙 agent）时，孙 agent 的 start 事件携带 `parent_agent_id`（见上），前端 `useTopology` 以它决定 dispatch 边的 `fromId`（字段缺失或父节点未注册时回退 `main`，兼容实时 driver 旧事件），`AgentTopologyGraph` 按 dispatch 边构建层级树：深度分行、tidy-tree 叶子槽位定位（父节点居中于子节点之上），孙 agent 渲染为其派发者的直接子节点，dispatch 边自真实父节点底部引出。OpenCode Driver 轮询后代会话并报告父级。Claude CLI 与 SDK 通过 `ClaudeSubagentLineage` 关联派发。缺失父级信息时前端回退到主 Agent。
 
 ---
 
 ## 5. 重建产物与实时 traceback 的同构性（核心承诺）
 
-这是整个设计**最关键的原则**。重建完成后，产出的（a）git 快照仓、（b）opencode.db、（c）`checkpoints` 表行，与一条实时跑完的 session 产生的三者**结构完全一致**：
+重建过程准备以下产物。重建会话与实时 OpenCode 会话使用同一套检查点查询、文件预览和分支重放接口。
 
 | 产物 | 路径 | 与实时同构的体现 |
 |---|---|---|
-| 快照仓 | `<target_cwd>/.opsbot/snapshots/.git` | `working/` 镜像 + 每 task 边界一 commit + 结构化 trailer message；`.git` 被 `DEFAULT_IGNORE_PATTERNS` 排除 |
-| opencode.db | `<target_cwd>/.opsbot/opencode/opencode.db` | session/message/part 行 + 占位 project；task part 的 `state.output` 含子 session id（§3.4） |
-| checkpoints 表 | 守护进程库（`event_router.db_path_for`） | `cp_rc_` 前缀 + git_ref + main_part_id 预填 + parent_checkpoint_id 链 |
+| 快照仓 | `<target_cwd>/.workflow-controller/snapshots/.git` | `working/` 镜像 + 每 task 边界一 commit + 结构化 trailer message；`.git` 被 `DEFAULT_IGNORE_PATTERNS` 排除 |
+| opencode.db | `<target_cwd>/.workflow-controller/opencode/opencode.db` | session/message/part 行 + 占位 project；task part 的 `state.output` 含子 session id（§3.4） |
+| checkpoints 表 | 守护进程库（`PluginServices.events_db_path`） | `cp_rc_` 前缀 + git_ref + main_part_id 预填 + parent_checkpoint_id 链 |
 | 项目 `.git` | `<target_cwd>/.git` | session 内 git 命令重放重建（含 hash 保真） |
 
-因此 `TracebackRunner`、`web_api`、`list_checkpoint_files` 等下游链路**零改动复用**：
-
-```
-用户点检查点「重放」
-  → TracebackRunner.run(origin_session_id, checkpoint_id)   ← 零改动
-    1. cp = CheckpointStore.get(checkpoint_id) → git_ref + main_part_id + agent_id
-    2. SnapshotEngine.restore(git_ref, fork_cwd) → 从重建快照仓抽文件态
-    3. _resolve_origin_env(target_cwd) → 命中 <target_cwd>/.opsbot/opencode/opencode.db（重建 L2）
-    4. find_main_part_id_for_subagent / find_exclude_message_id → 在转写 part 流里定位截断点
-    5. seed_prebuilt_session → 截断 part 流写回 fork 独立 opencode.db
-    6. start_session_with_resume → 起 fork session，首轮 prompt = "请继续你之前的工作。"
-```
-
-`_resolve_origin_env`（`traceback_runner.py:78-103`）按 origin cwd 定位 opencode.db：若 `<origin_cwd>/.opsbot/opencode/opencode.db` 存在 → 视为重建/重放 session → 返回 `{"XDG_DATA_HOME":"<origin_cwd>/.opsbot"}`。重建产出的 opencode.db 恰在此路径——**天然被当作「origin」**。
+重放重建会话时，插件按检查点恢复文件并把 `main_part_id`、原生 ID 和来源环境交给 `PluginServices.fork_history`。OpenCode Driver 从重建库读取会话，将检查点之前的消息写入新分支。再次从该分支重放时，来源是该分支自己的会话库。
 
 ---
 
@@ -582,23 +479,23 @@ cp_store = CheckpointStore(events_db_path)
 
 | 决策 | 理由 | 出处 |
 |---|---|---|
-| `on_subagent_start` 是 `await` 而非 fire-and-forget | 文件态须冻结在 subagent 真正动手写之前；管道背压暂停 worker | `plugin.py:120` |
+| `on_subagent_start` 是 `await` 而非 fire-and-forget | 文件态须冻结在 subagent 真正动手写之前；管道背压暂停 worker | `plugin.py` |
 | 检查点表物理在 events.db、逻辑归插件 | `event_rowid` 双向可查、备份/迁移一致；核心 EventStore 不含 checkpoint 概念 | `checkpoint_store.py:73-91` |
 | 快照仓是独立 git repo，不是项目 `.git` | 不污染项目 git 历史；`--allow-empty` 让无变更也产生独立 commit 便于 `git log --grep` 反查 | `snapshot_engine.py:284-395` |
 | rsync 用 `--checksum` 而非 size+mtime | 避免同秒同尺寸不同内容漏掉（subagent 改一个数字常见） | `snapshot_engine.py:243-281` |
 | 30s 硬超时而非 2s | opencode poller 冷缓存时阻塞事件循环 1-2s，2s 在并发 subagent 场景会被吃光 | `snapshot_engine.py:49-58` |
 | restore 用 `git archive \| tar -x` 而非 `git checkout` | 不污染快照仓工作树；直接抽整树到任意 dest_dir | `snapshot_engine.py:497-543` |
-| 重放用 message 级截断而非 part 级 | 消除「我将调用 X」的孤儿文本，worker 不会误以为自己已派过 X | `l2_reader.py:36-82` |
-| 首轮 prompt 是通用「请继续你之前的工作」 | 透明重放：不注入重放语义，主 agent 自然续跑 | `traceback_runner.py:64` |
-| `parent_id=NULL` on seeded session | 避免被 opencode task 工具算作 depth 1 → subagent_depth 已满 → 无法再派 subagent | `l2_reader.py:375-379` |
-| fork_cwd = `fork_root/cwd/` 而非 `fork_root/` | 防 worker `ls ..` 看到 host tempdir 下兄弟 fork 目录 | `traceback_runner.py:172-182` |
-| `resolve(fork_root)` | macOS `/var→/private/var` symlink 展开，匹配 opencode 的 resolved project worktree，避免工具调用悬死 | `traceback_runner.py:185-190` |
-| 写 `.opencode/opencode.json` 设 `external_directory: allow` | seeded session 继承 origin 的 project_id → fork cwd 内访问被判 external → headless 无用户 → 悬死 | `traceback_runner.py:466-502` |
-| fork opencode.db 从 origin 整库 backup + 清行 | 保留 schema + migrations，opencode 打开 fork db 不重跑 CREATE TABLE；仅含本 fork seeded session 实现隔离 | `l2_reader.py:196-267` |
-| 路径重写：结构化 JSON walk + path-prefix-aware 字符串替换 | 路径字段做 resolve+prefix-match（防子串误伤）；所有字符串值覆盖（不限字段名）；非 origin_cwd 绝对路径显式不重写 | `l2_reader.py:531-616` |
-| `.opsbot` 在快照 ignore 列表 | 每个 fork 的 `.opsbot/` 全新 → opencode.db 独立 + 嵌套重放干净 | `snapshot_engine.py:34-47` |
-| `_init_git_sandbox` 复制 origin `.git` 后 `git remote rm` | 让 worker 继承完整 git 历史（log/diff 可用），但不带 remote（防 fetch 误连外部） | `traceback_runner.py:336-433` |
-| `_reap_orphan_fork_roots` 启动期按 TTL 扫 tempdir | 清理进程崩溃/重启后 in-memory `_fork_roots` map 丢失的 fork_root 残留（每个 ~2GB） | `plugin.py:78-116` |
+| OpenCode 按消息定位派发边界 | 保留上一个完整步骤，避免孤立的派发说明 | `driver/opencode/replay.py` |
+| 首轮 prompt 是通用「请继续你之前的工作」 | 透明重放：不注入重放语义，主 agent 自然续跑 | `traceback_runner.py` |
+| 分支会话 `parent_id=NULL` | 让 OpenCode 将分支作为顶层会话处理 | `driver/opencode/replay.py` |
+| fork_cwd = `fork_root/cwd/` 而非 `fork_root/` | 防 worker `ls ..` 看到 host tempdir 下兄弟 fork 目录 | `traceback_runner.py` |
+| `resolve(fork_root)` | macOS `/var→/private/var` symlink 展开，匹配 opencode 的 resolved project worktree，避免工具调用悬死 | `traceback_runner.py` |
+| 分支目录的运行时配置 | 让各运行时使用独立的原生会话 | `driver/claude/replay.py`、`driver/opencode/replay.py` |
+| OpenCode 复制结构及全局小表 | 保留迁移记录，排除无关会话 | `driver/opencode/replay.py` |
+| 改写历史中的工作区路径 | 工具参数和消息正文指向目标工作区 | `driver/transcript/paths.py` |
+| 快照忽略 `.workflow-controller` | 防止上一层会话库与快照仓混入新分支 | `snapshot_engine.py` |
+| `_init_git_sandbox` 复制 origin `.git` 后 `git remote rm` | 让 worker 继承完整 git 历史（log/diff 可用），但不带 remote（防 fetch 误连外部） | `traceback_runner.py` |
+| `_reap_orphan_fork_roots` 启动期按 TTL 扫 tempdir | 清理进程崩溃/重启后 in-memory `_fork_roots` map 丢失的 fork_root 残留 | `plugin.py` |
 | 双形式 `store` / `store_sync` | async 钩子内 + 同步 web/删除路径都要用同一张表 | `checkpoint_store.py:124-175` |
 | `_active_plugin` per-request 解析 | 插件 runtime reload 后 API 端点仍落到活跃实例 | `web_api.py:22-35` |
 | 重放 = 逐字节回放 `argsJson`，非 LLM 重生成 | `write`/`edit` 内容与原始逐位一致——保真的根基 | `file_state_rebuilder.py:182-221` |
@@ -607,13 +504,13 @@ cp_store = CheckpointStore(events_db_path)
 | git 命令始终重放（不受 `bash_replay_mode` 影响） | 项目 `.git` 历史重建是硬需求 | `file_state_rebuilder.py:223-253` |
 | `cp_rc_` 前缀命名空间隔离 | 与实时 `cp_<sid>_<n>` 区分，便于 Dashboard 标识 + 溯源 | `checkpoint_deriver.py:108-110` |
 | `main_part_id` 预填 | 免得重放时再 `find_main_part_id_for_subagent` 查，加速冷启动 | `checkpoint_deriver.py:117` |
-| 占位 project 行 upsert | `session.project_id` NOT NULL FK 须指向真实 project 行 | `l2_transcriber.py:466-491` |
-| 检查点写守护进程库（`db_path_for`） | 与插件读路径同源，列表/回放才查得到 | `orchestrator.py` |
-| `env_overrides={XDG_DATA_HOME: target_cwd/.opsbot}` | 让 fork worker 子进程的 opencode.db 指向重建路径 | `orchestrator.py:360` |
-| 临时 session_id 占位 + `dataclasses.replace` 回填 | 避免「先 pool.create 再 derive」的循环依赖 | `orchestrator.py:136-147, 443-446` |
+| 写入占位项目 | 保证会话的 `project_id` 指向实际存在的项目 | `driver/opencode/writer.py` |
+| 检查点写入守护进程库 | 保证列表和回放使用相同的检查点存储 | `PluginServices.events_db_path` |
+| 保留写入器返回的环境 | 重建会话续跑时找到对应的原生历史 | `SessionWriteResult.env_overrides` |
+| 临时 session_id 占位 + `dataclasses.replace` 回填 | 避免「先 pool.create 再 derive」的循环依赖 | `session_reconstructor/orchestrator.py` |
 | timeline 边界数 ≠ file_states 数时以 file_states 为准 | 重放才是真相，避免 git_ref 错配 | `checkpoint_deriver.py:90-98` |
 | `SnapshotEngine.restore` 空检查点回退 | 首个检查点常为空（subagent 前 no write），实时/重建共享 fix | `snapshot_engine.py:510-516` |
-| 重建产物与实时快照同构 | `TracebackRunner`/`web_api`/`CheckpointStore` 零改动复用 | `session_reconstructor/__init__.py` |
+| 重建保留检查点和原生会话关联 | 重建会话也能使用 `TracebackRunner`、`web_api` 和 `CheckpointStore` | `session_reconstructor/__init__.py` |
 
 ---
 
@@ -625,7 +522,7 @@ cp_store = CheckpointStore(events_db_path)
 name: agent_traceback
 version: 0.1.0
 enabled: false                 # 设为 true 才会触发 on_subagent_start 快照
-snapshot_dir: .opsbot/snapshots # 相对 project_dir
+snapshot_dir: .workflow-controller/snapshots # 相对 project_dir
 ignore: []                     # 留空则用 DEFAULT_IGNORE_PATTERNS
 snapshot_timeout_seconds: 30.0  # 单次快照硬超时（须远大于 git 本身耗时）
 # 检查点不自动清理：每个 session 的检查点持续累积，释放磁盘由用户删除 session（级联清快照仓）。
@@ -637,7 +534,7 @@ reconstruct:
   bash_replay_mode: all         # all | git_and_file_ops
   git_hash_fidelity: true       # 回填 GIT_AUTHOR_DATE/author 保 hash
   max_replay_tool_calls: 5000   # 重放上限（防巨型 db 卡死）
-  source_opencode_db: ""        # 空 → 用宿主默认 ~/.local/share/opencode/opencode.db
+  source_opencode_db: ""        # 留空时由 OpenCode Driver 定位模板库
 ```
 
 `bash_replay_mode` 两种模式：
@@ -645,40 +542,19 @@ reconstruct:
 - `all`（默认，当前阶段推荐）：全量重放——不跳过任何 bash/cd/其它命令（含 build/test/网络/python3 脚本包裹），失败/超时只记日志不中断。**git 命令无论何种模式始终重放**（`git clone/push/pull/fetch` 除外，属网络类）。
 - `git_and_file_ops`：git + 文件操作类执行，build/test/网络跳过。
 
-> **若宿主没有 `~/.local/share/opencode/opencode.db`**：把任意一台跑过 opencode 的机器的 opencode.db 拷过来，填到 `reconstruct.source_opencode_db`（只需 schema + migrations，体积无关——backup 后会清空 session 表）。
+若默认路径没有可用库，可将 `reconstruct.source_opencode_db` 设置为可信的兼容 OpenCode 模板库。写入器需要可写入 `session`、`message` 和 `part` 的表结构。该配置只选择只读模板，目标库由 Driver 在重建工作区内创建。
 
 ---
 
 ## 8. 测试套件
 
-测试在 `packages/plugins/agent-traceback/tests/`，13 个文件覆盖全部模块：
+在仓库根目录运行插件测试和驱动侧的历史读取、回放测试。
 
 ```bash
-# 全套（含重建子包）
-.venv/bin/python -m pytest packages/plugins/agent-traceback/tests/ -q
-# 期望：145 passed, 2 skipped（skip 的是需真实样例 db 的 test_sample_db_*）
-
-# 只跑重建相关
-.venv/bin/python -m pytest packages/plugins/agent-traceback/tests/test_db_reader.py \
-  packages/plugins/agent-traceback/tests/test_l2_transcriber.py \
-  packages/plugins/agent-traceback/tests/test_file_state_rebuilder.py \
-  packages/plugins/agent-traceback/tests/test_checkpoint_deriver.py \
-  packages/plugins/agent-traceback/tests/test_reconstruct_orchestrator.py \
-  packages/plugins/agent-traceback/tests/test_web_api_import.py \
-
-# Lint + Typecheck（提交前必跑）
-.venv/bin/ruff check packages/plugins/agent-traceback/src/workflow_controller/plugins/agent_traceback/ \
-  packages/plugins/agent-traceback/src/workflow_controller/plugins/agent_traceback/session_reconstructor/
-.venv/bin/mypy packages/plugins/agent-traceback/src/workflow_controller/plugins/agent_traceback/ \
-  packages/plugins/agent-traceback/src/workflow_controller/plugins/agent_traceback/session_reconstructor/
+uv run pytest -q packages/plugins/agent-traceback/tests/ packages/kernel/kernel_tests/transcript/
 ```
 
-
-改任何模块后**必须**：
-
-1. 跑该模块对应 test 与 `test_reconstruct_e2e.py`（验证同构性未破坏）；
-2. 跑 `test_traceback_runner.py`（验证重放链路未受影响）；
-3. ruff + mypy 通过。
+`test_l2_transcriber.py` 与 `test_reconstruct_orchestrator.py` 覆盖归档转换、模板验证、目标隔离和注册。`test_traceback_runner.py` 覆盖运行时匹配、失败清理及续跑。需要外部样例库的用例在缺少样例时跳过。
 
 ---
 
@@ -706,9 +582,9 @@ reconstruct:
 - `checkpoint_store._connect`（`checkpoint_store.py:78-91`）每次操作开短连接、`PRAGMA busy_timeout=5000`、`journal_mode=WAL` 持久在 db header 故无需每次重设。busy_timeout 让插件写 checkpoints 时若与 EventStore 写 events 抢锁，会等最多 5 秒而不是立刻 `database is locked`。
 - 改进风险：若把连接改成长连接复用，需注意 sqlite 连接不能跨线程/协程共享，且 WAL 模式下长写事务会阻塞 reader。
 
-### 9.3 fork db 清理表清单
+### 9.3 OpenCode 模板表兼容性
 
-`_FORK_DB_CLEANUP_TABLES`（`l2_reader.py:182-188`）是**硬编码**。opencode schema 漂移新增 session 范围表时，新表的 stale 数据不会被清理——靠 schema 自检 warning（`l2_reader.py:248-263`）提醒开发者评估是否加进清理清单。改 opencode 版本后请检查此清单是否需更新。
+`driver/opencode/replay.py` 的 `_FORK_DB_COPY_DATA_TABLES` 只允许复制指定全局表的数据。新表默认只复制结构。驱动遇到不认识的表会记录警告，升级 OpenCode 时应核实迁移元数据和目标会话所需列是否发生变化。
 
 ### 9.4 30s 超时与孤儿 mirror 线程
 
@@ -720,11 +596,11 @@ reconstruct:
 
 ### 9.6 `permission` 覆盖与 project_id
 
-`_write_permission_config` 设 `external_directory: allow` 是**全局覆盖**——若用户在项目级 `opencode.json` 已有 `permission` 段，会被整段替换（`traceback_runner.py:489-496` 实际是 dict update 仅覆盖 `permission` 键，但子键会整体替换）。更稳妥的改法是 merge 子键。
+`driver/opencode/replay.py` 中的 `_write_permission_config` 尝试将分支项目配置里的 `permission` 设为 `{"external_directory": "allow"}`。这会替换该分支原有的权限子项，避免原项目 worktree 与分支路径不同造成交互式确认。该设置允许访问外部目录，独立工作目录本身不提供系统级文件访问隔离。
 
 ### 9.7 路径重写的子串假阳性
 
-`_rewrite_content_string`（`l2_reader.py:603-616`）用 `re.escape(origin_cwd) + r"(?![a-zA-Z0-9_.-])"` 负向先行断言消除 `/foo/bar` 匹配 `/foo/bar-baz` 的子串误伤。但若 origin_cwd 本身是另一路径的前缀（如 `/foo/bar` 是 `/foo/barge` 的前缀，但 `barge` 含 `g` 不在断言排除集），会误命中。当前集合 `[a-zA-Z0-9_.-]` 已覆盖常见文件名字符，但极端命名（如含中文/unicode 的目录名）需评估。
+`driver/transcript/paths.py` 的 `rewrite_content_string` 以 `(?![a-zA-Z0-9_.-])` 检查路径后一个字符，避免把 `/foo/bar-baz` 误认为 `/foo/bar` 下的文件。含非 ASCII 文件名时仍需核实边界。
 
 ---
 
@@ -744,11 +620,11 @@ reconstruct:
 - 钩子与引擎/存储缓存：`packages/plugins/agent-traceback/src/workflow_controller/plugins/agent_traceback/plugin.py`
 - 快照引擎：`packages/plugins/agent-traceback/src/workflow_controller/plugins/agent_traceback/snapshot_engine.py`
 - 重放编排：`packages/plugins/agent-traceback/src/workflow_controller/plugins/agent_traceback/traceback_runner.py`
-- L2 读取与 seed：`packages/plugins/agent-traceback/src/workflow_controller/plugins/agent_traceback/l2_reader.py`
+- 原生会话回放与归属判断：[接口](../../kernel/src/workflow_controller/driver/transcript/replay.py)、[Claude CLI](../../kernel/src/workflow_controller/driver/claude/replay.py)、[OpenCode](../../kernel/src/workflow_controller/driver/opencode/replay.py)
 - 检查点表：`packages/plugins/agent-traceback/src/workflow_controller/plugins/agent_traceback/checkpoint_store.py`
 - 重建编排：`packages/plugins/agent-traceback/src/workflow_controller/plugins/agent_traceback/session_reconstructor/orchestrator.py`
 - db 读取与时间线：`packages/plugins/agent-traceback/src/workflow_controller/plugins/agent_traceback/session_reconstructor/db_reader.py`
-- 对话态转写：`packages/plugins/agent-traceback/src/workflow_controller/plugins/agent_traceback/session_reconstructor/l2_transcriber.py`
+- 归档转换与落库：[归档转换](src/workflow_controller/plugins/agent_traceback/session_reconstructor/l2_transcriber.py)、[历史输入](../../kernel/src/workflow_controller/plugin/session_history.py)、[OpenCode 写入](../../kernel/src/workflow_controller/driver/opencode/writer.py)
 - 文件态重建：`packages/plugins/agent-traceback/src/workflow_controller/plugins/agent_traceback/session_reconstructor/file_state_rebuilder.py`
 - 检查点推导：`packages/plugins/agent-traceback/src/workflow_controller/plugins/agent_traceback/session_reconstructor/checkpoint_deriver.py`
 - Web API：`packages/plugins/agent-traceback/src/workflow_controller/plugins/agent_traceback/web_api.py`

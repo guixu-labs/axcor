@@ -12,10 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""``l2_transcriber.py`` 单元测试 — Turn/ToolCall → opencode.db 转写。
+"""外部历史转换与 OpenCode Driver 写入测试。
 
 Hermetic：每个测试造一个最小 source opencode.db（仅 schema + migrations），
-跑 L2Transcriber.transcribe，校验产出的 fork opencode.db 的 session/message/part
+通过驱动写入历史，校验产出的 fork opencode.db 的 session/message/part
 行 + task_part_ids 映射正确。
 """
 
@@ -28,12 +28,14 @@ from pathlib import Path
 
 import pytest
 
+from workflow_controller.driver.factory import create_driver
+from workflow_controller.driver.transcript.archive import ArchiveTools
 from workflow_controller.plugins.agent_traceback.session_reconstructor.db_reader import (
     SessionMeta,
     TimelineEntry,
 )
 from workflow_controller.plugins.agent_traceback.session_reconstructor.l2_transcriber import (
-    L2Transcriber,
+    build_history,
 )
 
 from ._fixtures import (
@@ -47,19 +49,20 @@ from ._fixtures import (
 )
 
 
-def _transcriber_at(
-    tmp_path: Path, *, origin_cwd: str = "/workspace/orig"
-) -> tuple[L2Transcriber, Path]:
-    """标准转写装配：最小 source opencode.db + target 目录 + L2Transcriber。"""
-    src_db = build_source_opencode_db(tmp_path)
+def _target(tmp_path: Path) -> tuple[Path, Path]:
+    """创建最小模板和隔离工作目录。"""
+    source_db = build_source_opencode_db(tmp_path)
     target_cwd = tmp_path / "target"
     target_cwd.mkdir()
-    transcriber = L2Transcriber(
-        target_cwd=target_cwd,
-        origin_cwd=origin_cwd,
-        source_opencode_db=src_db,
+    return source_db, target_cwd
+
+
+def _write(source_db, target_cwd, timeline, meta, bridges=None):
+    """调用真实 OpenCode Driver 转写归档。"""
+    history = build_history(timeline, meta, meta.origin_cwd, bridges)
+    return create_driver(driver_id="opencode").write_session(
+        history, target_cwd=target_cwd, source_db=source_db
     )
-    return transcriber, target_cwd
 
 
 def _meta(
@@ -139,7 +142,7 @@ def _read_transcribed_rows(db_path: Path) -> tuple[tuple, list[tuple], list[dict
 class TestTranscribe:
     @staticmethod
     def test_writes_session_message_part_rows(tmp_path: Path):
-        transcriber, target_cwd = _transcriber_at(tmp_path)
+        source_db, target_cwd = _target(tmp_path)
         meta = _meta(
             "ses_main_001",
             initial_prompt="please do X",
@@ -148,10 +151,10 @@ class TestTranscribe:
         )
         tl = _make_timeline_main_only()
         bridges = [cannbot_bridge_row("call_main_task_1", "ses_sub_001", "developer")]
-        result = transcriber.transcribe(tl, meta, "ses_main_001", bridges)
+        result = _write(source_db, target_cwd, tl, meta, bridges)
         # 验证产出的 db 路径
         expected = target_cwd / ".workflow-controller" / "opencode" / "opencode.db"
-        assert result.opencode_db_path == expected
+        assert result.database_path == expected
         assert expected.is_file()
         # 验证行数
         assert result.message_count == 2  # 1 user + 1 assistant
@@ -203,7 +206,7 @@ class TestTranscribe:
 
         若原 resultJson 不含子 session id，transcriber 应显式构造。
         """
-        transcriber, _target = _transcriber_at(tmp_path)
+        source_db, target_cwd = _target(tmp_path)
         meta = _meta("ses_main_002")
         # 1 user + 1 assistant + 1 task（resultJson 不含子 session id）
         tl = [
@@ -230,9 +233,9 @@ class TestTranscribe:
             ),
         ]
         # 无 bridge → 从 argsJson 取 subagent_session_id
-        result = transcriber.transcribe(tl, meta, "ses_main_002", bridges=[])
+        result = _write(source_db, target_cwd, tl, meta, [])
         # 读出 task part，验证 state.output 含子 session id
-        con = sqlite3.connect(result.opencode_db_path)
+        con = sqlite3.connect(result.database_path)
         parts = con.execute('SELECT data FROM part WHERE data LIKE \'%"tool": "task"%\'').fetchall()
         assert parts
         p = json.loads(parts[0][0])
@@ -242,12 +245,12 @@ class TestTranscribe:
     @staticmethod
     def test_empty_timeline_yields_no_messages(tmp_path: Path):
         """空时间线：仅写 session 行，无 message/part。"""
-        transcriber, _target = _transcriber_at(tmp_path, origin_cwd="/x")
+        source_db, target_cwd = _target(tmp_path)
         meta = _meta("ses_main_003", origin_cwd="/x")
-        result = transcriber.transcribe([], meta, "ses_main_003")
+        result = _write(source_db, target_cwd, [], meta)
         assert result.message_count == 0
         assert result.part_count == 0
-        con = sqlite3.connect(result.opencode_db_path)
+        con = sqlite3.connect(result.database_path)
         # session 行存在
         n = con.execute("SELECT COUNT(*) FROM session").fetchone()[0]
         assert n == 1
@@ -255,17 +258,12 @@ class TestTranscribe:
 
     @staticmethod
     def test_init_db_failure_raises(tmp_path: Path):
-        """source opencode.db 不存在 → _init_fork_db_from_source 返回 False → transcriber 抛 RuntimeError。"""
+        """缺少模板时 Driver 抛 RuntimeError。"""
         target_cwd = tmp_path / "target"
         target_cwd.mkdir()
-        transcriber = L2Transcriber(
-            target_cwd=target_cwd,
-            origin_cwd="/x",
-            source_opencode_db=tmp_path / "nonexistent.db",
-        )
         meta = _meta("ses_x", origin_cwd="/x")
         with pytest.raises(RuntimeError, match=r"source opencode\.db not found"):
-            transcriber.transcribe([], meta, "ses_x")
+            _write(tmp_path / "nonexistent.db", target_cwd, [], meta)
 
     @staticmethod
     def test_reimport_same_target_cwd_overwrites(tmp_path: Path):
@@ -274,21 +272,10 @@ class TestTranscribe:
         schema 回放要求空 dest；dest 已存在（上次成功导入）时首个 CREATE TABLE
         即撞 table already exists。覆盖语义：dest 只含最新导入的 session。
         """
-        src_db = build_source_opencode_db(tmp_path)
-        target_cwd = tmp_path / "target"
-        target_cwd.mkdir()
-
-        def _transcribe(session_id: str):
-            transcriber = L2Transcriber(
-                target_cwd=target_cwd,
-                origin_cwd="/x",
-                source_opencode_db=src_db,
-            )
-            return transcriber.transcribe([], _meta(session_id, origin_cwd="/x"), session_id)
-
-        _transcribe("ses_main_first")
-        result = _transcribe("ses_main_second")
-        con = sqlite3.connect(result.opencode_db_path)
+        source_db, target_cwd = _target(tmp_path)
+        _write(source_db, target_cwd, [], _meta("ses_main_first", origin_cwd="/x"))
+        result = _write(source_db, target_cwd, [], _meta("ses_main_second", origin_cwd="/x"))
+        con = sqlite3.connect(result.database_path)
         ids = sorted(r[0] for r in con.execute("SELECT id FROM session").fetchall())
         con.close()
         assert ids == ["ses_main_second"]
@@ -318,7 +305,7 @@ class TestTranscribe:
 
         import tempfile
 
-        from workflow_controller.plugins.agent_traceback.l2_reader import (
+        from workflow_controller.driver.opencode.replay import (
             find_main_part_id_for_subagent,
             read_main_session_parts,
         )
@@ -329,16 +316,11 @@ class TestTranscribe:
         with tempfile.TemporaryDirectory() as td:
             target_cwd = Path(td) / "target"
             target_cwd.mkdir()
-            with CannbotDbReader(sample) as r:
+            with CannbotDbReader(sample, archive_tools=ArchiveTools()) as r:
                 meta = r.read_session()
                 tl = r.read_timeline()
                 bridges = r.read_bridges()
-            transcriber = L2Transcriber(
-                target_cwd=target_cwd,
-                origin_cwd=meta.origin_cwd,
-                source_opencode_db=host_db,
-            )
-            result = transcriber.transcribe(tl, meta, meta.native_session_id, bridges)
+            result = _write(host_db, target_cwd, tl, meta, bridges)
             # 用 read_main_session_parts 读回
             env = {"XDG_DATA_HOME": str(target_cwd / ".workflow-controller")}
             parts = read_main_session_parts(meta.native_session_id, env)
@@ -362,7 +344,7 @@ class TestTranscribe:
         （toolu_…）不同命名空间；转写器须先按行 id 查 bridge。resultJson 为
         空 → state.output 强制注入 task_id 前缀。
         """
-        transcriber, _target = _transcriber_at(tmp_path)
+        source_db, target_cwd = _target(tmp_path)
         meta = _meta("ses_main_004", framework="claude-code-proxy")
         tl = [
             turn_timeline_entry(1, "t1", content="do X"),
@@ -384,12 +366,12 @@ class TestTranscribe:
         bridges = [
             cannbot_bridge_row("tc_row_1", "sub-146cd4ba4af9", "designer"),
         ]
-        result = transcriber.transcribe(tl, meta, "ses_main_004", bridges)
+        result = _write(source_db, target_cwd, tl, meta, bridges)
         # task part 落在 part_id 索引 3 的槽位（user text、step-start、text 之后）
         assert result.task_part_ids == {
             "sub-146cd4ba4af9": expect_part_id("ses_main_004", 3),
         }
-        con = sqlite3.connect(result.opencode_db_path)
+        con = sqlite3.connect(result.database_path)
         parts = con.execute('SELECT data FROM part WHERE data LIKE \'%"tool": "task"%\'').fetchall()
         assert parts
         p = json.loads(parts[0][0])
@@ -398,5 +380,59 @@ class TestTranscribe:
 
 
 def expect_part_id(sid: str, idx: int) -> str:
-    """生成期望的 part id（与 l2_transcriber 内部一致）。"""
+    """生成期望的 part id（与 OpenCode 写入器一致）。"""
     return f"prt_rc_{sid[:8]}_{idx:04d}"
+
+
+def test_write_rewrites_paths_without_mutating_history(tmp_path, monkeypatch):
+    """原始消息由驱动过滤回注，工具路径只在新库内改写。"""
+    source_db, target = _target(tmp_path)
+    monkeypatch.setenv("OPENCODE_DB_PATH", str(source_db))
+    origin = "/workspace/orig"
+    arguments = {"paths": [origin + "/input", origin + "-unrelated/other"]}
+    timeline = [
+        turn_timeline_entry(1, "u", content="read " + origin + "/input"),
+        turn_timeline_entry(2, "echo", content="task_id: child"),
+        turn_timeline_entry(3, "a", role="assistant", content="<thinking>check</thinking>"),
+        tool_timeline_entry(4, "row", "a", "call", "read", arguments, result=origin + "/output"),
+    ]
+    history = build_history(timeline, _meta("ses_rewrite"), origin)
+    assert len(history.messages) == 3
+    result = create_driver(driver_id="opencode").write_session(history, target_cwd=target)
+    assert result.message_count == 2
+    _, messages, parts = _read_transcribed_rows(result.database_path)
+    assert messages[-1][0].endswith("_0002")
+    assert json.loads(messages[-1][1])["parentID"] == messages[0][0]
+    assert parts[0]["text"] == f"read {target.resolve()}/input"
+    tool = next(part for part in parts if part["type"] == "tool")
+    assert tool["state"]["input"]["paths"] == [
+        str(target.resolve() / "input"),
+        origin + "-unrelated/other",
+    ]
+    assert tool["state"]["output"] == str(target.resolve() / "output")
+    assert history.messages[-1].tools[0].arguments == arguments
+
+
+def test_rejected_write_keeps_source_and_previous_import(tmp_path):
+    """源目标同库或模板损坏时不覆盖已有会话。"""
+    source_db, target = _target(tmp_path)
+    previous = _write(source_db, target, [], _meta("original")).database_path
+    snapshot = previous.read_bytes()
+    with pytest.raises(RuntimeError, match="must differ"):
+        _write(previous, target, [], _meta("same"))
+    bad_template = tmp_path / "bad.db"
+    bad_template.touch()
+    with pytest.raises(RuntimeError, match="Unsupported OpenCode schema"):
+        _write(bad_template, target, [], _meta("new"))
+    assert previous.read_bytes() == snapshot
+
+
+def test_write_refuses_symlink_escape(tmp_path):
+    """目标数据目录不得经软链指向工作区外。"""
+    source_db, target = _target(tmp_path)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (target / ".workflow-controller").symlink_to(outside, target_is_directory=True)
+    with pytest.raises(RuntimeError, match="target workspace"):
+        _write(source_db, target, [], _meta("new"))
+    assert not any(outside.iterdir())

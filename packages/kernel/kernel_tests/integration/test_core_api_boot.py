@@ -41,6 +41,8 @@ async def test_boot_consumes_hook_port_argument(tmp_path: Path, monkeypatch) -> 
     """boot() 读取调用方传入的 Hook Server 端口。"""
     from workflow_controller.hooks.server import HookServer
 
+    # boot 按启动目录申请实例锁。让并行测试与本机服务各自使用独立目录。
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(
         SessionRunAffiliationService,
         "recover_at_boot",

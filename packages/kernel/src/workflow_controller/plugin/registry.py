@@ -65,7 +65,7 @@ def _event_query_factories(orchestrator: Any) -> dict[str, Any]:
             "last_activity": session.last_activity.isoformat(),
             "current_iteration": session.current_iteration,
             "project_dir": config.get("cwd"),
-            "runtime": config.get("runtime"),
+            "runtime": getattr(session, "driver_id", None) or config.get("runtime"),
             "model": config.get("model"),
             "agent_name": config.get("agent_name"),
             "initial_prompt": config.get("initial_prompt"),
@@ -84,6 +84,11 @@ def _event_query_factories(orchestrator: Any) -> dict[str, Any]:
 def _driver_factories(orchestrator: Any) -> dict[str, Any]:
     """driver 创建/解析与 reviewer 配置端口实现。"""
 
+    from workflow_controller.driver.context import supports_context_monitor
+    from workflow_controller.driver.factory import create_history_writer
+    from workflow_controller.driver.transcript.archive import ArchiveTools
+    from workflow_controller.driver.transcript.replay import supports_replay
+
     def create_driver(*args: Any, **kwargs: Any) -> Any:
         from workflow_controller.driver.factory import create_driver as _create_driver
 
@@ -93,6 +98,28 @@ def _driver_factories(orchestrator: Any) -> dict[str, Any]:
         from workflow_controller.driver.factory import resolve_runtime as _resolve_runtime
 
         return _resolve_runtime(runtime)
+
+    def agent_setup_command(agents_dir: Path, runtime: str | None) -> str | None:
+        """将运行时选择和目录配置交给驱动，工作流仅调度预备动作。"""
+        from workflow_controller.driver.factory import resolve_driver_id
+        from workflow_controller.driver.workspace import agents_link_command
+
+        return agents_link_command(
+            agents_dir, resolve_driver_id(runtime or orchestrator.config.runtime)
+        )
+
+    def replay_source(**source: Any) -> str:
+        """委托 Driver 判断历史归属，插件无需解释原生标识和路径。"""
+        from workflow_controller.driver.transcript.replay import detect_replay_runtime
+
+        return detect_replay_runtime(**source)
+
+    def fork_history(driver_id: str, **options: Any) -> tuple[str, dict[str, str]]:
+        """只按已经校验的驱动键创建实例，避免环境变量把历史交给另一实现。"""
+        from workflow_controller.driver.transcript.replay import ForkRequest
+
+        result = create_driver(driver_id=driver_id).fork_history(ForkRequest(**options))
+        return result.native_session_id, result.env
 
     def find_plugin(name: str) -> Plugin | None:
         # 驱动工厂经端口解析当前活跃实例——toggle 重载换新实例后，构造期
@@ -129,6 +156,13 @@ def _driver_factories(orchestrator: Any) -> dict[str, Any]:
 
     return {
         "create_driver": create_driver,
+        "agent_setup_command": agent_setup_command,
+        "context_monitor_checker": supports_context_monitor,
+        "replay_checker": supports_replay,
+        "archive_tools": ArchiveTools(),
+        "history_writer_factory": create_history_writer,
+        "replay_source_resolver": replay_source,
+        "history_forker": fork_history,
         "runtime_resolver": resolve_runtime,
         "find_plugin": find_plugin,
         "get_provider_model": get_provider_model,
@@ -249,8 +283,9 @@ def _session_lookup_factories(orchestrator: Any) -> dict[str, Any]:
 def _config_hook_factories(orchestrator: Any) -> dict[str, Any]:
     """hook 配置、默认 runtime 与全局配置类端口实现。"""
 
-    def write_hook_config(project_dir: Any) -> None:
-        orchestrator.generate_hook_config(project_dir)
+    def write_hook_config(project_dir: Any, *, runtime: str | None = None) -> None:
+        """在激活新会话前准备指定运行时的工作区配置。"""
+        orchestrator.generate_hook_config(project_dir, runtime=runtime)
 
     def get_default_runtime() -> str | None:
         return orchestrator.config.runtime

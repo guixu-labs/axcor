@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
     from workflow_controller.config.settings import SessionConfig
+    from workflow_controller.session.events import Event
 
 logger = logging.getLogger(__name__)
 
@@ -36,7 +37,10 @@ class SessionPool:
         self._configs: dict[str, SessionConfig] = {}
         self._event_router: Any = None  # EventStoreRouter, set via set_event_router()
         # session 创建入口回调（run 归属铸造）：一切创建路径（含 import/重建旁路）都过这里
-        self._affiliation_hook: Callable[[Session, SessionConfig], Awaitable[None]] | None = None
+        self._affiliation_hook: Callable[[Session, SessionConfig, dict], Awaitable[bool]] | None = (
+            None
+        )
+        self._release_affiliation: Callable[[str], Awaitable[None]] | None = None
 
     @staticmethod
     def _roster_fields(session: Session) -> dict[str, Any]:
@@ -50,9 +54,13 @@ class SessionPool:
             "loop_status": session.loop_status,
             "stop_reason": session.stop_reason,
             "loop_hold": session.loop_hold,
-            # config_json 附带运行时长记账（非 SessionConfig 字段，恢复时读出）
+            # 运行时绑定和时长随配置存取，用户请求的 runtime 保持独立。
             "config_json": json.dumps(
-                {**session.config.model_dump(), "active_seconds": session.active_seconds},
+                {
+                    **session.config.model_dump(),
+                    "active_seconds": session.active_seconds,
+                    "driver_id": session.driver_id,
+                },
                 default=str,
             ),
             "native_session_id": session.native_session_id,
@@ -80,12 +88,16 @@ class SessionPool:
     def set_affiliation_hook(
         self,
         hook: Callable[[Session, SessionConfig, dict], Awaitable[bool]] | None,
+        *,
+        release: Callable[[str], Awaitable[None]] | None = None,
     ) -> None:
         """挂 session 创建入口回调：隐式创建与 sessions 表写入单事务落账并回写 config.run_id。
 
         回调返回 True 表示 sessions 表行已随创建同事务写入（pool 不再单独写）。
+        release 在历史导入失败时回收会话行与隐式 Run。
         """
         self._affiliation_hook = hook
+        self._release_affiliation = release
 
     async def persist(self, session: Session) -> bool:
         """公开回写面：外部调用点（orchestrator 恢复链等）落 sessions 表投影，返回是否写入成功。"""
@@ -122,6 +134,45 @@ class SessionPool:
         if not roster_persisted:
             await self._persist_session(session)
         return session
+
+    async def save_imported(self, session: Session, events: list[Event]) -> None:
+        """导入完全写入后才向内存池发布，失败时保留同名会话的配置。"""
+        if self._event_router is None:
+            raise RuntimeError("History import requires an event store")
+
+        async def write() -> None:
+            """先建立隐式归属，让导入事件带上与会话一致的 Run ID。"""
+            if self._affiliation_hook is not None:
+                await self._affiliation_hook(session, session.config, self._roster_fields(session))
+            await self._event_router.store_many(events)
+            session.result = "success"
+            if not await self.persist(session):
+                raise RuntimeError("Failed to persist imported session")
+
+        async def rollback(pending: asyncio.Task[None]) -> None:
+            """等 SQLite 写入线程结束后清理，防止迟到的写入恢复已删除的记录。"""
+            with contextlib.suppress(Exception, asyncio.CancelledError):
+                await pending
+            try:
+                self._event_router.delete_session(session.id)
+            finally:
+                if self._release_affiliation is not None:
+                    await self._release_affiliation(session.id)
+                else:
+                    await self._event_router.delete_roster(session.id)
+
+        pending = asyncio.create_task(write())
+        try:
+            await asyncio.shield(pending)
+        except (Exception, asyncio.CancelledError):
+            cleanup = asyncio.create_task(rollback(pending))
+            while not cleanup.done():
+                with contextlib.suppress(asyncio.CancelledError):
+                    await asyncio.shield(cleanup)
+            cleanup.result()
+            raise
+        self._sessions[session.id] = session
+        self._configs[session.config.name] = session.config
 
     def get(self, session_id: str) -> Session | None:
         return self._sessions.get(session_id)
@@ -345,15 +396,19 @@ def _ghost_session_from_entry(
 ) -> Session:
     """entry dict → ghost Session（config 解析、终态保留与字段回填）。"""
     from workflow_controller.config.settings import SessionConfig
+    from workflow_controller.driver.factory import canonical_driver_id
 
     # events.db 存的是 config_json (str)，sessions.json 存的是 config (dict)
     cfg_raw = entry.get("config_json") or entry.get("config")
     if isinstance(cfg_raw, str):
         cfg_raw = json.loads(cfg_raw)
-    # 运行时长记账随 config_json 存取（非 SessionConfig 字段）
-    active_seconds = 0.0
-    if isinstance(cfg_raw, dict):
-        active_seconds = float(cfg_raw.pop("active_seconds", 0) or 0)
+    if not isinstance(cfg_raw, dict):
+        raise ValueError("Invalid session configuration")
+    cfg_raw = cfg_raw.copy()
+    active_seconds = float(cfg_raw.pop("active_seconds", 0) or 0)
+    driver_id = cfg_raw.pop("driver_id", None)
+    if driver_id is not None and (not isinstance(driver_id, str) or not driver_id):
+        raise ValueError("Invalid session driver_id")
     config = SessionConfig(**cfg_raw)
     session = Session(
         session_id=entry["id"],
@@ -374,6 +429,7 @@ def _ghost_session_from_entry(
     else:
         session.state = SessionState.IDLE
     _apply_entry_fields(session, entry, active_seconds)
+    session.driver_id = canonical_driver_id(driver_id) if driver_id else session.bound_driver_id
     return session
 
 

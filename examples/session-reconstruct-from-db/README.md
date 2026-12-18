@@ -39,8 +39,8 @@ workflow（设计 → 开发 → 测试）被录制在一个 **cannbot session d
 ## 跑（确定性链路测试，无需 LLM / opencode）
 
 `demo.py` 在**进程内**起真实 Orchestrator + REST 路由（httpx ASGITransport），不依赖
-LLM / opencode 二进制。它跑的是**真实代码路径**（db_reader → l2_transcriber →
-file_state_rebuilder → checkpoint_deriver → orchestrator → TracebackRunner.restore/seed）。
+LLM / opencode 二进制。它跑的是**真实代码路径**（db_reader → l2_transcriber → OpenCodeDriver.write_session →
+file_state_rebuilder → checkpoint_deriver → orchestrator → TracebackRunner → Driver.fork_history）。
 
 ```bash
 cd examples/session-reconstruct-from-db

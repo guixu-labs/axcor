@@ -483,18 +483,6 @@ def build_report_command(
     )
 
 
-def agents_link_command(agents_dir: Path | None) -> str:
-    """cwd 下建 .opencode/agents 软链指向 yaml 的 agents_dir（幂等）。"""
-    target = shlex.quote(str(agents_dir))
-    return (
-        "mkdir -p .opencode && "
-        "if [ -e .opencode/agents ] || [ -L .opencode/agents ]; then "
-        'if [ -L .opencode/agents ] && [ "$(readlink .opencode/agents)" != '
-        f"{target} ]; then rm .opencode/agents; ln -s {target} .opencode/agents; fi; "
-        f"else ln -s {target} .opencode/agents; fi"
-    )
-
-
 def build_node_history_payload(
     graph_id: str,
     state: GraphState,

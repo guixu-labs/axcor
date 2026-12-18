@@ -19,7 +19,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import os
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -186,10 +185,15 @@ def _monitor_targets(
     agents = dict(plugin.services.in_flight_subagents(session_id))
     if not agents:
         return None
-    runtime = session.config.runtime or plugin.services.default_runtime()
-    if runtime not in {"opencode", "claude_sdk", "claude_cli", "claude_code"}:
+    runtime = (
+        getattr(session, "driver_id", None)
+        or session.config.runtime
+        or plugin.services.default_runtime()
+    )
+    if not runtime or not plugin.services.supports_context_monitor(runtime):
         return None
-    env = {**os.environ, **session.config.env_overrides}
+    # 只传会话覆盖。宿主环境由 Driver 读取，避免遮蔽分支绑定的数据目录。
+    env = dict(session.config.env_overrides)
     window = int(plugin.context_window(session) or 0)
     if window <= 0:
         window = plugin.check_context_from_events(session).max_tokens or 200_000

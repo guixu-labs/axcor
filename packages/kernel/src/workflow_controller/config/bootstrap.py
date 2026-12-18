@@ -33,15 +33,19 @@ Design choices:
 
 from __future__ import annotations
 
-import logging
-import shutil
 from dataclasses import dataclass
-from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import yaml
 
-logger = logging.getLogger(__name__)
+from workflow_controller.driver.defaults import DEFAULT_REVIEW_MODEL, provider_environment
+from workflow_controller.driver.workspace import copy_overlay as copy_overlay
+from workflow_controller.driver.workspace import (
+    sync_worker_discovery_dirs as sync_worker_discovery_dirs,
+)
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 DEFAULT_TASK_GOAL = """\
 完成既定任务：按目标在工作目录中生成/补全代码与产物，
@@ -63,7 +67,7 @@ class ConfigFields:
 
     # ── Reviewer ──────────────────────────────────────────────────────
     reviewer_enabled: bool = True
-    reviewer_model: str = "claude-opus-4-6"
+    reviewer_model: str = DEFAULT_REVIEW_MODEL
     reviewer_task_goal: str = DEFAULT_TASK_GOAL
 
     # ── Hook server ───────────────────────────────────────────────────
@@ -166,10 +170,7 @@ def write_env(
             k, _, v = line.partition("=")
             existing[k.strip()] = v.strip()
 
-    new_values = {
-        "DEEPSEEK_API_KEY": fields.deepseek_api_key,
-        "ANTHROPIC_API_KEY": fields.anthropic_api_key,
-    }
+    new_values = provider_environment(fields.deepseek_api_key, fields.anthropic_api_key)
 
     out_keys: dict[str, str] = dict(existing)
     for k, v in new_values.items():
@@ -213,96 +214,3 @@ def write_initial_config(
         overwrite=overwrite,
     )
     return yaml_path, env_path
-
-
-def copy_overlay(src: Path, dst: Path) -> int:
-    """Overlay-copy every file under ``src`` into ``dst``.
-
-    Semantics:
-    - Same-named files in ``dst`` are **overwritten** by ``src`` versions.
-    - Files in ``dst`` that don't exist in ``src`` are **preserved**.
-    - Sub-directories are created as needed in ``dst``.
-
-    Returns the count of files copied. Raises ``FileNotFoundError`` if
-    ``src`` doesn't exist.
-
-    Use case: user has a curated ``<skills_path>/`` and wants to sync it
-    into the target project's ``.claude/skills/`` without nuking any local
-    edits the worker made (e.g. memory files generated mid-run).
-    """
-    if not src.exists():
-        raise FileNotFoundError(f"source dir not found: {src}")
-    if not src.is_dir():
-        raise NotADirectoryError(f"source is not a directory: {src}")
-
-    dst.mkdir(parents=True, exist_ok=True)
-    count = 0
-    for src_file in src.rglob("*"):
-        if not src_file.is_file():
-            continue
-        rel = src_file.relative_to(src)
-        out = dst / rel
-        out.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src_file, out)
-        count += 1
-    return count
-
-
-# worker runtime → 其原生 skill/agent 发现目录名（CC 扫 <cwd>/.claude/、opencode 扫 <cwd>/.opencode/）。
-# session 启动时按此把配置的 skills_path/agents_path overlay-sync 进去，字段才真正生效。
-_RUNTIME_DISCOVERY_ROOT: dict[str, str] = {
-    "claude_sdk": ".claude",
-    "claude_cli": ".claude",
-    "opencode": ".opencode",
-}
-
-
-def sync_worker_discovery_dirs(
-    *,
-    project_dir: Path,
-    runtime: str,
-    skills_path: str = "",
-    agents_path: str = "",
-) -> dict[str, int]:
-    """把配置的 skills/agents 源 overlay-sync 进 worker runtime 的原生发现目录。
-
-    两个 runtime 都按**目录约定**发现 skill/agent（CC 扫 ``<cwd>/.claude/{skills,agents}/``、
-    opencode 扫 ``<cwd>/.opencode/{skills,agents}/``），源 ``.md``（YAML frontmatter + body）两边
-    直接 drop-in——所以是纯 overlay 拷贝（复用 :func:`copy_overlay`：保留 dst-only 文件、同名覆盖）。
-    空路径或源不存在 → 静默跳过；未知 runtime → no-op + warning。
-
-    Returns ``{dst_dir: files_copied}``（只含真正跑了的同步），便于测试与日志。
-    """
-    root_name = _RUNTIME_DISCOVERY_ROOT.get(runtime)
-    if root_name is None:
-        logger.warning(
-            "sync_worker_discovery_dirs: unknown runtime %r, skipping skill/agent sync",
-            runtime,
-        )
-        return {}
-
-    synced: dict[str, int] = {}
-    root = Path(project_dir) / root_name
-    for src_path, sub in ((skills_path, "skills"), (agents_path, "agents")):
-        if not src_path:
-            continue
-        src_dir = Path(src_path)
-        if not src_dir.exists():
-            logger.warning(
-                "sync_worker_discovery_dirs: %s source %s not found, skipping",
-                sub,
-                src_path,
-            )
-            continue
-        dst = root / sub
-        count = copy_overlay(src_dir, dst)
-        synced[str(dst)] = count
-        logger.info(
-            "synced %d %s file(s): %s → %s (runtime=%s)",
-            count,
-            sub,
-            src_path,
-            dst,
-            runtime,
-        )
-    return synced

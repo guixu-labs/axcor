@@ -30,14 +30,7 @@ from workflow_controller.config.settings import (
     AppConfig,
     SessionConfig,
 )
-from workflow_controller.core._subagent import summarize_subagent_transcript
 from workflow_controller.core.auth_rotator.detector import LimitDetector
-from workflow_controller.core.context_reader import (
-    read_main_context,
-    read_subagent_context,
-    snapshot_main_source,
-    snapshot_source,
-)
 from workflow_controller.core.file_changes import FileChangeRegistry, is_mutating_tool
 from workflow_controller.core.loop import SingleLoopEngine
 from workflow_controller.core.orchestrator_helpers import (
@@ -51,7 +44,6 @@ from workflow_controller.core.orchestrator_helpers import (
     _build_gate_question_event,
     _build_iteration_boundary_event,
     _build_manual_prompt_event,
-    _build_pre_tool_use_denial,
     _build_pre_tool_use_event,
     _build_reviewer_runtime_config,
     _build_reviewer_task_goal_updated_event,
@@ -64,7 +56,6 @@ from workflow_controller.core.orchestrator_helpers import (
     _build_session_started_event,
     _build_session_state_changed_event,
     _build_stop_requested_event,
-    _codex_worker_binding,
     _decide_stage_feedback,
     _drain_runtime_tasks,
     _emit_capture_outcome,
@@ -79,7 +70,6 @@ from workflow_controller.core.orchestrator_helpers import (
     _is_terminal_session,
     _last_assistant_digest,
     _limit_rotation_args,
-    _list_project_agent_types,
     _mark_reviewer_provider_exhausted,
     _notify_subagent_progress,
     _persist_reviewer_provider,
@@ -93,7 +83,6 @@ from workflow_controller.core.orchestrator_helpers import (
     _session_has_stages,
     _session_reviewer_mode,
     _StagedActivation,
-    _subscription_limit_error,
     _unattached_run_id,
     _wait_with_active_budget,
 )
@@ -104,15 +93,29 @@ from workflow_controller.core.reviewer_service import ReviewerService
 from workflow_controller.core.runs import RunKind, RunNotFoundError, RunStore
 from workflow_controller.core.session_run_affiliation import SessionRunAffiliationService
 from workflow_controller.core.subagent_tracker import SubagentTracker
+from workflow_controller.driver.context import (
+    read_main_context,
+    read_subagent_context,
+    snapshot_main_source,
+    snapshot_source,
+)
 from workflow_controller.driver.hooks import (
-    CodexHookConfigWriter,
     DriverHooks,
     SubagentProgressBridge,
+    block_stop,
+    is_question_tool,
+    managed_hook_validator,
+    normalize_subagent_stop,
+    pre_tool_use_denial,
+)
+from workflow_controller.driver.providers import (
+    activation_binding,
+    check_session_binding,
+    limit_policy,
 )
 from workflow_controller.event.event_bus import EventBus, InterceptResult
 from workflow_controller.event.type_registry import EventTypeRegistry
 from workflow_controller.hooks.adapter import HookPayloadAdapter
-from workflow_controller.hooks.hook_config import HookConfigGenerator
 from workflow_controller.hooks.server import HookServer, HookServerStartupError
 from workflow_controller.plugin.base import IterationGateResult, Plugin, compose_initial_prompt
 from workflow_controller.plugin.file_changes import (
@@ -314,24 +317,15 @@ class Orchestrator:
     ) -> bool:
         return snapshot_source(runtime, cwd, parent_id, agent_id, target, env)
 
-    list_project_agent_types = staticmethod(_list_project_agent_types)
+    @staticmethod
+    def list_project_agent_types(project_dir: str) -> list[str]:
+        """查询项目内各驱动可发现的子代理定义。"""
+        from workflow_controller.driver.workspace import list_agent_types
+
+        return list_agent_types(project_dir)
+
     _limit_rotation_args = staticmethod(_limit_rotation_args)
     _preset_resume_session = staticmethod(_preset_resume_session)
-
-    @staticmethod
-    def _limit_binding_state(rotator: AuthRotator, session: Session) -> tuple[bool, bool]:
-        """限额事件的绑定状态：(记录的订阅家目录是否已变, 是否仍用默认绑定)。"""
-        binding = rotator.resolve_provider_binding(
-            session.config.provider_index,
-            recorded_home=session.config.codex_subscription_home,
-        )
-        binding_changed = (str(binding.home) if binding is not None else None) != (
-            session.config.codex_subscription_home
-        )
-        uses_default_binding = binding is None or binding == rotator.resolve_provider_binding(
-            session.config.provider_index
-        )
-        return binding_changed, uses_default_binding
 
     def register_evaluator(self, name: str, evaluator: Evaluator) -> None:
         self._evaluators[name] = evaluator
@@ -413,14 +407,14 @@ class Orchestrator:
             raise ValueError(f"session {session_id} has no provider binding")
         replacement = self.auth_rotator.find_alternative_provider(
             session.config.provider_index,
-            runtime=session.config.runtime,
+            runtime=session.bound_driver_id or session.config.runtime,
         )
         if replacement is None:
             raise ValueError("no alternative provider available")
         await self.auth_rotator.ensure_provider_capability(
             replacement,
             "worker",
-            runtime=session.config.runtime or self.config.runtime,
+            runtime=session.bound_driver_id or session.config.runtime or self.config.runtime,
             cwd=session.config.cwd or None,
         )
         await self._apply_session_provider_replacement(
@@ -669,29 +663,21 @@ class Orchestrator:
     def make_driver_hooks(
         self,
         mig_session_id: str,
+        *,
+        driver_id: str | None = None,
     ) -> DriverHooks:
-        """Build the in-process hook bundle a driver uses to reach the reviewer.
-
-        CLI runtime ignores this (it uses the HTTP hook server); SDK/opencode
-        drivers translate their native hooks into these callbacks.
-        """
+        """装配会话回调，将本地 Hook 配置及校验交给绑定的驱动。"""
         session = self.pool.get(mig_session_id)
         from workflow_controller.driver.factory import resolve_runtime
 
-        runtime_hook_config_valid: Callable[[], bool] | None = None
-        runtime = (
-            resolve_runtime(session.config.runtime or self.config.runtime) if session else None
-        )
-        hook_active = self.config.hook_server.enabled and self.hook_server_active
-        if session is not None and runtime == "codex_cli" and hook_active:
-            project_dir = Path(session.config.cwd or self.config.project_dir).resolve()
-            CodexHookConfigWriter().prepare(project_dir)
-            runtime_hook_config_valid = partial(
-                self._codex_hooks_are_managed,
-                mig_session_id,
+        runtime = driver_id
+        if session is not None and runtime is None:
+            runtime = session.bound_driver_id or resolve_runtime(
+                session.config.runtime or self.config.runtime
             )
-        elif session is not None and runtime == "claude_cli" and hook_active:
-            runtime_hook_config_valid = partial(self._claude_hooks_are_managed, mig_session_id)
+        runtime_hook_config_valid = managed_hook_validator(
+            runtime, partial(self._active_hook_target, mig_session_id)
+        )
         return DriverHooks(
             session_id=mig_session_id,
             hook_server_base_url=self.hook_server_base_url,
@@ -709,7 +695,6 @@ class Orchestrator:
             on_subagent_progress=self._subagents.on_progress,
             on_subagent_stop=self._subagents.on_stop,
             subagent_progress_bridge=SubagentProgressBridge(),
-            # opencode gate (AskUserQuestion-equivalent); ignored by cc drivers.
             on_gate_question=self._resolve_gate_question,
             # lazy so iteration-boundary registrations land next round
             get_overlays=lambda: self._overlays.get_overlays(mig_session_id),
@@ -1191,13 +1176,11 @@ class Orchestrator:
         finally:
             _release_instance_lock(instance_lock_fd)
 
-    def generate_hook_config(self, project_dir: Path | None = None) -> None:
-        """写入各 runtime 需要的本地 hook 配置。"""
-        generator = HookConfigGenerator(
-            port=self.effective_hook_server_port,
-            host=self.config.hook_server.host,
-        )
-        generator.write_settings((project_dir or Path.cwd()).resolve())
+    def generate_hook_config(
+        self, project_dir: Path | None = None, *, runtime: str | None = None
+    ) -> None:
+        """由所选驱动准备工作区 Hook，保留省略 runtime 时的全局选择规则。"""
+        self._refresh_runtime_hooks(runtime, (project_dir or Path.cwd()).resolve())
 
     async def _start_hook_server(self) -> None:
         """启动 hook server 并刷新 runtime hooks；失败时回滚已启动的部分再抛启动错误。"""
@@ -1235,11 +1218,13 @@ class Orchestrator:
         self._plugin_registry.unload_all()
         await self.bus.stop()
 
-    def _refresh_runtime_hooks(self, runtime: str | None, project_dir: Path) -> Driver:
+    def _refresh_runtime_hooks(
+        self, runtime: str | None, project_dir: Path, *, driver_id: str | None = None
+    ) -> Driver:
         """让具体 driver 准备自己的本地 hook 配置。"""
         from workflow_controller.driver.factory import create_driver
 
-        driver = create_driver(runtime or self.config.runtime)
+        driver = create_driver(runtime or self.config.runtime, driver_id=driver_id)
         driver.refresh_hooks(
             project_dir,
             hook_server_active=self.hook_server_active,
@@ -1346,7 +1331,9 @@ class Orchestrator:
         staged = await self._stage_session_activation(session, fresh=fresh)
 
         # Runtime preparation may spawn a process and must not hold the global lock.
-        await session.prepare_execution(staged.driver, staged.binding, staged.config)
+        await session.prepare_execution(
+            staged.driver, staged.binding, staged.config, hooks=staged.hooks
+        )
 
         async with self._runtime_lock:
             started = await self._start_staged_session(
@@ -1361,6 +1348,7 @@ class Orchestrator:
         """锁外准备段：定格配置默认值、校验 provider 绑定、装配 driver 与会话回调。"""
         original_config = session.config.model_copy(deep=True)
         original_native_id = session.native_session_id
+        original_driver_id = session.driver_id
         config = original_config.model_copy(deep=True)
         snapshots_changed = await self._ensure_session_snapshots(
             session, fresh=fresh, staged=config
@@ -1368,7 +1356,9 @@ class Orchestrator:
         binding = await self._validate_session_provider_bindings(
             config, original_native_id, fresh=fresh
         )
-        driver = self._refresh_runtime_hooks(config.runtime, Path(config.cwd))
+        driver = self._refresh_runtime_hooks(
+            config.runtime, Path(config.cwd), driver_id=config.runtime
+        )
         # 状态迁移事件接线：钩子随激活安装，session 终身有效（去激活后仍可发射）
         session.set_state_change_hook(self._schedule_session_state_event)
         session.set_outcome_emitter(self._emit_session_outcome_event)
@@ -1376,7 +1366,7 @@ class Orchestrator:
         # Set up session
         if self.auth_rotator is not None:
             session.set_auth_rotator(self.auth_rotator)
-        session.set_driver_hooks(self.make_driver_hooks(session.id))
+        hooks = self.make_driver_hooks(session.id, driver_id=config.runtime)
         session.set_provider_change_callback(
             lambda provider_index, model: self._persist_session_provider(
                 session,
@@ -1385,7 +1375,14 @@ class Orchestrator:
             ),
         )
         return _StagedActivation(
-            config, original_config, original_native_id, binding, driver, snapshots_changed
+            config,
+            original_config,
+            original_native_id,
+            original_driver_id,
+            binding,
+            driver,
+            hooks,
+            snapshots_changed,
         )
 
     async def _start_staged_session(
@@ -1406,11 +1403,13 @@ class Orchestrator:
         if (
             session.config != staged.original_config
             or session.native_session_id != staged.original_native_id
+            or session.driver_id != staged.original_driver_id
         ):
             raise ValueError(
                 "Session execution context changed during preparation. Retry activation."
             )
         changed = await _apply_staged_session_config(session, staged, prepare=prepare, fresh=fresh)
+        session.set_driver_hooks(staged.hooks)
         if changed:
             await self.pool.persist(session)
         await self._ensure_session_reviewer(session)
@@ -1545,12 +1544,16 @@ class Orchestrator:
         self, session: Session, *, fresh: bool = False, staged: SessionConfig | None = None
     ) -> bool:
         """Resolve defaults, leaving their persistence to activation when staged."""
-        from workflow_controller.driver.factory import resolve_runtime
+        from workflow_controller.driver.factory import canonical_driver_id, resolve_runtime
 
         config = staged if staged is not None else session.config
-        runtime = resolve_runtime(config.runtime or self.config.runtime)
-        if not fresh and config.codex_subscription_home and runtime != "codex_cli":
-            raise ValueError("Codex subscription session requires the Codex CLI runtime")
+        runtime = None if fresh else session.bound_driver_id
+        if not runtime:
+            runtime = canonical_driver_id(resolve_runtime(config.runtime or self.config.runtime))
+        if staged is not None:
+            # 只在准备副本中固定选择，供应商校验、hooks 和执行共用同一驱动。
+            staged.runtime = runtime
+        check_session_binding(runtime, config, fresh=fresh)
         worker_changed = _fill_worker_snapshot(
             config, runtime=runtime, auth_rotator=self.auth_rotator
         )
@@ -1571,23 +1574,14 @@ class Orchestrator:
         """Validate the provider bindings and return the selected subscription."""
         from workflow_controller.driver.factory import resolve_runtime
 
-        runtime = resolve_runtime(config.runtime or self.config.runtime)
-        if config.provider_index is None and runtime == "codex_cli":
-            raise ValueError(f"worker runtime {runtime} requires a provider")
+        runtime = config.runtime or resolve_runtime(self.config.runtime)
         rotator = self.auth_rotator
+        binding = activation_binding(
+            runtime, rotator, config, native_session_id=native_session_id, fresh=fresh
+        )
         if rotator is None:
-            if not fresh and config.codex_subscription_home:
-                raise ValueError("Codex subscription requires an auth rotator")
             return None
-        binding = None
-        if config.provider_index is None:
-            if rotator.get_provider_count() > 0:
-                raise ValueError(f"no provider matches worker runtime {runtime}")
-        else:
-            if runtime == "codex_cli":
-                binding = _codex_worker_binding(
-                    rotator, config, native_session_id=native_session_id, fresh=fresh
-                )
+        if config.provider_index is not None:
             await rotator.ensure_provider_capability(
                 config.provider_index,
                 "worker",
@@ -1607,6 +1601,9 @@ class Orchestrator:
             await rotator.ensure_provider_capability(
                 reviewer.provider_index,
                 "reviewer",
+                runtime=config.runtime
+                if reviewer.provider_index == config.provider_index
+                else None,
                 cwd=config.cwd or None,
             )
 
@@ -1695,21 +1692,19 @@ class Orchestrator:
             return False
         scope, reset_at, error_source = self._limit_rotation_args(event)
         rotator = self.auth_rotator
-        binding_changed, uses_default_binding = self._limit_binding_state(rotator, session)
+        can_rotate, failure = limit_policy(rotator, session.config, event, scope)
         replacement = None
-        if not binding_changed and uses_default_binding:
+        if can_rotate:
             replacement = rotator.rotate_bound_provider(
                 session.config.provider_index,
                 scope=scope,
                 reset_at=reset_at,
-                runtime=session.config.runtime,
+                runtime=session.bound_driver_id or session.config.runtime,
                 error=error_source,
             )
             replacement = await self._ensure_replacement_provider(rotator, session, replacement)
         if replacement is None:
-            await self._fail_session_after_limit(
-                session, event, scope=scope, binding_changed=binding_changed
-            )
+            await self._fail_session_after_limit(session, failure)
             return True
         await self._apply_session_provider_replacement(
             session, rotator.get_provider(replacement), replacement
@@ -1725,15 +1720,8 @@ class Orchestrator:
         )
         return True
 
-    async def _fail_session_after_limit(
-        self, session: Session, event: Event, *, scope: str, binding_changed: bool
-    ) -> None:
-        """无可轮换 provider：按限额来源落失败原因，停运行时并直写终态。"""
-        error = "No available provider after rate limit"
-        if binding_changed:
-            error = "Codex session belongs to a different authentication configuration"
-        elif session.config.codex_subscription_home:
-            error = _subscription_limit_error(event, scope)
+    async def _fail_session_after_limit(self, session: Session, error: str) -> None:
+        """无可轮换 provider 时停止运行，记录失败原因并持久化。"""
         await session.stop(reason="auth_error")
         if session.id in self._loops:
             await self.deactivate_session(session, pause=False)
@@ -1757,12 +1745,13 @@ class Orchestrator:
         self, rotator: AuthRotator, session: Session, replacement: int | None
     ) -> int | None:
         """校验替换 provider；校验失败按序找替代，直至无可用（返回 None）。"""
+        runtime = session.bound_driver_id or session.config.runtime or self.config.runtime
         while replacement is not None:
             try:
                 await rotator.ensure_provider_capability(
                     replacement,
                     "worker",
-                    runtime=session.config.runtime or self.config.runtime,
+                    runtime=runtime,
                     cwd=session.config.cwd or None,
                 )
                 break
@@ -1776,7 +1765,7 @@ class Orchestrator:
                 replacement = rotator.find_alternative_provider(
                     # 调用方已保证 provider_index 非 None（_handle_session_limit 前置检查）
                     cast("int", session.config.provider_index),
-                    runtime=session.config.runtime or self.config.runtime,
+                    runtime=runtime,
                 )
         return replacement
 
@@ -1917,7 +1906,7 @@ class Orchestrator:
             if stop_result.source:
                 self._emit_plugin_stop_verdict(mig_session_id, stop_result)
             if stop_result.action == "block":
-                return {"decision": "block", "reason": stop_result.feedback}
+                return block_stop(stop_result.feedback)
             if stop_result.action == "let_exit":
                 # Release worker + force-complete loop (bypass evaluator).
                 self.mark_loop_let_exit(mig_session_id)
@@ -1950,24 +1939,13 @@ class Orchestrator:
             return True
         return False
 
-    def _codex_hooks_are_managed(self, session_id: str) -> bool:
-        """校验当前 session 工作区的 Codex hooks 配置。"""
+    def _active_hook_target(self, session_id: str) -> tuple[Path, str, int] | None:
+        """查询当前会话工作目录与在役 Hook 服务的地址。"""
         session = self.pool.get(session_id)
-        if session is None or not self.hook_server_active:
-            return False
-        project_dir = Path(session.config.cwd or self.config.project_dir).resolve()
-        return CodexHookConfigWriter().is_managed(project_dir)
-
-    def _claude_hooks_are_managed(self, session_id: str) -> bool:
-        """Check that the Claude session can still reach its configured managed hooks."""
-        session = self.pool.get(session_id)
-        if session is None or not self.hook_server_active:
-            return False
+        if session is None or not self.config.hook_server.enabled or not self.hook_server_active:
+            return None
         project = Path(session.config.cwd or self.config.project_dir).resolve()
-        generator = HookConfigGenerator(
-            port=self.effective_hook_server_port, host=self.config.hook_server.host
-        )
-        return generator.has_managed_hooks(project)
+        return project, self.config.hook_server.host, self.effective_hook_server_port
 
     async def _run_plugin_session_complete(self, session_id: str) -> None:
         """Emit the ``session_complete`` event; plugins observe it on the bus."""
@@ -2000,12 +1978,9 @@ class Orchestrator:
             str(data.get("agent_id") or ""),
             started=False,
         )
-        total_tokens, content = summarize_subagent_transcript(
-            data.get("agent_transcript_path", ""),
-        )
-        data["content"] = content
-        data["total_tokens"] = total_tokens
-        await self._subagents.on_stop(mig_session_id, data)
+        session = self.pool.get(mig_session_id)
+        payload = await normalize_subagent_stop(session.bound_driver_id if session else None, data)
+        await self._subagents.on_stop(mig_session_id, payload)
 
     def _register_reviewer_interceptors(self) -> None:
         """Construct + register the reviewer control-event interceptor.
@@ -2266,13 +2241,8 @@ class Orchestrator:
         mig_session_id: str,
         data: dict[str, Any],
     ) -> dict[str, Any] | None:
-        """Reviewer decision for an AskUserQuestion pre-tool-use hook.
-
-        Emits a pre_tool_use control event via the event bus. Plugin
-        interceptors (priority 10) and the reviewer interceptor (priority 0)
-        respond in order. Returns a CC-style hook output dict or None.
-        """
-        if data.get("tool_name") != "AskUserQuestion":
+        """提问工具执行前先由插件和 Reviewer 依次决策。"""
+        if not is_question_tool(data):
             return None
 
         if self.reviewer_for(mig_session_id) is None:
@@ -2281,7 +2251,7 @@ class Orchestrator:
         pre_event = _build_pre_tool_use_event(mig_session_id, data)
         result = await self.bus.emit(pre_event)
         if result is not None and result.action == "block":
-            return _build_pre_tool_use_denial(result.feedback)
+            return pre_tool_use_denial(result.feedback)
         return None
 
     async def _resolve_gate_question(
@@ -2289,7 +2259,7 @@ class Orchestrator:
         workflow_controller_session_id: str,
         tool_input: dict[str, Any],
     ) -> str:
-        """opencode gate entry — the ``on_gate_question`` callback.
+        """Handle a question from the active driver.
 
         Emits a gate_question control event via the event bus. The reviewer
         interceptor (priority 0) resolves the answer (auto: reviewer AUQ,
@@ -2342,7 +2312,9 @@ class Orchestrator:
         # 进程被 kill 时丢 native_session_id / result 等关键状态。
         self.pool.set_event_router(self.event_router)
         # session 创建入口接线：一切创建路径（含 import/重建旁路）都过此生成归属
-        self.pool.set_affiliation_hook(self._on_pool_session_created)
+        self.pool.set_affiliation_hook(
+            self._on_pool_session_created, release=self.reclaim_deleted_session_affiliation
+        )
         self.bus = EventBus(
             store_router=self.event_router,
             type_registry=EventTypeRegistry(),

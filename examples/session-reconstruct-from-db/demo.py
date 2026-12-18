@@ -309,7 +309,7 @@ def _check_git_history(project_dir: Path) -> bool:
 
 def _check_l2_consumability(recon_sdk: str, project_dir: Path) -> tuple[bool, str | None]:
     """2d. L2 可消费性（TracebackRunner 重放前的截断链路）。"""
-    from workflow_controller.plugins.agent_traceback.l2_reader import (
+    from workflow_controller.driver.opencode.replay import (
         find_exclude_message_id,
         find_main_part_id_for_subagent,
         read_main_session_parts,

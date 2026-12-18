@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 import yaml
 
-from workflow_controller.driver.dsh import DshDriver, _HeadlessEventMapper
+from workflow_controller.driver.dsh.cli import DshDriver, _HeadlessEventMapper
 from workflow_controller.driver.provider_env_builder import ProviderSettings
 from workflow_controller.session.events import Event, EventType
 

@@ -412,3 +412,26 @@ def test_architecture_tests_do_not_use_runtime_import_introspection() -> None:
             accesses.add(name)
         forbidden = (calls & forbidden_calls) | (accesses & forbidden_accesses)
         assert not forbidden, f"{path} must stay source-only: {sorted(forbidden)}"
+
+
+def test_native_adapters_are_private_to_the_driver_layer() -> None:
+    """上层应通过 Driver 公共能力访问厂商实现，保留现有认证和用量模块。"""
+    from tests.architecture.layout import scan_imports_normalized
+
+    allowed = (
+        "workflow_controller.driver",
+        "workflow_controller.core.auth_rotator",
+        "workflow_controller.api.usage_api",
+    )
+    native = {"claude", "opencode", "codex", "dsh"}
+    violations = []
+    for record in scan_imports_normalized():
+        if any(
+            record.source_module == root or record.source_module.startswith(root + ".")
+            for root in allowed
+        ):
+            continue
+        target = f"{record.target_module}.{record.symbol}"
+        if target.startswith("workflow_controller.driver.") and target.split(".")[2] in native:
+            violations.append(f"{record.source}:{record.line} imports {target}")
+    assert not violations, "\n".join(violations)

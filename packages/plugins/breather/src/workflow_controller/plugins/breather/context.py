@@ -16,12 +16,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import math
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from workflow_controller.session.events import EventType
-from workflow_controller.session.usage import context_input_tokens
+from workflow_controller.session.usage import context_input_tokens, context_window_tokens
 
 logger = logging.getLogger(__name__)
 
@@ -57,21 +56,6 @@ class ContextTracker:
         self.context_window = context_window
         self.driver_factory = driver_factory
 
-    @staticmethod
-    def _model_usage_window(data: dict) -> int | None:
-        model_usage = data.get("modelUsage")
-        windows = []
-        for mu in (model_usage if isinstance(model_usage, dict) else {}).values():
-            if not (
-                isinstance(mu, dict)
-                and isinstance(mu.get("contextWindow"), (int, float))
-                and math.isfinite(mu["contextWindow"])
-                and mu["contextWindow"] > 0
-            ):
-                continue
-            windows.append(mu.get("contextWindow"))
-        return max(windows, default=None)
-
     async def check(self) -> ContextResult:
         # 优先读已记录快照（context_usage/step_finish/result），免 fork；
         # 无有效读数才回退探测子进程。
@@ -99,7 +83,7 @@ class ContextTracker:
                 if total is None:
                     total = context_input_tokens(data.get("usage"))
             if window is None:
-                window = self._model_usage_window(data)
+                window = context_window_tokens(data)
             if total is not None and (self.context_window is not None or window is not None):
                 break
         if total is None:
@@ -118,7 +102,7 @@ class ContextTracker:
             total = context_input_tokens(data.get("usage"))
         if total is None:
             return ContextResult(0, 0, None, method)
-        window = self.context_window or self._model_usage_window(data) or window_hint or 200_000
+        window = self.context_window or context_window_tokens(data) or window_hint or 200_000
         return ContextResult(total, window, round(total / window * 100, 1), method)
 
     async def _probe_latest_result(
@@ -138,19 +122,12 @@ class ContextTracker:
         # context_usage 不带窗口，先到先记，收尾的 step_finish 自带
         # modelUsage 会覆盖，与 loop 边界同分母。
         window_hint: int | None = None
-        # 订阅或 codex 运行时一律走 Codex 兼容探测入口（read-only sandbox，
-        # 不带 max_turns，Codex 可正常收尾）；其余运行时保留原 max_turns=1 探测。
-        if binding is not None or config.runtime == "codex_cli":
-            events = driver.query_for_worker_probe(
-                "hi", model=model, cwd=config.cwd, env=driver_env, provider_binding=binding
-            )
-        else:
-            events = driver.query(
-                prompt="hi", max_turns=1, env=driver_env, cwd=config.cwd, model=model
-            )
+        events = driver.query_for_context(
+            model=model, cwd=config.cwd, env=driver_env, provider_binding=binding
+        )
         async for event in events:
             if event.event_type in (EventType.CONTEXT_USAGE, EventType.STEP_FINISH):
-                window_hint = window_hint or self._model_usage_window(event.data)
+                window_hint = window_hint or context_window_tokens(event.data)
                 result = self._from_data(event.data, "context_command", window_hint)
                 if result.percentage is not None:
                     carry[0] = result
@@ -173,6 +150,7 @@ class ContextTracker:
             binding = self.session.resolve_query_binding()
             driver = self.driver_factory(
                 config.runtime,
+                driver_id=getattr(self.session, "driver_id", None),
                 permission_mode="bypassPermissions",
                 cli_wrapper=config.cli_wrapper,
                 resume=self.session.native_session_id,

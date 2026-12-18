@@ -17,9 +17,8 @@ from __future__ import annotations
 import pytest
 
 from workflow_controller.driver import factory
-from workflow_controller.driver.claude_cli import ClaudeCLIDriver
-from workflow_controller.driver.claude_sdk import ClaudeSDKDriver
-from workflow_controller.driver.codex_cli import CodexCLIDriver
+from workflow_controller.driver.claude import ClaudeCLIDriver, ClaudeSDKDriver
+from workflow_controller.driver.codex import CodexCLIDriver
 from workflow_controller.driver.dsh import DshDriver
 from workflow_controller.driver.opencode import OpenCodeDriver
 from workflow_controller.session.events import EventType
@@ -175,3 +174,30 @@ def test_driver_declares_whether_worker_continues_after_stop_block(
 ) -> None:
     """验证驱动如实声明 worker 是否在 Stop 被 block 后于当前轮内继续。"""
     assert factory.create_driver(runtime).continues_turn_on_stop_block is continues
+
+
+@pytest.mark.parametrize(
+    "runtime, driver_id",
+    [
+        ("claude_cli", "claude_cli"),
+        ("claude_code", "claude_sdk"),
+        ("claude_sdk", "claude_sdk"),
+        ("opencode", "opencode"),
+        ("codex_cli", "codex_cli"),
+        ("dsh", "dsh"),
+    ],
+)
+def test_bound_driver_id_is_independent_of_runtime_overrides(monkeypatch, runtime, driver_id):
+    """工厂接受规范键或旧别名，恢复不再解析环境覆盖。"""
+    driver = factory.create_driver(runtime)
+    assert driver.driver_id == driver_id
+    monkeypatch.setenv("WORKFLOW_CONTROLLER_DRIVER", "unknown")
+    assert factory.canonical_driver_id(runtime) == driver_id
+    assert type(factory.create_driver(driver_id=driver_id)) is type(driver)
+
+
+def test_missing_bound_implementation_does_not_fall_back(monkeypatch):
+    """已记录驱动不可用时不将原生会话交给默认实现。"""
+    monkeypatch.setenv("WORKFLOW_CONTROLLER_DRIVER", "opencode")
+    with pytest.raises(ValueError, match="unknown"):
+        factory.create_driver("claude_cli", driver_id="unknown")

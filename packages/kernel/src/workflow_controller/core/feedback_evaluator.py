@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 
 from workflow_controller.core._llm_json import extract_json_object
 from workflow_controller.core.evaluator import EvaluationResult
+from workflow_controller.driver.tool_events import notification_errors, tool_use_summary
 
 if TYPE_CHECKING:
     from workflow_controller.core.auth_rotator import AuthRotator
@@ -105,13 +106,6 @@ def _error_text(data: dict[str, Any]) -> str:
     return str(err)
 
 
-def _notification_errors(data: dict[str, Any]) -> list[str]:
-    """notification 事件的错误外显（api_retry 记限流）。"""
-    if data.get("subtype", "") == "api_retry":
-        return ["API rate limit"]
-    return []
-
-
 class FeedbackEvaluator:
     def __init__(
         self,
@@ -151,18 +145,6 @@ class FeedbackEvaluator:
         if not 0 < value <= sys.float_info.max:
             return 0.0
         return float(value)
-
-    @staticmethod
-    def _fmt_tool_input(inp: dict[str, Any] | object, tool_name: str) -> str:
-        if not isinstance(inp, dict):
-            return str(inp)[:60]
-        if tool_name in ("Read", "Write", "Edit"):
-            return str(inp.get("file_path", ""))[:80]
-        if tool_name == "Bash":
-            return str(inp.get("command", ""))[:80]
-        if tool_name in ("Glob", "Grep"):
-            return str(inp.get("pattern", ""))[:60]
-        return str(inp)[:60]
 
     @staticmethod
     def _parse_response(response: str) -> EvaluationResult:
@@ -288,7 +270,10 @@ class FeedbackEvaluator:
                 case "assistant_message":
                     texts.extend(_assistant_text_snippets(data))
                 case "tool_use":
-                    self._record_tool_use(data, tools, files)
+                    summary, path = tool_use_summary(data)
+                    tools.append(f"  {summary}")
+                    if path:
+                        files.append(path)
                 case "result" | "step_finish":
                     cost += self._cost_value(data, "total_cost_usd")
                     usage = data.get("usage", {})
@@ -300,20 +285,9 @@ class FeedbackEvaluator:
                 case "error":
                     errors.append(_error_text(data))
                 case "notification":
-                    errors.extend(_notification_errors(data))
+                    errors.extend(notification_errors(data))
 
         return _IterationStats(tools, files, errors, texts, cost, tokens_in, tokens_out)
-
-    def _record_tool_use(self, data: dict[str, Any], tools: list[str], files: list[str]) -> None:
-        """tool_use 事件读数：调用行 + 涉及文件（从独立 TOOL_USE 事件读，data
-        shape: {id, name, input}）。
-        """
-        name = data.get("name", "?")
-        inp = data.get("input", {})
-        tools.append(f"  {name}({self._fmt_tool_input(inp, name)})")
-        fp = inp.get("file_path", "") if isinstance(inp, dict) else ""
-        if fp:
-            files.append(str(fp))
 
     async def _call_llm(self, prompt: str) -> str:
         from workflow_controller.driver.factory import create_driver

@@ -18,7 +18,7 @@
 
     db_reader.py            — cannbot db 读取 + 时间线交错排序
     file_state_rebuilder.py — 重放 write/edit/bash + git 快照仓
-    l2_transcriber.py       — Turn/ToolCall → opencode part/message 转写
+    l2_transcriber.py       — 归档时间线 → 公共历史消息
     checkpoint_deriver.py   — task 调用边界推导检查点
     orchestrator.py         — 编排上述四步 + 注册 session
 

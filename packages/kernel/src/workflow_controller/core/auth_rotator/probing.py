@@ -118,7 +118,7 @@ def _reviewer_http_status_error(status: int) -> str:
 
 def _normalize_reviewer_probe_error(raw_error: str) -> str:
     """Normalize raw reviewer HTTP probe errors into stable diagnostic messages."""
-    from workflow_controller.driver.anthropic_http import (
+    from workflow_controller.driver.claude.anthropic_http import (
         ANTHROPIC_MESSAGES_FORMAT_ERROR,
     )
 
@@ -266,7 +266,7 @@ async def _consume_worker_probe_stream(
     from workflow_controller.driver.factory import create_driver
     from workflow_controller.session.events import EventType
 
-    driver = create_driver(runtime, for_provider_probe=True)
+    driver = create_driver(runtime, driver_id=runtime, for_provider_probe=True)
     state["driver"] = driver
     model, driver_env = driver.prepare_model_and_env(
         provider.model or "",
@@ -301,7 +301,7 @@ async def _probe_reviewer_mode_http(
     mode: str,
 ) -> str:
     """Probe one reviewer thinking mode via AnthropicHttpClient."""
-    from workflow_controller.driver.anthropic_http import AnthropicHttpClient
+    from workflow_controller.driver.claude.anthropic_http import AnthropicHttpClient
 
     try:
         result = await AnthropicHttpClient(timeout=45).request(
@@ -329,7 +329,7 @@ async def _run_reviewer_probe(
     probe_mode: Callable[[AuthProvider, dict[str, str], str, str], Awaitable[str]],
 ) -> ProviderValidation:
     """Probe every reviewer thinking mode and summarize the supported set."""
-    from workflow_controller.driver.anthropic_http import (
+    from workflow_controller.driver.claude.anthropic_http import (
         ANTHROPIC_MESSAGES_FORMAT_ERROR,
     )
 
@@ -372,11 +372,12 @@ def _compute_provider_fingerprint(
     get_default_url: Callable[[], str],
     include_kind: bool,
     binding: SubscriptionBinding | None,
+    driver_id: str | None = None,
 ) -> str:
     """Compute the capability cache fingerprint for a provider lazily reading default_url."""
     from workflow_controller.driver.factory import resolve_runtime
 
-    runtime = resolve_runtime(provider.runtime, default=default_runtime)
+    runtime = driver_id or resolve_runtime(provider.runtime, default=default_runtime)
     base_url = provider.base_url or ("" if runtime == "codex_cli" else get_default_url())
     model_catalog_path = provider.model_catalog_path or "" if runtime == "codex_cli" else ""
     parts = [
@@ -539,7 +540,7 @@ def _catalog_invalid_payload(
     catalog_status: str,
 ) -> dict[str, Any]:
     """Build the candidate result when the Codex catalog preflight fails."""
-    from workflow_controller.driver.codex_catalog import (
+    from workflow_controller.driver.codex.catalog import (
         INVALID_MODEL_CATALOG_ERROR,
         MODEL_CATALOG_ERROR,
     )
@@ -779,7 +780,7 @@ async def _resolve_codex_catalog_entry(
     provided_path: str,
 ) -> tuple[str, str | None, str | None]:
     """to_thread 解析 Codex model catalog，返回 (status, 解析路径, preset 名)。"""
-    from workflow_controller.driver.codex_catalog import resolve_codex_catalog
+    from workflow_controller.driver.codex.catalog import resolve_codex_catalog
 
     resolution = await asyncio.to_thread(
         resolve_codex_catalog,

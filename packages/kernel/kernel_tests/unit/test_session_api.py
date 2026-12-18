@@ -244,7 +244,7 @@ async def test_send_during_gate_question_wait_answers_gate_without_restarting_ru
 
 def test_list_claude_sessions_discovers_other_user_home(tmp_path, monkeypatch):
     monkeypatch.setattr(
-        "workflow_controller.transcript.sources._USER_HOME_ROOTS", (tmp_path / "users",)
+        "workflow_controller.driver.claude.sources._USER_HOME_ROOTS", (tmp_path / "users",)
     )
     monkeypatch.setenv("HOME", str(tmp_path / "server"))
     monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
@@ -264,7 +264,7 @@ def test_list_claude_sessions_discovers_other_user_home(tmp_path, monkeypatch):
 def test_list_claude_sessions_skips_other_user_home_by_default(tmp_path, monkeypatch):
     """隐私默认：未开启 claude_scan_user_homes 时不扫描其他用户主目录。"""
     monkeypatch.setattr(
-        "workflow_controller.transcript.sources._USER_HOME_ROOTS", (tmp_path / "users",)
+        "workflow_controller.driver.claude.sources._USER_HOME_ROOTS", (tmp_path / "users",)
     )
     monkeypatch.setenv("HOME", str(tmp_path / "server"))
     monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
@@ -469,6 +469,45 @@ def test_list_sessions_reads_recent_events_for_nonterminal_members(monkeypatch):
     assert all(
         call.args[1] == 10 for call in orch.event_router.get_recent_events_sync.call_args_list
     )
+
+
+@pytest.mark.parametrize(
+    "stored, native_id, expected",
+    [
+        ({"driver_id": "codex_cli", "runtime": "claude_code"}, "origin", "codex_cli"),
+        ({"driver_id": "claude_code"}, None, "claude_sdk"),
+        ({"runtime": "claude_code"}, "origin", "claude_sdk"),
+        ({"runtime": "claude_code"}, None, "opencode"),
+    ],
+)
+def test_effective_runtime_reads_discarded_binding_without_restoring(
+    monkeypatch, stored, native_id, expected
+):
+    """持久化绑定优先于环境覆盖，旧会话仅有原生 ID 时沿用原请求。"""
+    monkeypatch.setenv("WORKFLOW_CONTROLLER_DRIVER", "opencode")
+    orch = MagicMock(pool=SessionPool(), config=AppConfig(runtime="dsh"))
+    orch.event_router.get_session_sync.return_value = {
+        "config_json": json.dumps(stored),
+        "native_session_id": native_id,
+    }
+    assert SessionAPI(orch).effective_runtime("discarded") == expected
+    orch.event_router.get_session_sync.assert_called_once_with("discarded")
+    assert orch.pool.get("discarded") is None
+
+
+def test_effective_runtime_normalizes_new_and_live_sessions(monkeypatch):
+    """新建和驻留会话的运行时都使用规范标识，查询无需读库。"""
+    monkeypatch.delenv("WORKFLOW_CONTROLLER_DRIVER", raising=False)
+    orch = MagicMock(config=AppConfig(runtime="opencode"))
+    api = SessionAPI(orch)
+    assert api.effective_runtime(None, requested="claude_code") == "claude_sdk"
+    session = Session(config=SessionConfig(name="worker", runtime="claude_code"))
+    orch.pool.get.return_value = session
+    assert api.effective_runtime(session.id) == "claude_sdk"
+    session.driver_id = "codex_cli"
+    monkeypatch.setenv("WORKFLOW_CONTROLLER_DRIVER", "opencode")
+    assert api.effective_runtime(session.id) == "codex_cli"
+    orch.event_router.get_session_sync.assert_not_called()
 
 
 def test_get_session_restores_discarded_history_without_deleting_ledger(monkeypatch):

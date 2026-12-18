@@ -29,7 +29,7 @@ import pytest
 
 from workflow_controller.core.auth_rotator import AuthRotator
 from workflow_controller.core.auth_rotator.persistence import KeyStatus
-from workflow_controller.driver.anthropic_http import AnthropicHttpClient, HttpResult
+from workflow_controller.driver.claude.anthropic_http import AnthropicHttpClient, HttpResult
 
 if TYPE_CHECKING:
     from pathlib import Path

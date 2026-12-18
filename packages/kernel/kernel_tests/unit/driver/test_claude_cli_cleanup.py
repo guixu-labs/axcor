@@ -17,7 +17,7 @@ from __future__ import annotations
 from unittest.mock import MagicMock
 
 from workflow_controller.driver import cli_base
-from workflow_controller.driver.claude_cli import ClaudeCLIDriver
+from workflow_controller.driver.claude import ClaudeCLIDriver
 
 
 def test_arm_then_disarm_no_kill(monkeypatch):

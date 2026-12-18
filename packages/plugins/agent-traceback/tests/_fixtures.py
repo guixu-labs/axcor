@@ -630,7 +630,7 @@ def opencode_text_part_row(pid: str, sid: str, tc: int, text: str) -> OpencodePa
 def opencode_task_part_row(
     pid: str, sid: str, tc: int, sub_session_id: str, output_text: str = ""
 ) -> OpencodePartRow:
-    """task 工具 part 行（l2_reader 形态：agentType 输入 + 可定制输出）。"""
+    """task 工具 part 行（OpenCode 原生格式：agentType 输入 + 可定制输出）。"""
     return OpencodePartRow(
         pid,
         f"m_{pid}",

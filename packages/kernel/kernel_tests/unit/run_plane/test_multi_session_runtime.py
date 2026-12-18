@@ -890,3 +890,41 @@ async def test_reviewer_for_never_falls_back_to_global_instance(monkeypatch, tmp
     session_reviewer = MagicMock()
     getattr(orchestrator, "_session_reviewers")[session.id] = session_reviewer
     assert orchestrator.reviewer_for(session.id) is session_reviewer
+
+
+async def test_resume_pins_actual_driver_until_fresh_restart(tmp_path, monkeypatch):
+    """恢复沿用原驱动，失败的 fresh 准备不破坏身份，成功后重新绑定。"""
+    from workflow_controller.driver.claude import ClaudeSDKDriver
+    from workflow_controller.driver.opencode import OpenCodeDriver
+
+    orchestrator = _blocking_loop_orchestrator(tmp_path, monkeypatch)
+    monkeypatch.setenv("WORKFLOW_CONTROLLER_DRIVER", "opencode")
+    session = await orchestrator.start_session_with_config(
+        SessionConfig(name="worker", cwd=str(tmp_path), runtime="claude_code")
+    )
+    assert session.config.runtime == "claude_code"
+    assert session.driver_id == "opencode"
+    session.native_session_id = "ses-recorded"
+    await orchestrator.pause_session(session.id)
+
+    monkeypatch.delenv("WORKFLOW_CONTROLLER_DRIVER")
+    prepare = AsyncMock()
+    monkeypatch.setattr(OpenCodeDriver, "prepare_execution", prepare)
+    await orchestrator.resume_session(session.id)
+    prepare.assert_awaited_once()
+    assert session.driver_id == "opencode"
+    assert session.native_session_id == "ses-recorded"
+
+    prior_hooks = session.driver_hooks
+    fresh_prepare = AsyncMock(side_effect=ValueError("not ready"))
+    monkeypatch.setattr(ClaudeSDKDriver, "prepare_execution", fresh_prepare)
+    with pytest.raises(ValueError, match="not ready"):
+        await orchestrator.restart_session(session.id)
+    assert (session.driver_id, session.native_session_id) == ("opencode", "ses-recorded")
+
+    assert session.driver_hooks is prior_hooks
+    fresh_prepare.side_effect = None
+    await orchestrator.restart_session(session.id)
+    assert (session.driver_id, session.native_session_id) == ("claude_sdk", None)
+    assert session.config.runtime == "claude_code"
+    await orchestrator.stop_session(session.id)

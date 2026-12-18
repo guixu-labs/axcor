@@ -14,7 +14,7 @@
 
 import json
 
-from workflow_controller.driver.claude_lineage import ClaudeSubagentLineage
+from workflow_controller.driver.claude.lineage import ClaudeSubagentLineage
 
 
 class ToolUseBlock:

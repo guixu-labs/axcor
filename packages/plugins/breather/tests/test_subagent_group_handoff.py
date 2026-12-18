@@ -23,18 +23,17 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
-from workflow_controller.core.context_reader import (
-    claude_transcript_path,
-    read_claude_context,
+from workflow_controller.core.subagent_tracker import SubagentTracker
+from workflow_controller.driver.claude.cli import ClaudeCLIDriver, _poll_cli_subagents
+from workflow_controller.driver.claude.context import claude_transcript_path, read_claude_context
+from workflow_controller.driver.context import (
     read_main_context,
-    read_opencode_context,
     read_subagent_context,
     snapshot_main_source,
     snapshot_source,
 )
-from workflow_controller.core.subagent_tracker import SubagentTracker
-from workflow_controller.driver.claude_cli import ClaudeCLIDriver, _poll_cli_subagents
 from workflow_controller.driver.hooks import DriverHooks
+from workflow_controller.driver.opencode.context import read_context as read_opencode_context
 from workflow_controller.plugins.breather.group_handoff import GroupHandoff
 from workflow_controller.plugins.breather.handoff import HandoffGenerator, handoff_template_for_mode
 from workflow_controller.session.events import Event, EventType
@@ -52,7 +51,10 @@ def services_for(orch):
     pool = getattr(orch, "pool", SimpleNamespace())
     router = getattr(orch, "event_router", SimpleNamespace())
     tracker = getattr(orch, "_subagents", SimpleNamespace())
+    from workflow_controller.driver.context import supports_context_monitor
+
     return SimpleNamespace(
+        supports_context_monitor=supports_context_monitor,
         find_session=getattr(pool, "get", lambda _id: None),
         session_events=getattr(router, "get_events_sync", lambda _id: []),
         list_session_successors=getattr(router, "get_successors_sync", lambda _id: []),

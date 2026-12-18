@@ -86,6 +86,7 @@ from workflow_controller.core.auth_rotator.probing import (
     _validation_cache_fresh,
     _validation_payload,
 )
+from workflow_controller.driver.factory import canonical_driver_id
 from workflow_controller.driver.protocol import SubscriptionBinding
 from workflow_controller.driver.provider_env_builder import (
     ProviderSettings,
@@ -353,6 +354,7 @@ class AuthRotator:
                 if capability == "worker"
                 else provider.reviewer_validation
             )
+            self._probe_cache.pop(validation.fingerprint, None)
             validation.status = ValidationStatus.INVALID
             validation.checked_at = datetime.now(tz=UTC)
             validation.error = self._sanitize_probe_error(
@@ -393,6 +395,7 @@ class AuthRotator:
         validation = (
             provider.worker_validation if capability == "worker" else provider.reviewer_validation
         )
+        self._probe_cache.pop(validation.fingerprint, None)
         validation.status = ValidationStatus.INVALID
         validation.checked_at = datetime.now(tz=UTC)
         validation.error = self._sanitize_probe_error(
@@ -512,7 +515,7 @@ class AuthRotator:
 
         Returns (success, error_message, response_text).
         """
-        from workflow_controller.driver.anthropic_http import AnthropicHttpClient
+        from workflow_controller.driver.claude.anthropic_http import AnthropicHttpClient
 
         if not key:
             return False, "Key is required", ""
@@ -639,6 +642,7 @@ class AuthRotator:
         *,
         force: bool = False,
         snapshot_catalog: bool = False,
+        driver_id: str | None = None,
         cwd: str | None = None,
         provider_kind: str | None = None,
         model_catalog_path: str | None = None,
@@ -652,7 +656,7 @@ class AuthRotator:
         # claude_sdk + 覆盖 opencode 时 worker 实跑 opencode，按原始 runtime
         # 判定会跳过无显式 kind 候选的协议探测（kind=None 不注入、driver
         # 回落默认 provider）。
-        effective_runtime = resolve_runtime(runtime, default=self._runtime)
+        effective_runtime = driver_id or resolve_runtime(runtime, default=self._runtime)
         provider = _candidate_provider(
             key,
             model,
@@ -691,13 +695,15 @@ class AuthRotator:
         provider_index: int,
         *,
         force: bool = False,
+        driver_id: str | None = None,
         cwd: str | None = None,
     ) -> dict[str, Any]:
         if not (0 <= provider_index < len(self._providers)):
             raise ValueError(f"invalid provider index: {provider_index}")
         provider = self._providers[provider_index]
         provider.runtime = provider.runtime or self._runtime
-        fingerprint = self._provider_fingerprint(provider)
+        requested_runtime = provider.runtime
+        fingerprint = self._provider_fingerprint(provider, driver_id=driver_id)
         cached_current = (
             provider.worker_validation.fingerprint == fingerprint
             and self._validation_cache_fresh(provider.worker_validation)
@@ -716,8 +722,9 @@ class AuthRotator:
             provider.key or "",
             provider.model or "",
             provider.base_url or "",
-            provider.runtime,
+            requested_runtime,
             force=force,
+            driver_id=driver_id,
             cwd=cwd,
             provider_kind=entry_kind,
             model_catalog_path=provider.model_catalog_path,
@@ -726,7 +733,8 @@ class AuthRotator:
         if not (
             0 <= provider_index < len(self._providers)
             and self._providers[provider_index] is provider
-            and self._provider_fingerprint(provider) == fingerprint
+            and provider.runtime == requested_runtime
+            and self._provider_fingerprint(provider, driver_id=driver_id) == fingerprint
         ):
             raise ValueError(f"provider {provider_index} changed during validation")
         # 探测写回持久化 provider：本次 worker 验证依赖的临时 kind 必须落到
@@ -755,7 +763,9 @@ class AuthRotator:
             and provider.provider_type == AuthProviderType.CHATGPT_SUBSCRIPTION
         ):
             raise ValueError("chatgpt_subscription supports Codex workers only")
-        if capability == "worker" and runtime and (provider.runtime or self._runtime) != runtime:
+        # Worker 的 runtime 已在激活时选定，后续缓存与探测都须使用同一驱动。
+        driver_id = canonical_driver_id(runtime) if runtime else None
+        if driver_id and canonical_driver_id(provider.runtime or self._runtime) != driver_id:
             raise ValueError(
                 f"provider {provider_index} is bound to {provider.runtime or self._runtime}, not {runtime}"
             )
@@ -766,17 +776,21 @@ class AuthRotator:
                     "Codex session belongs to a different authentication configuration"
                 )
             # A probe for a recorded home must not update the default home's validation.
-            fingerprint = self._provider_fingerprint(provider, provider_binding=provider_binding)
+            fingerprint = self._provider_fingerprint(
+                provider, provider_binding=provider_binding, driver_id=driver_id
+            )
             probe = await self._probe_worker(provider, cwd=cwd, provider_binding=provider_binding)
             if self.resolve_provider_binding(provider_index) != default_binding or (
                 self.get_provider(provider_index) is not provider
-                or self._provider_fingerprint(provider, provider_binding=provider_binding)
+                or self._provider_fingerprint(
+                    provider, provider_binding=provider_binding, driver_id=driver_id
+                )
                 != fingerprint
             ):
                 raise ValueError(f"provider {provider_index} changed during validation")
             validation = probe.to_dict()
         else:
-            result = await self.validate_provider(provider_index, cwd=cwd)
+            result = await self.validate_provider(provider_index, cwd=cwd, driver_id=driver_id)
             validation = result["worker" if capability == "worker" else "reviewer"]
         if validation.get("status") != ValidationStatus.VALID.value:
             error = validation.get("error") or f"{capability} validation failed"
@@ -1232,7 +1246,9 @@ class AuthRotator:
             provider_kind_url=provider.provider_kind_url,
         )
 
-    def _build_api_env(self, out: dict[str, str], provider: AuthProvider) -> dict[str, str]:
+    def _build_api_env(
+        self, out: dict[str, str], provider: AuthProvider, *, driver_id: str | None = None
+    ) -> dict[str, str]:
         from workflow_controller.driver.factory import (
             get_provider_env_builder,
             resolve_runtime,
@@ -1241,7 +1257,7 @@ class AuthRotator:
         settings = self._snapshot_provider_settings(provider)
         if not settings.key and not settings.is_subscription:
             return out
-        runtime = resolve_runtime(provider.runtime, default=self._runtime)
+        runtime = driver_id or resolve_runtime(provider.runtime, default=self._runtime)
         return get_provider_env_builder(runtime).apply_provider_settings(out, settings)
 
     def _persist_provider_catalog_path(
@@ -1453,7 +1469,9 @@ class AuthRotator:
         provider_binding: SubscriptionBinding | None = None,
     ) -> ProviderValidation:
         binding = provider_binding or self._build_subscription_binding(provider)
-        fingerprint = self._provider_fingerprint(provider, provider_binding=binding)
+        fingerprint = self._provider_fingerprint(
+            provider, provider_binding=binding, driver_id=provider.runtime
+        )
         return await _run_worker_probe(
             provider,
             runtime=provider.runtime or self._runtime,
@@ -1484,8 +1502,8 @@ class AuthRotator:
         self,
         provider: AuthProvider,
     ) -> ProviderValidation:
-        fingerprint = self._provider_fingerprint(provider)
-        env = self._build_api_env({}, provider)
+        fingerprint = self._provider_fingerprint(provider, driver_id=provider.runtime)
+        env = self._build_api_env({}, provider, driver_id=provider.runtime)
         model = self._direct_test_model(
             provider.model or env.get("ANTHROPIC_MODEL", ""),
             provider.runtime,
@@ -1513,6 +1531,7 @@ class AuthRotator:
         *,
         include_kind: bool = True,
         provider_binding: SubscriptionBinding | None = None,
+        driver_id: str | None = None,
     ) -> str:
         # provider_kind 决定 opencode 实际加载的 ai-sdk 包（npm/provider 行为
         # 不同），必须入指纹：显式改 kind 不能命中旧 VALID 缓存。base_url 与
@@ -1531,6 +1550,7 @@ class AuthRotator:
             get_default_url=lambda: self._load_global_settings().default_url,
             include_kind=include_kind,
             binding=binding,
+            driver_id=driver_id,
         )
 
     async def _check_auth_api_key(
@@ -1540,7 +1560,7 @@ class AuthRotator:
         effective_runtime: str,
     ) -> None:
         """Test the API key path of check_auth; results land on the _last_auth_check_* flags."""
-        from workflow_controller.driver.anthropic_http import AnthropicHttpClient
+        from workflow_controller.driver.claude.anthropic_http import AnthropicHttpClient
 
         # --- test API key ---
         # Providers (settings.conf) OR env credentials (ANTHROPIC_AUTH_TOKEN /
@@ -1649,7 +1669,7 @@ class AuthRotator:
         cwd: str | None,
     ) -> dict[str, Any]:
         """按指纹取缓存或并发实测 worker/reviewer，组装候选验证结果。"""
-        fingerprint = self._provider_fingerprint(provider)
+        fingerprint = self._provider_fingerprint(provider, driver_id=runtime)
         cached = self._probe_cache.get(fingerprint)
         if provider.provider_type == AuthProviderType.CHATGPT_SUBSCRIPTION:
             worker = await self._probe_worker(provider, cwd=cwd)
@@ -2105,7 +2125,9 @@ class AuthRotator:
     ) -> bool:
         if capability == "worker":
             effective_runtime = runtime or self._runtime
-            if (provider.runtime or self._runtime) != effective_runtime:
+            if canonical_driver_id(provider.runtime or self._runtime) != canonical_driver_id(
+                effective_runtime
+            ):
                 return False
             if (
                 recorded_home

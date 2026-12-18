@@ -60,7 +60,9 @@ async def list_opencode_sessions(
 ) -> dict[str, Any]:
     """List opencode sessions from opencode DB for import UI."""
     try:
-        sessions = get_core_api(request).session.list_opencode_sessions(directory=directory)
+        sessions = await asyncio.to_thread(
+            get_core_api(request).session.list_opencode_sessions, directory=directory
+        )
         return {"sessions": sessions}
     except Exception as e:
         return {"error": str(e), "sessions": []}

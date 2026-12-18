@@ -18,8 +18,8 @@ import asyncio
 
 import pytest
 
-from workflow_controller.driver.claude_sdk import ClaudeSDKDriver
-from workflow_controller.driver.hooks import DriverHooks
+from workflow_controller.driver.claude import ClaudeSDKDriver
+from workflow_controller.driver.hooks import DriverHooks, normalize_subagent_stop
 
 # ── SDK adapter: native SDK hook payload -> orchestrator handler -> back ──
 
@@ -214,6 +214,28 @@ async def test_sdk_subagent_stop_cb_normalizes_transcript(tmp_path):
     assert "agent_transcript_path" not in payload
 
 
+@pytest.mark.asyncio
+async def test_sdk_subagent_stop_keeps_inline_summary(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from workflow_controller.driver.claude import hooks as claude_hooks
+
+    monkeypatch.setattr(
+        claude_hooks, "summarize_subagent_transcript", lambda path: pytest.fail(path)
+    )
+    on_stop = AsyncMock()
+    hooks = DriverHooks(session_id="mig-1", on_subagent_stop=on_stop)
+    sdk_hooks = getattr(ClaudeSDKDriver(), "_build_sdk_hooks")(hooks)
+    await sdk_hooks["SubagentStop"][0].hooks[0](
+        {"agent_id": "a", "agent_transcript_path": "unused", "content": "", "total_tokens": 0},
+        None,
+        None,
+    )
+    on_stop.assert_awaited_once_with(
+        "mig-1", {"agent_id": "a", "agent_type": "", "content": "", "total_tokens": 0}
+    )
+
+
 def test_sdk_omits_subagent_hooks_when_unset():
     d = ClaudeSDKDriver()
     sdk_hooks = getattr(d, "_build_sdk_hooks")(DriverHooks(session_id="x"))
@@ -240,8 +262,48 @@ async def test_orchestrator_tracks_in_flight_subagents(orch):
     assert set(getattr(getattr(orch, "_subagents"), "_status")["mig-9"]) == {"a2"}
 
 
+@pytest.mark.parametrize(
+    "runtime,expected",
+    [
+        ("claude_cli", ".claude/settings.json"),
+        ("codex_cli", ".codex/hooks.json"),
+        ("claude_sdk", None),
+        ("opencode", None),
+        ("dsh", None),
+    ],
+)
+def test_hook_config_written_only_for_selected_driver(
+    orch, tmp_path, monkeypatch, runtime, expected
+):
+    monkeypatch.delenv("WORKFLOW_CONTROLLER_DRIVER", raising=False)
+    monkeypatch.setattr(orch, "_hook_server", object())
+    project = tmp_path / "project"
+    project.mkdir()
+    orch.generate_hook_config(project, runtime=runtime)
+    for path in (".claude/settings.json", ".codex/hooks.json"):
+        assert (project / path).is_file() is (expected == path)
+
+
+def test_managed_hook_validation_rechecks_server_and_settings(orch, tmp_path, monkeypatch):
+    from workflow_controller.config.settings import SessionConfig
+    from workflow_controller.session.session import Session
+
+    monkeypatch.delenv("WORKFLOW_CONTROLLER_DRIVER", raising=False)
+    monkeypatch.setattr(orch, "_hook_server", object())
+    session = Session(config=SessionConfig(name="test", role="worker", cwd=str(tmp_path)))
+    getattr(orch.pool, "_sessions")[session.id] = session
+    orch.generate_hook_config(tmp_path, runtime="claude_cli")
+    check = orch.make_driver_hooks(session.id, driver_id="claude_cli").runtime_hook_config_valid
+    assert check is not None and check()
+    monkeypatch.setattr(orch, "_hook_server", None)
+    assert not check()
+    monkeypatch.setattr(orch, "_hook_server", object())
+    (tmp_path / ".claude/settings.json").write_text("{}")
+    assert not check()
+
+
 def test_hook_config_includes_subagent():
-    from workflow_controller.hooks.hook_config import HookConfigGenerator
+    from workflow_controller.driver.claude.hook_config import HookConfigGenerator
 
     s = HookConfigGenerator().generate_settings()
     assert "SubagentStart" in s["hooks"] and "SubagentStop" in s["hooks"]
@@ -411,7 +473,7 @@ def test_schedule_retry_sets_loop_hold_for_loop_wait(orch, monkeypatch):
 
 
 def test_summarize_transcript_tokens_and_text(tmp_path):
-    from workflow_controller.core._subagent import summarize_subagent_transcript
+    from workflow_controller.driver.claude.context import summarize_subagent_transcript
 
     p = tmp_path / "t.jsonl"
     p.write_text(
@@ -426,14 +488,14 @@ def test_summarize_transcript_tokens_and_text(tmp_path):
 
 
 def test_summarize_transcript_missing_or_empty():
-    from workflow_controller.core._subagent import summarize_subagent_transcript
+    from workflow_controller.driver.claude.context import summarize_subagent_transcript
 
     assert summarize_subagent_transcript("/no/such/file.jsonl") == (0, "")
     assert summarize_subagent_transcript("") == (0, "")
 
 
 def test_summarize_transcript_truncates(tmp_path):
-    from workflow_controller.core._subagent import summarize_subagent_transcript
+    from workflow_controller.driver.claude.context import summarize_subagent_transcript
 
     big = "x" * 5000
     p = tmp_path / "t.jsonl"
@@ -459,6 +521,17 @@ def test_truncate_subagent_content():
     assert len(out) == 2001  # default 2000-char cap + ellipsis
     assert out.endswith("…")
     assert truncate_subagent_content("y" * 50, max_chars=10) == "yyyyyyyyyy…"
+
+
+@pytest.mark.asyncio
+async def test_subagent_stop_decodes_legacy_claude_alias(tmp_path):
+    """旧 Claude SDK 标识也应消费转录路径，只补齐缺失字段。"""
+    path = tmp_path / "agent.jsonl"
+    path.write_text('{"message":{"content":"done","usage":{"output_tokens":42}}}')
+    payload = await normalize_subagent_stop(
+        "claude_code", {"agent_transcript_path": str(path), "total_tokens": 0}
+    )
+    assert payload == {"content": "done", "total_tokens": 0}
 
 
 @pytest.mark.asyncio
@@ -491,6 +564,37 @@ async def test_subagent_stop_request_normalizes_transcript(orch, tmp_path):
     assert "phase" not in ev.data
     assert ev.data["total_tokens"] == 42
     assert "done" in ev.data["content"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "inline,content,tokens",
+    [
+        ({"content": "provided"}, "provided", 42),
+        ({"total_tokens": 0}, "disk", 0),
+        ({"content": "", "total_tokens": 9}, "", 9),
+        ({"codex_input": {}, "content": "codex", "total_tokens": 7}, "codex", 7),
+    ],
+)
+async def test_http_stop_only_fills_missing_summary_fields(
+    orch, tmp_path, monkeypatch, inline, content, tokens
+):
+    from unittest.mock import AsyncMock
+
+    getattr(orch, "_cli_to_workflow_controller_session")["native"] = "mig"
+    capture = AsyncMock()
+    monkeypatch.setattr(getattr(orch, "_subagents"), "on_stop", capture)
+    path = tmp_path / "agent.jsonl"
+    path.write_text('{"message":{"content":"disk","usage":{"output_tokens":42}}}')
+    data = {"agent_id": "a", "agent_transcript_path": str(path), **inline}
+    await getattr(orch, "_handle_subagent_stop_request")("native", data)
+    session_id, payload = capture.await_args.args
+    assert session_id == "mig"
+    assert payload["content"] == content
+    assert payload["total_tokens"] == tokens
+    if "codex_input" not in inline:
+        assert "agent_transcript_path" not in payload
+    assert data["agent_transcript_path"] == str(path)
 
 
 @pytest.mark.asyncio

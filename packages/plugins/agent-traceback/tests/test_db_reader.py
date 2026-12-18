@@ -26,6 +26,7 @@ from pathlib import Path
 
 import pytest
 
+from workflow_controller.driver.transcript.archive import ArchiveTools
 from workflow_controller.plugins.agent_traceback.session_reconstructor.db_reader import (
     CannbotDbReader,
     _iso_to_ms,
@@ -54,6 +55,11 @@ _DB_READER_SESSION_DEFAULTS = {
     "rootExecutionId": "exec_root",
     "createdAt": "2026-07-16T12:00:00.000Z",
 }
+
+
+def _reader(path: Path) -> CannbotDbReader:
+    """按宿主的默认适配器构造读取器。"""
+    return CannbotDbReader(path, archive_tools=ArchiveTools())
 
 
 def _make_cannbot_db(
@@ -119,7 +125,7 @@ class TestValidate:
     @staticmethod
     def test_valid_db(tmp_path: Path):
         db = _make_cannbot_db(tmp_path)
-        with CannbotDbReader(db) as r:
+        with _reader(db) as r:
             assert r.validate() is True
 
     @staticmethod
@@ -131,20 +137,20 @@ class TestValidate:
         con.execute("INSERT INTO Session VALUES ('x')")
         con.commit()
         con.close()
-        with CannbotDbReader(db) as r:
+        with _reader(db) as r:
             assert r.validate() is False
 
     @staticmethod
     def test_not_sqlite(tmp_path: Path):
         p = tmp_path / "not_a_db.db"
         p.write_text("not sqlite content")
-        with CannbotDbReader(p) as r:
+        with _reader(p) as r:
             assert r.validate() is False
 
     @staticmethod
     def test_missing_file(tmp_path: Path):
         # 不用 __enter__（会抛 FileNotFoundError）；validate 应直接返回 False
-        r = CannbotDbReader(tmp_path / "nope.db")
+        r = _reader(tmp_path / "nope.db")
         try:
             assert r.validate() is False
         finally:
@@ -169,7 +175,7 @@ class TestReadSession:
                 "rootExecutionId": "exec_root",
             },
         )
-        with CannbotDbReader(db) as r:
+        with _reader(db) as r:
             meta = r.read_session()
         assert meta.native_session_id == "ses_main_001"
         assert meta.initial_prompt == "please do X"
@@ -193,7 +199,7 @@ class TestReadSession:
             con.execute(f"CREATE TABLE {t} (id TEXT)")
         con.commit()
         con.close()
-        with CannbotDbReader(db) as r, pytest.raises(ValueError):
+        with _reader(db) as r, pytest.raises(ValueError):
             r.read_session()
 
 
@@ -260,7 +266,7 @@ class TestReadTimeline:
             ),
         ]
         db = _make_cannbot_db(tmp_path, turns=turns, tool_calls=tool_calls)
-        with CannbotDbReader(db) as r:
+        with _reader(db) as r:
             tl = r.read_timeline()
         # 子 turn 仍能被交错插入（靠 argsJson 的 subagent_session_id）
         sub_entries = [e for e in tl if e.role == "subagent"]
@@ -281,7 +287,7 @@ class TestReadTimeline:
             ),
         ]
         db = _make_cannbot_db(tmp_path, turns=turns)
-        with CannbotDbReader(db) as r:
+        with _reader(db) as r:
             tl = r.read_timeline()
         # 孤儿应出现在末尾
         assert tl[-1].subagent_session_id == "ses_orphan"
@@ -300,7 +306,7 @@ class TestReadTimeline:
             ),
         ]
         db = _make_cannbot_db(tmp_path, turns=turns)
-        with CannbotDbReader(db) as r:
+        with _reader(db) as r:
             tl = r.read_timeline()
         assert {e.turn["id"] for e in tl if e.kind == "turn"} == {"t1", "t2"}
 
@@ -329,7 +335,7 @@ class TestReadTimeline:
             ),
         ]
         db = _make_cannbot_db(tmp_path, turns=turns, tool_calls=tool_calls)
-        with CannbotDbReader(db) as r:
+        with _reader(db) as r:
             tl = r.read_timeline()
         # 找到 tc1 entry，其 ts 应来自 completedAt
         tc_entry = next(e for e in tl if e.kind == "tool_call")
@@ -352,7 +358,7 @@ class TestReadTimeline:
             pytest.skip(f"sample cannbot db not available: {sample}")
         if not _can_open_readonly(sample):
             pytest.skip(f"sample cannbot db not readable (TCC/quarantine?): {sample}")
-        with CannbotDbReader(sample) as r:
+        with _reader(sample) as r:
             assert r.validate() is True
             meta = r.read_session()
             assert meta.framework == "opencode"
@@ -422,7 +428,7 @@ class TestReadTimeline:
 
     def test_interleave_order(self, tmp_path: Path):
         db = self._make_interleaved_db(tmp_path)
-        with CannbotDbReader(db) as r:
+        with _reader(db) as r:
             tl = r.read_timeline()
         # 期望顺序按 ts 升序交错：main 的 t1/t2/tc1 → subagent 的 t3/t4/tc2
         assert len(tl) == 6
@@ -472,7 +478,7 @@ class TestToolNameNormalization:
                 ),
             ],
         )
-        with CannbotDbReader(db) as r:
+        with _reader(db) as r:
             tl = r.read_timeline()
         names = {e.tool_call["id"]: e.tool_call["toolName"] for e in tl if e.kind == "tool_call"}
         assert names == {
@@ -507,7 +513,7 @@ class TestToolNameNormalization:
                 ),
             ],
         )
-        with CannbotDbReader(db) as r:
+        with _reader(db) as r:
             tl = r.read_timeline()
         names = {e.tool_call["id"]: e.tool_call["toolName"] for e in tl if e.kind == "tool_call"}
         assert names == {
@@ -649,7 +655,7 @@ class TestCpxDialectTimeline:
         """孤儿祖先补齐经递归 emit 孙 agent 后，孙不再被循环重复补齐。"""
         turns, tool_calls, bridges = _orphan_nested_rows()
         db = _make_cannbot_db(tmp_path, turns=turns, tool_calls=tool_calls, bridges=bridges)
-        with CannbotDbReader(db) as r:
+        with _reader(db) as r:
             tl = r.read_timeline()
         # 孤儿自身 turns 各出现一次
         orphan_turn_ids = [
@@ -670,7 +676,7 @@ class TestCpxDialectTimeline:
         """
         turns, tool_calls, bridges = _orphan_nested_rows(grandchild_row_first=True)
         db = _make_cannbot_db(tmp_path, turns=turns, tool_calls=tool_calls, bridges=bridges)
-        with CannbotDbReader(db) as r:
+        with _reader(db) as r:
             timeline = r.read_timeline()
         orphan_ids = [
             e.turn["id"]
@@ -723,7 +729,7 @@ class TestCpxDialectTimeline:
             tool_calls=tool_calls,
             bridges=bridges,
         )
-        with CannbotDbReader(db) as r:
+        with _reader(db) as r:
             tl = r.read_timeline()
         # 两个主 task 条目各自携带解析出的 sub-1（检查点链路依赖），
         # 去重不变式看的是子 agent 侧内容只 emit 一次
@@ -765,7 +771,7 @@ class TestCpxDialectTimeline:
 
     def test_system_turns_dropped(self, tmp_path: Path):
         db = self._make_cpx_db(tmp_path)
-        with CannbotDbReader(db) as r:
+        with _reader(db) as r:
             tl = r.read_timeline()
         turn_entries = [e for e in tl if e.kind == "turn"]
         assert all(e.turn and e.turn.get("role") != "system" for e in turn_entries)
@@ -774,7 +780,7 @@ class TestCpxDialectTimeline:
     def test_bridge_keyed_by_tool_call_row_id_interleaves(self, tmp_path: Path):
         """bridge.dispatchToolCallId = ToolCall.id（行 id）也能定位子 agent。"""
         db = self._make_cpx_db(tmp_path)
-        with CannbotDbReader(db) as r:
+        with _reader(db) as r:
             tl = r.read_timeline()
         sub_sids = {e.subagent_session_id for e in tl if e.role == "subagent"}
         assert sub_sids == {"sub-1", "sub-2"}
@@ -786,7 +792,7 @@ class TestCpxDialectTimeline:
         emit 时留空，cpx 会话的检查点 agent_id 全空、main_part_id 查不到。
         """
         db = self._make_cpx_db(tmp_path)
-        with CannbotDbReader(db) as r:
+        with _reader(db) as r:
             tl = r.read_timeline()
         tc1 = next(e for e in tl if e.kind == "tool_call" and e.tool_call["id"] == "tc1")
         assert tc1.role == "main"
@@ -802,7 +808,7 @@ class TestCpxDialectTimeline:
     def test_nested_dispatch_recursive_interleave(self, tmp_path: Path):
         """子 agent 的 Agent 派发递归 interleave 孙 agent 的 turns。"""
         db = self._make_cpx_db(tmp_path)
-        with CannbotDbReader(db) as r:
+        with _reader(db) as r:
             tl = r.read_timeline()
         # 孙 agent 的 turn 在时间线里
         assert any(
@@ -820,7 +826,7 @@ class TestCpxDialectTimeline:
 
     def test_read_bridges_carries_tokens(self, tmp_path: Path):
         db = self._make_cpx_db(tmp_path)
-        with CannbotDbReader(db) as r:
+        with _reader(db) as r:
             bridges = r.read_bridges()
         by_sid = {b["subagentSessionId"]: b for b in bridges}
         assert by_sid["sub-1"]["subagentTokens"] == 100
@@ -833,7 +839,7 @@ class TestCpxDialectTimeline:
         con.execute("ALTER TABLE InteractionBridge DROP COLUMN subagentTokens")
         con.commit()
         con.close()
-        with CannbotDbReader(db) as r:
+        with _reader(db) as r:
             bridges = r.read_bridges()
         by_sid = {b["subagentSessionId"]: b for b in bridges}
         assert by_sid["sub-1"]["subagentTokens"] == 0

@@ -16,10 +16,6 @@
 
 from __future__ import annotations
 
-import json
-from pathlib import Path
-from typing import Any
-
 _MAX_CONTENT_CHARS = 2000
 
 # Hint-wrap block prepended to a subagent's system prompt (runtime-agnostic).
@@ -42,59 +38,3 @@ def truncate_subagent_content(text: str, max_chars: int = _MAX_CONTENT_CHARS) ->
     if len(text) > max_chars:
         return text[:max_chars] + "…"
     return text
-
-
-def _output_tokens(obj: Any) -> int:
-    if not isinstance(obj, dict):
-        return 0
-    usage = obj.get("usage")
-    if isinstance(usage, dict):
-        return int(usage.get("output_tokens", 0) or 0)
-    msg = obj.get("message")
-    if isinstance(msg, dict):
-        return _output_tokens(msg)
-    return 0
-
-
-def _assistant_texts(obj: Any) -> list[str]:
-    if not isinstance(obj, dict):
-        return []
-    container = obj.get("message") if isinstance(obj.get("message"), dict) else obj
-    content = container.get("content") if isinstance(container, dict) else None
-    if isinstance(content, str):
-        return [content]
-    out: list[str] = []
-    if isinstance(content, list):
-        for block in content:
-            if isinstance(block, dict) and block.get("type") == "text":
-                out.append(str(block.get("text", "")))
-    return out
-
-
-def summarize_subagent_transcript(
-    path: str,
-    max_chars: int = _MAX_CONTENT_CHARS,
-) -> tuple[int, str]:
-    """Return (total_output_tokens, truncated_assistant_text) for a transcript."""
-    if not path:
-        return 0, ""
-    try:
-        raw = Path(path).read_text(encoding="utf-8")
-    except OSError:
-        return 0, ""
-
-    total_tokens = 0
-    texts: list[str] = []
-    for line in raw.splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            obj = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        total_tokens += _output_tokens(obj)
-        texts.extend(t for t in _assistant_texts(obj) if t.strip())
-
-    content = "\n".join(texts)
-    return total_tokens, truncate_subagent_content(content, max_chars)

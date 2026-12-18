@@ -21,9 +21,8 @@ from unittest.mock import ANY, Mock, patch
 import pytest
 
 from workflow_controller.core.feedback_evaluator import _EVAL_PROMPT, FeedbackEvaluator
-from workflow_controller.driver.claude_cli import ClaudeCLIDriver
-from workflow_controller.driver.claude_sdk import ClaudeSDKDriver
-from workflow_controller.driver.codex_cli import CodexCLIDriver
+from workflow_controller.driver.claude import ClaudeCLIDriver, ClaudeSDKDriver
+from workflow_controller.driver.codex import CodexCLIDriver
 from workflow_controller.driver.opencode import OpenCodeDriver
 from workflow_controller.driver.protocol import Driver, SubscriptionBinding
 from workflow_controller.session.events import Event, EventType
@@ -158,12 +157,15 @@ class TestFeedbackEvaluatorBuildSummary:
         events = [
             _make_tool_use_event("Read", "/src/Main.java", iteration=1),
             _make_tool_use_event("Edit", "/src/Main.ets", iteration=1),
+            _make_tool_use_event("Bash", iteration=1),
+            _make_tool_use_event("Grep", iteration=1),
             _make_result_event(cost=0.05, iteration=1),
         ]
         summary = getattr(evaluator, "_build_event_summary")(events, 1)
-        assert "Read" in summary
-        assert "Edit" in summary
-        assert "Main.java" in summary
+        assert "Read(/src/Main.java)" in summary
+        assert "Edit(/src/Main.ets)" in summary
+        assert "Bash(ls)" in summary and "Grep(*.java)" in summary
+        assert "操作文件: /src/Main.java, /src/Main.ets" in summary
         assert "$0.05" in summary
 
     @staticmethod
@@ -237,7 +239,7 @@ class TestFeedbackEvaluatorBuildSummary:
             ),
         ]
         summary = getattr(evaluator, "_build_event_summary")(events, 1)
-        assert "error" in summary.lower() or "API" in summary
+        assert "build failed" in summary and "API rate limit" in summary
 
     @staticmethod
     def test_summary_empty_events() -> None:

@@ -18,12 +18,7 @@
 ``Execution``/``InteractionBridge`` 表），按时间序把主 agent 的 task tool call
 与子 agent 的 turn/toolcall 交错排序成统一 ``list[TimelineEntry]``。
 
-读取时做两类清洗（框架方言适配）：
-  - 工具名归一化（``_TOOL_NAME_ALIASES``）：claude-code-proxy 的
-    ``Agent``/``Write``/``Edit``/``Bash`` → opencode 的 ``task``/``write``/
-    ``edit``/``bash``，下游按 opencode 方言消费；
-  - ``role='system'`` Turn 丢弃：cpx 导出 db 的注入噪声（数万行共享导出
-    时刻的 createdAt），非对话内容。
+读取时由宿主提供的适配器统一工具名。跳过归档中非对话的 system 行。
 
 时间线构建算法：
   1. 取主 agent 所有 Turn（``isSubagent=0``）+ 其 ToolCall，按 ``turnIndex``/
@@ -52,7 +47,10 @@ import re
 import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from workflow_controller.plugin.session_history import ArchiveToolAdapter
 
 logger = logging.getLogger(__name__)
 
@@ -66,27 +64,6 @@ _REQUIRED_TABLES: frozenset[str] = frozenset(
         "InteractionBridge",
     }
 )
-
-# 框架方言 → opencode 方言的工具名映射。claude-code-proxy 录制的是 Claude
-# 原生工具名（Agent/Write/Edit/Bash），下游四处消费点（时间线 interleaving、
-# L2 转写、文件重放、事件合成）都按 opencode 方言匹配，在读取处统一归一化，
-# 未知工具名原样透传。
-_TOOL_NAME_ALIASES: dict[str, str] = {
-    "Agent": "task",
-    "Write": "write",
-    "Edit": "edit",
-    "Bash": "bash",
-    "Read": "read",
-    "Glob": "glob",
-    "Grep": "grep",
-    "MultiEdit": "multi_edit",
-}
-
-
-def normalize_tool_name(name: str) -> str:
-    """框架方言工具名 → opencode 方言；未知名称原样返回。"""
-    return _TOOL_NAME_ALIASES.get(name, name)
-
 
 # ISO-8601 时间字符串 → 毫秒 epoch 的正则（兼容有无毫秒两种形式）
 _ISO_MS_RE = re.compile(
@@ -152,7 +129,7 @@ class SessionMeta:
     initial_prompt: str  # Session.query
     origin_cwd: str  # Session.directory（原 cwd）
     model: str  # Session.model
-    framework: str  # Session.framework（opencode / claude-code-proxy）
+    framework: str  # Session.framework
     source_path: str  # Session.sourcePath（仅 debug 用）
     root_execution_id: str  # Session.rootExecutionId
 
@@ -160,7 +137,8 @@ class SessionMeta:
 class CannbotDbReader:
     """读 cannbot session db + 构建统一时间线。所有公开方法只读。"""
 
-    def __init__(self, db_path: Path) -> None:
+    def __init__(self, db_path: Path, *, archive_tools: ArchiveToolAdapter) -> None:
+        self._archive_tools = archive_tools
         self.db_path = Path(db_path).expanduser().resolve()
         self._con: sqlite3.Connection | None = None
 
@@ -293,8 +271,7 @@ class CannbotDbReader:
         ``role='system'`` 行直接丢弃：cpx 导出的 db 把 per-request 注入的
         系统上下文（environment 描述、token 计数器）录成 system turn——
         实测单 session 可达数万行且共享导出时刻的 createdAt，不是对话
-        内容；进时间线会污染 L2 转写与主 turn 计数。opencode 方言本就
-        不用 Turn 存 system prompt，双方言下丢弃均安全。``role`` 为 NULL
+        内容；进时间线会污染 L2 转写与主 turn 计数。``role`` 为 NULL
         的行不是 system，COALESCE 显式保留（``!=`` 的三值逻辑会误滤）。
         """
         con = self._connect()
@@ -320,7 +297,7 @@ class CannbotDbReader:
         result: list[dict[str, Any]] = []
         for r in rows:
             d = dict(r)
-            d["toolName"] = normalize_tool_name(str(d.get("toolName") or ""))
+            d["toolName"] = self._archive_tools.normalize_tool_name(str(d.get("toolName") or ""))
             result.append(d)
         return result
 

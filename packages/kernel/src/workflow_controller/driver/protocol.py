@@ -20,7 +20,7 @@ import os
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, ClassVar
 
 from workflow_controller.driver.provider_env_builder import DEFAULT_PROVIDER_ENV_BUILDER
 
@@ -29,6 +29,7 @@ if TYPE_CHECKING:
 
     from workflow_controller.driver.hooks import DriverHooks
     from workflow_controller.driver.provider_env_builder import ProviderSettings
+    from workflow_controller.driver.transcript.replay import ForkRequest, ForkResult
     from workflow_controller.session.events import Event
 
 
@@ -59,6 +60,9 @@ class SubscriptionBinding:
 class Driver(ABC):
     """Abstract driver for running an AI coding agent."""
 
+    #: 实际运行时的稳定工厂键，与原生会话 ID 一同持久化。
+    driver_id: ClassVar[str]
+
     #: 反馈评估的默认模型；基类保持运行时中立（空串交各驱动自决），
     #: Claude 驱动覆写为各自默认模型，opencode 走其配置默认。
     evaluation_default_model: str = ""
@@ -81,6 +85,10 @@ class Driver(ABC):
     def is_running(self) -> bool:
         """True while agent is active."""
         ...
+
+    def fork_history(self, request: ForkRequest) -> ForkResult:
+        """支持原生分支的驱动按检查点创建独立会话；其他驱动明确拒绝。"""
+        raise NotImplementedError(f"History replay unavailable for {self.driver_id}")
 
     def prepare_model_and_env(
         self,
@@ -220,6 +228,21 @@ class Driver(ABC):
             env=env,
             **({"provider_binding": provider_binding} if provider_binding is not None else {}),
         )
+
+    def query_for_context(
+        self,
+        *,
+        model: str,
+        cwd: str,
+        env: dict[str, str],
+        provider_binding: SubscriptionBinding | None = None,
+    ) -> AsyncIterator[Event]:
+        """在分支会话中探测上下文，保留完整的结束事件。"""
+        if provider_binding is not None:
+            return self.query_for_worker_probe(
+                "hi", model=model, cwd=cwd, env=env, provider_binding=provider_binding
+            )
+        return self.query(prompt="hi", max_turns=1, model=model, cwd=cwd, env=env)
 
     async def query_for_worker_probe(
         self,

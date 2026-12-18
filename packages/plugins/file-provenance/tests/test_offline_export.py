@@ -487,19 +487,6 @@ def test_write_bundle_publishes_consistent_file_mode(tmp_path) -> None:
     assert stat.S_IMODE(force_output.stat().st_mode) == 0o644
 
 
-def test_child_session_regex_fallback_only_applies_to_task_tool() -> None:
-    from workflow_controller.plugins.file_provenance.offline_export import _child_session_id
-
-    envelope = '<task id="ses_child" state="completed"><task_result>ok</task_result></task>'
-    assert _child_session_id({"output": envelope}, {}, "task") == "ses_child"
-    # A non-task tool whose output happens to contain the envelope must not be
-    # misattributed as a parent tool-use.
-    assert _child_session_id({"output": envelope}, {}, "read") is None
-    assert _child_session_id({"output": "log line\ntask_id: ses_wrong"}, {}, "task") is None
-    # Metadata always wins, regardless of tool name.
-    assert _child_session_id({}, {"metadata": {"sessionId": "ses_meta"}}, "read") == "ses_meta"
-
-
 def test_offline_export_ignores_task_envelope_in_non_task_tool_output(tmp_path) -> None:
     project = tmp_path / "project"
     project.mkdir()
@@ -557,3 +544,32 @@ def test_offline_export_warns_when_timestamp_defaults_to_epoch(tmp_path) -> None
         "part p-finish start time is missing or invalid" in warning
         for warning in bundle["coverage"]["warnings"]
     )
+
+
+@pytest.mark.parametrize(
+    ("state", "expected_error", "expected_output"),
+    [
+        ({"status": "completed", "metadata": {"exit": 1}, "output": "failed"}, True, "failed"),
+        ({"status": "running", "output": "partial"}, None, None),
+        ({"output": "uncertain"}, None, "uncertain"),
+    ],
+)
+def test_audit_bundle_preserves_tool_outcome(tmp_path, state, expected_error, expected_output):
+    """离线审计区分实际失败、执行中、缺失终态的工具调用。"""
+    project = tmp_path / "project"
+    project.mkdir()
+    path = _opencode_db(tmp_path, project)
+    _capture(project)
+    part = json.loads(_EDIT_PART_DATA)
+    part["state"] = state
+    with sqlite3.connect(path) as db:
+        db.execute("UPDATE part SET data=? WHERE id='p-edit'", (json.dumps(part),))
+    bundle = export_opencode_audit_evidence(project, "root", path)
+    edit = next(
+        call
+        for record in bundle["records"]
+        for call in record.get("tool_calls", [])
+        if call["id"] == "call-edit"
+    )
+    assert edit["is_error"] is expected_error
+    assert edit["result"] == expected_output

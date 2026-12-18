@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from workflow_controller.hooks.hook_config import HookConfigGenerator
+from workflow_controller.driver.claude.hook_config import HookConfigGenerator
 
 if TYPE_CHECKING:
     from pathlib import Path

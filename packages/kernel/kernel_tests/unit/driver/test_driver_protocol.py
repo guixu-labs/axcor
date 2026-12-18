@@ -19,9 +19,8 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from workflow_controller.driver.claude_cli import ClaudeCLIDriver
-from workflow_controller.driver.claude_sdk import ClaudeSDKDriver
-from workflow_controller.driver.codex_cli import CodexCLIDriver
+from workflow_controller.driver.claude import ClaudeCLIDriver, ClaudeSDKDriver
+from workflow_controller.driver.codex import CodexCLIDriver
 from workflow_controller.driver.dsh import DshDriver
 from workflow_controller.driver.opencode import OpenCodeDriver
 

@@ -1728,7 +1728,7 @@ class TestSubagentReturnHandoff:
 
 def _live_usage_event(tokens=150000):
     """真实 CLI 解析产物：主会话 assistant 用量即时事件。"""
-    from workflow_controller.driver.claude_cli import _cli_line_to_events
+    from workflow_controller.driver.claude.cli import _cli_line_to_events
 
     return _cli_line_to_events(
         json.dumps(
@@ -1855,7 +1855,10 @@ async def test_context_probe_uses_session_settings_and_always_stops(monkeypatch,
         else:
             yield Event.create("sid", 1, EventType.ERROR, {"error": "no usage"})
 
+    from workflow_controller.driver.protocol import Driver
+
     driver.query = query
+    driver.query_for_context = Driver.query_for_context.__get__(driver)
     driver.stop = AsyncMock()
     factory = MagicMock(return_value=driver)
     original_timeout = asyncio.timeout
@@ -1907,6 +1910,9 @@ async def test_context_probe_uses_worker_probe_for_subscription(tmp_path, monkey
     async def usage_events():
         yield _live_usage_event()
 
+    from workflow_controller.driver.codex.cli import CodexCLIDriver
+
+    driver.query_for_context = CodexCLIDriver.query_for_context.__get__(driver)
     driver.query_for_worker_probe.return_value = usage_events()
     tracker = ContextTracker(
         lambda _: [], session, "auto", 70, driver_factory=lambda *a, **kw: driver
@@ -1933,6 +1939,9 @@ async def test_context_probe_uses_worker_probe_for_api_key_codex(tmp_path):
     async def usage_events():
         yield _live_usage_event()
 
+    from workflow_controller.driver.codex.cli import CodexCLIDriver
+
+    driver.query_for_context = CodexCLIDriver.query_for_context.__get__(driver)
     driver.query_for_worker_probe.return_value = usage_events()
     tracker = ContextTracker(
         lambda _: [], session, "auto", 70, driver_factory=lambda *a, **kw: driver
