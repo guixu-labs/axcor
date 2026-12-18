@@ -311,7 +311,7 @@ def _v1_messages(
 def _v2_messages(
     db: sqlite3.Connection, native_id: str, *, strict: bool = False
 ) -> Iterator[tuple[sqlite3.Row, dict, list]]:
-    """v2 以数值 seq 排序，跳过 agent-switched 和 idle 等信封行。"""
+    """按 seq 的数值顺序读取 v2 消息，跳过 agent-switched 和 idle 等状态记录。"""
     for row in db.execute(
         "SELECT id, type, time_created, data FROM session_message WHERE session_id = ? "
         "AND type IN ('user','assistant','system') ORDER BY CAST(seq AS INTEGER), time_created, id",
@@ -342,7 +342,7 @@ def tool_status(state: dict[str, Any]) -> Literal["ok", "error", "cancelled", "u
 
 
 def _output(block: dict, state: dict) -> Any:
-    """v2 的纯文本结果块拼接成文本，其他 JSON 保留原始结构。"""
+    """用换行符连接 v2 的纯文本结果块，其他 JSON 保留原始结构。"""
     output = block.get("output", state.get("output", state.get("content")))
     if (
         isinstance(output, list)
@@ -354,7 +354,7 @@ def _output(block: dict, state: dict) -> Any:
 
 
 def _task_info(output: Any, metadata: dict) -> tuple[str, str]:
-    """兼容 metadata、task_id 行与 task XML 信封。"""
+    """从 metadata、task_id 行或 XML 标签中提取子会话 ID 和任务摘要。"""
     text = output if isinstance(output, str) else ""
     match = re.search(r'<task\s+id="([^"]+)"|task_id:\s*(\S+)', text)
     child = metadata.get("sessionId") or (match[1] or match[2] if match else "")

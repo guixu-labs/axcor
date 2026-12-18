@@ -49,7 +49,7 @@ class TranscriptSource:
     path: Path
 
     def export_session(self, native_id: str, target: Path) -> bool:
-        """导出主会话和相关子会话，源缺失时让打包方标记单元缺席。"""
+        """导出主会话和关联的子会话，找不到源记录时返回 False。"""
         output = target / f"{native_id}.jsonl"
         if self.kind in {"claude-jsonl", "codex-jsonl"}:
             if not self.path.is_file():

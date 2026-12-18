@@ -35,7 +35,7 @@ from .transcript import _usage
 def claude_main_transcript_path(
     cwd: str, session_id: str, env: dict[str, str] | None = None
 ) -> Path:
-    """取指定主会话文件，保留尚未生成文件时的预期路径。"""
+    """定位主会话的转录文件，文件尚未创建时返回预期路径。"""
     if not is_safe_session_id(session_id):
         raise ValueError("Invalid Claude session ID")
     return resolve_claude_session_path(session_id, cwd, env) or (

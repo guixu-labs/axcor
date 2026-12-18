@@ -18,7 +18,7 @@ from pathlib import Path
 
 
 def is_file(path: Path) -> bool:
-    """``Path.is_file()`` 只吞 ENOENT，EACCES 会抛；探查他域目录须连带兜底。"""
+    """检查路径是否为文件，遇到权限等文件系统错误时返回 False。"""
     try:
         return path.is_file()
     except OSError:
@@ -26,11 +26,7 @@ def is_file(path: Path) -> bool:
 
 
 def is_safe_session_id(session_id: str) -> bool:
-    """会话 id 仅作单段文件名：拒绝空值、路径穿越与 glob 元字符。
-
-    glob 元字符（``*`` / ``?`` / ``[``）会被后续兜底 glob 解释，须在此拦截，
-    避免 ``session_id`` 成为带通配的匹配模式命中非目标会话。
-    """
+    """确保会话 ID 是单段文件名，避免路径穿越或 glob 匹配到其他会话。"""
     if not session_id or session_id in {".", ".."}:
         return False
     if Path(session_id).name != session_id:
