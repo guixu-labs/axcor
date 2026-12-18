@@ -59,8 +59,8 @@ async def captured_echo_opencode_query(
     _maybe_start_gate 被禁用（gate 不启动），system_prompt 固定为 "SP"，
     便于只考察 overlay 传递路径。
     """
-    from workflow_controller.driver import opencode as oc_mod
     from workflow_controller.driver.opencode import OpenCodeDriver
+    from workflow_controller.driver.opencode import cli as oc_mod
 
     captured: dict[str, Any] = {}
 
@@ -90,8 +90,8 @@ async def captured_echo_opencode_query(
 
 async def bare_echo_opencode_query(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> list[bool]:
     """无 hooks、无 system_prompt 的裸 echo query；返回 build_config_content 调用记录。"""
-    from workflow_controller.driver import opencode as oc_mod
     from workflow_controller.driver.opencode import OpenCodeDriver
+    from workflow_controller.driver.opencode import cli as oc_mod
 
     called: list[bool] = []
     original = oc_mod.build_config_content

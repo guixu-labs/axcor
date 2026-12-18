@@ -19,7 +19,7 @@ import json
 import pytest
 
 from workflow_controller.driver.hooks import DriverHooks
-from workflow_controller.driver.opencode import (
+from workflow_controller.driver.opencode.cli import (
     OpenCodeDriver,
     _build_args,
     _dispatch_hook,
@@ -30,7 +30,7 @@ from workflow_controller.driver.opencode import (
     _poll_subagent_stream,
     build_restricted_agent_config,
 )
-from workflow_controller.driver.opencode_gate import PerQueryGate, build_config_content
+from workflow_controller.driver.opencode.gate import PerQueryGate, build_config_content
 from workflow_controller.session.events import EventType
 
 
@@ -40,7 +40,7 @@ async def test_missing_cpx_reports_wrapper_command_and_remedy(tmp_path, monkeypa
         raise FileNotFoundError("cpx")
 
     monkeypatch.setattr(
-        "workflow_controller.driver.opencode.asyncio.create_subprocess_exec", fail_spawn
+        "workflow_controller.driver.opencode.cli.asyncio.create_subprocess_exec", fail_spawn
     )
     events = []
     async for event in OpenCodeDriver(
@@ -61,7 +61,7 @@ async def test_unexecutable_command_reports_execute_error(tmp_path, monkeypatch)
         raise PermissionError("Permission denied")
 
     monkeypatch.setattr(
-        "workflow_controller.driver.opencode.asyncio.create_subprocess_exec", fail_spawn
+        "workflow_controller.driver.opencode.cli.asyncio.create_subprocess_exec", fail_spawn
     )
     events = []
     async for event in OpenCodeDriver(
@@ -86,7 +86,7 @@ async def test_spawn_failure_emits_iteration_end(tmp_path, monkeypatch):
         raise FileNotFoundError("opencode")
 
     monkeypatch.setattr(
-        "workflow_controller.driver.opencode.asyncio.create_subprocess_exec", fail_spawn
+        "workflow_controller.driver.opencode.cli.asyncio.create_subprocess_exec", fail_spawn
     )
     events = []
     async for event in OpenCodeDriver(
@@ -105,7 +105,7 @@ async def test_internal_error_emits_iteration_end(tmp_path, monkeypatch):
     import asyncio
     from types import SimpleNamespace
 
-    import workflow_controller.driver.opencode as oc
+    import workflow_controller.driver.opencode.cli as oc
 
     class _FakeProc:
         def __init__(self) -> None:
@@ -153,7 +153,7 @@ async def test_nonzero_exit_without_step_finish_emits_error(tmp_path, monkeypatc
     import asyncio
     from types import SimpleNamespace
 
-    import workflow_controller.driver.opencode as oc
+    import workflow_controller.driver.opencode.cli as oc
 
     class _FakeProc:
         def __init__(self, returncode: int, lines: list[bytes]) -> None:
@@ -209,7 +209,7 @@ async def test_early_internal_error_emits_iteration_end(tmp_path, monkeypatch):
     import asyncio
     from types import SimpleNamespace
 
-    import workflow_controller.driver.opencode as oc
+    import workflow_controller.driver.opencode.cli as oc
 
     class _NoStdinProc:
         def __init__(self) -> None:
@@ -509,7 +509,7 @@ class TestOpenCodeBuildArgs:
         """PWD 随 cwd 重写：opencode 按 PWD 做项目发现，陈旧 PWD 会让
         成员在错误目录找 .opencode/agents（Agent not found）。
         """
-        from workflow_controller.driver.opencode import _compose_proc_env
+        from workflow_controller.driver.opencode.cli import _compose_proc_env
 
         monkeypatch.setenv("PWD", "/definitely/not/the/cwd")
         merged = _compose_proc_env({"CUSTOM": "1"}, "/tmp/the-cwd")
@@ -638,7 +638,7 @@ class TestOpenCodeBuildArgs:
         import threading
         from types import SimpleNamespace
 
-        import workflow_controller.driver.opencode as oc
+        import workflow_controller.driver.opencode.cli as oc
 
         class _FakeProc:
             """最小假子进程：stdout 立即 EOF、stderr 空流、已退出态。"""
@@ -706,7 +706,7 @@ async def test_query_stop_with_trailing_task_line_still_fires_on_subagent_stop(
     import asyncio
     from types import SimpleNamespace
 
-    import workflow_controller.driver.opencode as oc
+    import workflow_controller.driver.opencode.cli as oc
 
     hooks, _starts, stops = _hooks_capturing_subagent()
     task_line = _task_tool_use_line(
@@ -1041,7 +1041,7 @@ class TestDispatchHook:
         """With a real envelope, _dispatch_hook extracts the sub-session id and
         looks up its token total, passing both content and tokens inline.
         """
-        from workflow_controller.driver import opencode as oc_module
+        from workflow_controller.driver.opencode import cli as oc_module
 
         hooks, _starts, stops = _hooks_capturing_subagent()
         envelope = (
@@ -1079,7 +1079,7 @@ class TestDispatchHook:
         host's default. Without this, the best-effort reads would silently miss
         and the subagent context panel come up empty.
         """
-        from workflow_controller.driver import opencode as oc_module
+        from workflow_controller.driver.opencode import cli as oc_module
 
         seen: dict[str, object] = {}
 
@@ -1111,7 +1111,7 @@ class TestDispatchHook:
         """Omitting env (old 3-arg call sites) stays safe: lookups get None and
         fall back to os.environ, matching the pre-fix behavior.
         """
-        from workflow_controller.driver import opencode as oc_module
+        from workflow_controller.driver.opencode import cli as oc_module
 
         seen: dict[str, object] = {}
         monkeypatch.setattr(
@@ -1211,7 +1211,7 @@ class TestDispatchHook:
         without this guard the panel would show two START lines (one from the
         poller, one from stdout).
         """
-        from workflow_controller.driver import opencode as oc_module
+        from workflow_controller.driver.opencode import cli as oc_module
 
         monkeypatch.setattr(oc_module, "lookup_subagent_output_tokens", lambda sid, env=None: 0)
         monkeypatch.setattr(
@@ -1245,7 +1245,7 @@ class TestDispatchHook:
         the stdout line still only emits stop — it does NOT synthesize a
         late start. agent_id falls back to sub_session_id when available.
         """
-        from workflow_controller.driver import opencode as oc_module
+        from workflow_controller.driver.opencode import cli as oc_module
 
         monkeypatch.setattr(oc_module, "lookup_subagent_output_tokens", lambda sid, env=None: 0)
         monkeypatch.setattr(
@@ -1274,7 +1274,7 @@ class TestDispatchHook:
         to the tool part id on the stop event — backward compatible with the
         pre-streaming tests.
         """
-        from workflow_controller.driver import opencode as oc_module
+        from workflow_controller.driver.opencode import cli as oc_module
 
         monkeypatch.setattr(oc_module, "lookup_subagent_output_tokens", lambda sid, env=None: 0)
         monkeypatch.setattr(
@@ -1370,7 +1370,7 @@ def _task_part_row(content: str) -> tuple:
 
 def _subagent_stop_to_thread(tokens: int):
     """构造按 oc_module 读函数分流的 fake asyncio.to_thread（孙 stop payload 用）。"""
-    from workflow_controller.driver import opencode as oc_module
+    from workflow_controller.driver.opencode import cli as oc_module
 
     async def fake_to_thread(fn, *args, **kwargs):
         if fn is oc_module.read_subagent_type:
@@ -1399,7 +1399,7 @@ async def _run_poll_subagent_stream(
 
     duration 取轮询间隔的数十倍：余量留给线程池调度，机器负载高时它可能延迟上百毫秒。
     """
-    from workflow_controller.driver import opencode as oc_module
+    from workflow_controller.driver.opencode import cli as oc_module
 
     monkeypatch.setattr(oc_module, "_SUBAGENT_POLL_INTERVAL", 0.01)
     monkeypatch.setattr(oc_module, "list_descendant_sessions", list_ids)
@@ -1793,7 +1793,7 @@ class TestOpenCodeGateWiring:
             raise FileNotFoundError("opencode")
 
         monkeypatch.setattr(
-            "workflow_controller.driver.opencode.asyncio.create_subprocess_exec", fail_spawn
+            "workflow_controller.driver.opencode.cli.asyncio.create_subprocess_exec", fail_spawn
         )
 
         stopped = False

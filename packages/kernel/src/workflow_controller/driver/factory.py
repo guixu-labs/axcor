@@ -47,7 +47,7 @@ def resolve_runtime(runtime: str | None = None, *, default: str | None = None) -
 def get_provider_env_builder(runtime: str) -> ProviderEnvBuilder:
     """Get the driver's policy for an already resolved runtime without creating a driver."""
     if runtime == "codex_cli":
-        from workflow_controller.driver.codex_cli import CodexCLIDriver
+        from workflow_controller.driver.codex import CodexCLIDriver
 
         return CodexCLIDriver.provider_env_builder
     if runtime == "opencode":
@@ -84,11 +84,11 @@ def create_driver(
     if cli_wrapper not in ("", "cpx"):
         raise ValueError(f"Unsupported CLI wrapper: {cli_wrapper!r}")
     if resolved in ("claude_sdk", "claude_code"):
-        from workflow_controller.driver.claude_sdk import ClaudeSDKDriver
+        from workflow_controller.driver.claude import ClaudeSDKDriver
 
         return ClaudeSDKDriver(**kwargs)
     if resolved == "claude_cli":
-        from workflow_controller.driver.claude_cli import ClaudeCLIDriver
+        from workflow_controller.driver.claude import ClaudeCLIDriver
 
         if cli_wrapper == "cpx":
             kwargs["command_prefix"] = ["cpx"]
@@ -100,7 +100,7 @@ def create_driver(
             kwargs["command_prefix"] = ["cpx"]
         return OpenCodeDriver(**kwargs)
     if resolved == "codex_cli":
-        from workflow_controller.driver.codex_cli import CodexCLIDriver
+        from workflow_controller.driver.codex import CodexCLIDriver
 
         if cli_wrapper == "cpx":
             kwargs["command_prefix"] = ["cpx"]

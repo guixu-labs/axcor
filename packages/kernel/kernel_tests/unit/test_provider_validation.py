@@ -30,8 +30,8 @@ from workflow_controller.core.auth_rotator import (
     ProviderValidation,
     ValidationStatus,
 )
-from workflow_controller.driver.anthropic_http import AnthropicHttpClient, HttpResult
-from workflow_controller.driver.codex_cli import CodexCLIDriver
+from workflow_controller.driver.claude.anthropic_http import AnthropicHttpClient, HttpResult
+from workflow_controller.driver.codex import CodexCLIDriver
 from workflow_controller.driver.factory import get_provider_env_builder
 from workflow_controller.driver.protocol import Driver, SubscriptionBinding
 from workflow_controller.session.events import Event, EventType
@@ -172,7 +172,7 @@ def _codex_preset_probe_env(monkeypatch: pytest.MonkeyPatch) -> dict:
     """清空 bundled slugs 并注入 _CodexProbeDriver；返回 captured。"""
     captured: dict = {}
     monkeypatch.setattr(
-        "workflow_controller.driver.codex_catalog._bundled_model_slugs",
+        "workflow_controller.driver.codex.catalog._bundled_model_slugs",
         lambda: frozenset(),
     )
     monkeypatch.setattr(
@@ -337,7 +337,7 @@ async def test_codex_worker_probe_waits_for_iteration_end(
     """Codex 探测等待子进程收尾，避免 scratch 目录与 rollout 写入竞争。"""
     captured: dict = {}
     monkeypatch.setattr(
-        "workflow_controller.driver.codex_catalog._bundled_model_slugs",
+        "workflow_controller.driver.codex.catalog._bundled_model_slugs",
         lambda: {"gpt-test"},
     )
 
@@ -478,7 +478,7 @@ async def test_unknown_codex_provider_requires_catalog_before_probe(
         raise AssertionError("unknown Codex provider must not spawn")
 
     monkeypatch.setattr(
-        "workflow_controller.driver.codex_catalog._bundled_model_slugs",
+        "workflow_controller.driver.codex.catalog._bundled_model_slugs",
         lambda: frozenset(),
     )
     monkeypatch.setattr("workflow_controller.driver.factory.create_driver", fail_create)
@@ -510,7 +510,7 @@ async def test_invalid_codex_catalog_fails_preflight_before_probe(
         raise AssertionError("invalid Codex catalog must not spawn")
 
     monkeypatch.setattr(
-        "workflow_controller.driver.codex_catalog._bundled_model_slugs",
+        "workflow_controller.driver.codex.catalog._bundled_model_slugs",
         lambda: frozenset(),
     )
     monkeypatch.setattr("workflow_controller.driver.factory.create_driver", fail_create)
@@ -538,7 +538,7 @@ async def test_codex_catalog_preflight_runs_off_event_loop_thread(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from workflow_controller.driver.codex_catalog import CodexCatalogResolution
+    from workflow_controller.driver.codex.catalog import CodexCatalogResolution
 
     resolver_thread: threading.Thread | None = None
 
@@ -548,7 +548,7 @@ async def test_codex_catalog_preflight_runs_off_event_loop_thread(
         return CodexCatalogResolution(status="custom_required")
 
     monkeypatch.setattr(
-        "workflow_controller.driver.codex_catalog.resolve_codex_catalog",
+        "workflow_controller.driver.codex.catalog.resolve_codex_catalog",
         fake_resolve,
     )
 
@@ -569,7 +569,7 @@ async def test_codex_gateway_model_conversion_failure_reaches_validation_payload
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from workflow_controller.driver.codex_cli import _codex_line_to_events
+    from workflow_controller.driver.codex.cli import _codex_line_to_events
 
     class GatewayUnsupportedDriver(_CodexProbeDriver):
         async def query(self, prompt: str, **kwargs):
@@ -638,7 +638,7 @@ async def test_codex_candidate_does_not_use_global_default_url(
         raise AssertionError("Codex without provider base_url must not spawn")
 
     monkeypatch.setattr(
-        "workflow_controller.driver.codex_catalog._bundled_model_slugs",
+        "workflow_controller.driver.codex.catalog._bundled_model_slugs",
         lambda: frozenset(),
     )
     monkeypatch.setattr("workflow_controller.driver.factory.create_driver", fail_create)
@@ -1709,19 +1709,19 @@ async def test_set_keys_rejects_codex_catalog_failure_when_reviewer_fails(
     status: str,
     message: str,
 ) -> None:
-    from workflow_controller.driver.anthropic_http import (
+    from workflow_controller.driver.claude.anthropic_http import (
         AnthropicHttpClient as ReviewerHttpClient,
     )
-    from workflow_controller.driver.anthropic_http import (
+    from workflow_controller.driver.claude.anthropic_http import (
         HttpResult as ReviewerHttpResult,
     )
-    from workflow_controller.driver.codex_catalog import CodexCatalogResolution
+    from workflow_controller.driver.codex.catalog import CodexCatalogResolution
 
     async def failed_http(self, prompt, **kwargs):
         return ReviewerHttpResult(text="", is_error=True, error="HTTP 403")
 
     monkeypatch.setattr(
-        "workflow_controller.driver.codex_catalog.resolve_codex_catalog",
+        "workflow_controller.driver.codex.catalog.resolve_codex_catalog",
         lambda **_kwargs: CodexCatalogResolution(status=status),
     )
     monkeypatch.setattr(ReviewerHttpClient, "request", failed_http)
@@ -1739,19 +1739,19 @@ async def test_set_keys_saves_reviewer_only_codex_catalog_failure(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from workflow_controller.driver.anthropic_http import (
+    from workflow_controller.driver.claude.anthropic_http import (
         AnthropicHttpClient as ReviewerHttpClient,
     )
-    from workflow_controller.driver.anthropic_http import (
+    from workflow_controller.driver.claude.anthropic_http import (
         HttpResult as ReviewerHttpResult,
     )
-    from workflow_controller.driver.codex_catalog import CodexCatalogResolution
+    from workflow_controller.driver.codex.catalog import CodexCatalogResolution
 
     async def successful_http(self, prompt, **kwargs):
         return ReviewerHttpResult(text="OK", is_error=False, error="")
 
     monkeypatch.setattr(
-        "workflow_controller.driver.codex_catalog.resolve_codex_catalog",
+        "workflow_controller.driver.codex.catalog.resolve_codex_catalog",
         lambda **_kwargs: CodexCatalogResolution(status="custom_required"),
     )
     monkeypatch.setattr(ReviewerHttpClient, "request", successful_http)
@@ -1772,7 +1772,7 @@ async def test_invalid_catalog_preserves_provider_fingerprint(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from workflow_controller.core.auth_rotator.settings import GlobalSettings
-    from workflow_controller.driver.codex_catalog import CodexCatalogResolution
+    from workflow_controller.driver.codex.catalog import CodexCatalogResolution
 
     catalog_path = "/invalid/models.json"
     GlobalSettings(
@@ -1787,7 +1787,7 @@ async def test_invalid_catalog_preserves_provider_fingerprint(
         ]
     ).save(tmp_path / "settings.conf")
     monkeypatch.setattr(
-        "workflow_controller.driver.codex_catalog.resolve_codex_catalog",
+        "workflow_controller.driver.codex.catalog.resolve_codex_catalog",
         lambda **_kwargs: CodexCatalogResolution(status="custom_invalid"),
     )
     rotator = AuthRotator(

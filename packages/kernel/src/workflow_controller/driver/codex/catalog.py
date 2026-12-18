@@ -53,7 +53,7 @@ class CodexCatalogResolution:
 
 @lru_cache(maxsize=1)
 def _presets() -> tuple[CodexCatalogPreset, ...]:
-    resource = Path(__file__).parents[1] / "resources" / "codex_catalog_presets.json"
+    resource = Path(__file__).parents[2] / "resources" / "codex_catalog_presets.json"
     data = json.loads(resource.read_text(encoding="utf-8"))
     presets: list[CodexCatalogPreset] = []
     for raw in data.get("presets", []):

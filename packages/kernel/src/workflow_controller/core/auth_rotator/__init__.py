@@ -512,7 +512,7 @@ class AuthRotator:
 
         Returns (success, error_message, response_text).
         """
-        from workflow_controller.driver.anthropic_http import AnthropicHttpClient
+        from workflow_controller.driver.claude.anthropic_http import AnthropicHttpClient
 
         if not key:
             return False, "Key is required", ""
@@ -1540,7 +1540,7 @@ class AuthRotator:
         effective_runtime: str,
     ) -> None:
         """Test the API key path of check_auth; results land on the _last_auth_check_* flags."""
-        from workflow_controller.driver.anthropic_http import AnthropicHttpClient
+        from workflow_controller.driver.claude.anthropic_http import AnthropicHttpClient
 
         # --- test API key ---
         # Providers (settings.conf) OR env credentials (ANTHROPIC_AUTH_TOKEN /

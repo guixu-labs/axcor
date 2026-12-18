@@ -17,7 +17,7 @@
 Tests three surfaces of the non-invasive subagent-prompt-injection design
 (docs/subagent-prompt-injection-design.md §4.1):
 
-- ``workflow_controller.driver.opencode_gate`` — ``build_config_content`` merges hinted
+- ``workflow_controller.driver.opencode.gate`` — ``build_config_content`` merges hinted
   subagents into the ``agent`` map (hint prepended to the on-disk system
   prompt, original fields preserved); ``_read_opencode_agent_prompt`` parses
   ``.opencode/agents/{type}.md`` (frontmatter + body); ``wrap_subagent_hint``
@@ -50,7 +50,7 @@ from workflow_controller.api.session_api import SessionAPI
 from workflow_controller.config.settings import AppConfig, HookServerConfig, ReviewerConfig
 from workflow_controller.core._subagent import _HINT_FOOTER, _HINT_HEADER, wrap_subagent_hint
 from workflow_controller.core.orchestrator import Orchestrator
-from workflow_controller.driver.opencode_gate import (
+from workflow_controller.driver.opencode.gate import (
     _read_opencode_agent_prompt,
     build_config_content,
 )

@@ -21,8 +21,8 @@ from typing import Any
 
 import pytest
 
-from workflow_controller.driver import hooks
-from workflow_controller.driver.hooks import CodexHookConfigWriter, relay_hook
+from workflow_controller.driver.codex import hooks
+from workflow_controller.driver.codex.hooks import CodexHookConfigWriter, relay_hook
 
 
 def _patch_stop_urlopen_payload(monkeypatch, payload: bytes) -> None:
@@ -204,7 +204,7 @@ def test_relay_hook_defaults_invalid_stop_reason(monkeypatch, caplog):
     _patch_stop_urlopen_payload(
         monkeypatch, json.dumps({"decision": "block", "reason": 7}).encode()
     )
-    with caplog.at_level(logging.ERROR, logger="workflow_controller.driver.hooks"):
+    with caplog.at_level(logging.ERROR, logger="workflow_controller.driver.codex.hooks"):
         output = _relay_stop_hook()
 
     assert json.loads(output) == {

@@ -118,7 +118,7 @@ class TestInjectionSemantics:
     @staticmethod
     def test_no_kind_logs_probe_hint(caplog):
         """无 kind 不注入，并提示跑 test-key 探测协议（排查注入缺失的下一步）。"""
-        with caplog.at_level(logging.DEBUG, logger="workflow_controller.driver.opencode"):
+        with caplog.at_level(logging.DEBUG, logger="workflow_controller.driver.opencode.cli"):
             out = _build_env(_make_provider(provider_kind=None))
         assert "OPENCODE_CONFIG_CONTENT" not in out
         assert any("run test-key to probe" in record.message for record in caplog.records)

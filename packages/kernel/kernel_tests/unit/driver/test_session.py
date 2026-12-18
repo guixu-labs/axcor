@@ -20,7 +20,7 @@ import pytest
 
 from workflow_controller.config.settings import SessionConfig
 from workflow_controller.driver import factory
-from workflow_controller.driver.codex_cli import CodexCLIDriver
+from workflow_controller.driver.codex import CodexCLIDriver
 from workflow_controller.driver.protocol import Driver
 from workflow_controller.driver.provider_env_builder import ProviderSettings
 from workflow_controller.session.session import Session, SessionState
@@ -311,7 +311,7 @@ class TestSession:
             pytest.fail("resume must not look up a native session ID in the OpenCode database")
 
         monkeypatch.setattr(
-            "workflow_controller.driver.opencode._resolve_opencode_db_path", fail_db_probe
+            "workflow_controller.driver.opencode.cli._resolve_opencode_db_path", fail_db_probe
         )
         await session.resume()
         assert session.resume_next
@@ -888,7 +888,7 @@ def test_from_cli_message_parses_rate_limit_event() -> None:
     """_cli_line_to_events returns a RATE_LIMIT with a normalized
     limit_signal (kind derived from status) + raw preserving rate_limit_info.
     """
-    from workflow_controller.driver.claude_cli import _cli_line_to_events
+    from workflow_controller.driver.claude.cli import _cli_line_to_events
     from workflow_controller.session.events import EventType
 
     line = (
@@ -914,7 +914,7 @@ def test_from_cli_message_rate_limit_event_missing_info_returns_empty_dict() -> 
     """Defensive: rate_limit_event without rate_limit_info still parses, with
     an `unknown` kind (no status to derive from) and an empty raw payload.
     """
-    from workflow_controller.driver.claude_cli import _cli_line_to_events
+    from workflow_controller.driver.claude.cli import _cli_line_to_events
     from workflow_controller.session.events import EventType
 
     line = '{"type":"rate_limit_event","uuid":"x","session_id":"y"}'

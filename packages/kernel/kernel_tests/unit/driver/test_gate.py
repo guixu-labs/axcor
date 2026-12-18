@@ -19,7 +19,7 @@ Two test surfaces:
   (auto = reviewer decide_auq; manual = emit + await human). Mirrors the cc
   ``_decide_pre_tool_use`` AUQ logic but returns the ANSWER string (the gate
   returns it as the MCP tool result), not a CC deny blob.
-- ``workflow_controller.driver.opencode_gate`` — build_config_content (the OPENCODE_CONFIG_-
+- ``workflow_controller.driver.opencode.gate`` — build_config_content (the OPENCODE_CONFIG_-
   CONTENT JSON), answer_via_gate (the tool handler), and PerQueryGate lifecycle
   (start an in-process MCP server, a real MCP client lists+calls the tool,
   stop). Session-scoped per query → zero routing.
@@ -36,7 +36,7 @@ import pytest
 
 from workflow_controller.core.orchestrator import Orchestrator
 from workflow_controller.driver.hooks import DriverHooks
-from workflow_controller.driver.opencode_gate import (
+from workflow_controller.driver.opencode.gate import (
     GATE_MCP_NAME,
     GATE_TOOL_NAME,
     PerQueryGate,
@@ -79,7 +79,7 @@ def _auq_input(questions: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     }
 
 
-# ── opencode_gate pure helpers ────────────────────────────────────────────
+# ── opencode.gate pure helpers ────────────────────────────────────────────
 
 
 class TestBuildConfigContent:

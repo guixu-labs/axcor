@@ -61,8 +61,8 @@ from workflow_controller.driver.cli_base import (
     kill_proc_group,
     spawn_failure_events,
 )
-from workflow_controller.driver.opencode_gate import WORKER_AGENT_NAME, build_config_content
-from workflow_controller.driver.opencode_session import (
+from workflow_controller.driver.opencode.gate import WORKER_AGENT_NAME, build_config_content
+from workflow_controller.driver.opencode.session import (
     list_descendant_sessions,
     lookup_subagent_output_tokens,
     read_subagent_messages,
@@ -75,7 +75,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
 
     from workflow_controller.driver.hooks import DriverHooks
-    from workflow_controller.driver.opencode_gate import PerQueryGate
+    from workflow_controller.driver.opencode.gate import PerQueryGate
     from workflow_controller.driver.provider_env_builder import ProviderSettings
     from workflow_controller.session.events import Event
 
@@ -481,7 +481,7 @@ class OpenCodeDriver(CLIDriverBase):
         """
         if hooks is None or hooks.on_gate_question is None:
             return None
-        from workflow_controller.driver.opencode_gate import PerQueryGate
+        from workflow_controller.driver.opencode.gate import PerQueryGate
 
         try:
             gate = PerQueryGate(hooks=hooks, session_id=session_id)

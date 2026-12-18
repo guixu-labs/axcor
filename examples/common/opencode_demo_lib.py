@@ -106,7 +106,7 @@ def resolve_effective_subagent_agent(
     有 hint → ``OPENCODE_CONFIG_CONTENT`` 的该 agent 覆盖磁盘 def；无 hint →
     返回 None（回退磁盘 .md）。
     """
-    from workflow_controller.driver.opencode_gate import build_config_content
+    from workflow_controller.driver.opencode.gate import build_config_content
 
     cfg = json.loads(build_config_content(subagent_hints=(hints or None), agents_dir=agents_dir))
     return cfg.get("agent", {}).get(subagent_type)

@@ -355,9 +355,9 @@ packages/plugins/graph/src/workflow_controller/plugins/graph/
 
 核心改动（为 graph 加的）：
 ├── config/settings.py   # SessionConfig 加 agent_name 字段
-├── driver/opencode.py   # _build_args 支持 --agent <name>
+├── driver/opencode/cli.py   # _build_args 支持 --agent <name>
 ├── driver/protocol.py   # Driver.query 加 agent_name 参数
-├── driver/claude_*.py   # 签名对齐
+├── driver/claude/{cli,sdk}.py   # 签名对齐
 ├── session/session.py  # 传 agent_name 给 driver
 ├── plugin/context.py    # PluginContext 加 work_dir
 ├── plugin/registry.py   # 注入 work_dir

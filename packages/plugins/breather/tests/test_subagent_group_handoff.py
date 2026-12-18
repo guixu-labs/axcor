@@ -33,7 +33,7 @@ from workflow_controller.core.context_reader import (
     snapshot_source,
 )
 from workflow_controller.core.subagent_tracker import SubagentTracker
-from workflow_controller.driver.claude_cli import ClaudeCLIDriver, _poll_cli_subagents
+from workflow_controller.driver.claude.cli import ClaudeCLIDriver, _poll_cli_subagents
 from workflow_controller.driver.hooks import DriverHooks
 from workflow_controller.plugins.breather.group_handoff import GroupHandoff
 from workflow_controller.plugins.breather.handoff import HandoffGenerator, handoff_template_for_mode
