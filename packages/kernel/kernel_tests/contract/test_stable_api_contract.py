@@ -145,13 +145,16 @@ def _openapi_surface(app: FastAPI) -> set[tuple[str, str]]:
     FastAPI 0.141 起 include_router 把子 router 包成单个对象、不再逐条展开到
     app.router.routes；OpenAPI 路径表在各版本下形态一致。
     """
-    return {
-        (method.upper(), path)
-        for path, operations in app.openapi()["paths"].items()
-        if path.startswith("/api/v1")
-        for method in operations
-        if method in _HTTP_METHODS
-    }
+    surface: set[tuple[str, str]] = set()
+    for path, operations in app.openapi()["paths"].items():
+        if path.startswith("/api/v1"):
+            surface.update((method.upper(), path) for method in operations.keys() & _HTTP_METHODS)
+    return surface
+
+
+def _operation_tags(operation) -> list[str]:
+    """单个 OpenAPI 操作的标签表；非字典形态按无标签处理。"""
+    return operation.get("tags", []) if isinstance(operation, dict) else []
 
 
 def _kernel_app(api: SimpleNamespace) -> FastAPI:
@@ -159,6 +162,26 @@ def _kernel_app(api: SimpleNamespace) -> FastAPI:
     app = create_app()
     app.state.api = api
     return app
+
+
+def _run_action_rejections() -> dict[
+    tuple[str, str, int], tuple[str, dict[str, Any] | None, CoreApiMutation | None]
+]:
+    """运行控制端点的拒绝应答：未知 Run 登记为 404，状态不允许登记为 409。"""
+    cases: dict[
+        tuple[str, str, int], tuple[str, dict[str, Any] | None, CoreApiMutation | None]
+    ] = {}
+    for action in ("pause", "resume", "stop"):
+        for status, error in (
+            (404, RunApiNotFoundError("r1")),
+            (409, ValueError("invalid run state")),
+        ):
+            cases[("POST", f"/api/v1/runs/{{run_id}}/{action}", status)] = (
+                f"/api/v1/runs/r1/{action}",
+                None,
+                _reject("run", action, error),
+            )
+    return cases
 
 
 # (方法, 文档路径, 登记码) → (请求路径, 请求体, 桩改写)；与文档登记的码集互锁
@@ -172,18 +195,7 @@ _STATUS_CASES: dict[
         {"payload": []},
         None,
     ),
-    **{
-        ("POST", f"/api/v1/runs/{{run_id}}/{action}", status): (
-            f"/api/v1/runs/r1/{action}",
-            None,
-            _reject("run", action, error),
-        )
-        for action in ("pause", "resume", "stop")
-        for status, error in (
-            (404, RunApiNotFoundError("r1")),
-            (409, ValueError("invalid run state")),
-        )
-    },
+    **_run_action_rejections(),
     ("GET", "/api/v1/runs/{run_id}", 404): (
         "/api/v1/runs/r0",
         None,
@@ -449,14 +461,11 @@ def test_kernel_route_surface_interlocks_with_manifest() -> None:
         f"未登记端点={sorted(undocumented)}，缺失端点={sorted(missing)}"
     )
     schema = app.openapi()
-    used_tags = {
-        tag
-        for path, operations in schema["paths"].items()
-        if path.startswith("/api/v1")
-        for operation in operations.values()
-        if isinstance(operation, dict)
-        for tag in operation.get("tags", [])
-    }
+    used_tags: set[str] = set()
+    for path, operations in schema["paths"].items():
+        if path.startswith("/api/v1"):
+            for operation in operations.values():
+                used_tags.update(_operation_tags(operation))
     assert used_tags == {entry["name"] for entry in KERNEL_OPENAPI_TAGS}
     assert [tag["name"] for tag in schema["tags"]] == [tag["name"] for tag in KERNEL_OPENAPI_TAGS]
 

@@ -130,6 +130,20 @@ async def shutdown_orchestrator(orchestrator: Orchestrator) -> None:
     await asyncio.sleep(0.5)  # allow cancelled tasks to clean up
 
 
+async def wait_cleanup_shielded(cleanup: asyncio.Task[None]) -> None:
+    """屏蔽取消地等待清理任务结束，结束后把等待期间收到的取消原样抛出。"""
+    with CancelScope(shield=True):
+        cancellation = None
+        while not cleanup.done():
+            try:
+                await asyncio.shield(cleanup)
+            except asyncio.CancelledError as exc:
+                cancellation = exc
+        cleanup.result()
+        if cancellation is not None:
+            raise cancellation
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """FastAPI 生命周期：启动内核并挂载插件路由，退出关停内核。"""
@@ -156,17 +170,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         yield
     finally:
         # 同时处理 AnyIO 作用域取消和 asyncio 任务取消，关停后再传播取消。
-        with CancelScope(shield=True):
-            cleanup = asyncio.create_task(shutdown_orchestrator(orchestrator))
-            cancellation = None
-            while not cleanup.done():
-                try:
-                    await asyncio.shield(cleanup)
-                except asyncio.CancelledError as exc:
-                    cancellation = exc
-            cleanup.result()
-            if cancellation is not None:
-                raise cancellation
+        await wait_cleanup_shielded(asyncio.create_task(shutdown_orchestrator(orchestrator)))
 
 
 def create_app() -> FastAPI:

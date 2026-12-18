@@ -23,14 +23,9 @@ from typing import TYPE_CHECKING
 import pytest
 
 from workflow_controller.config.settings import SessionConfig
-from workflow_controller.core.auth_rotator import AuthRotator
-from workflow_controller.core.auth_rotator.persistence import (
-    AuthProvider,
-    AuthProviderType,
-    KeyStatus,
-)
 from workflow_controller.session.session import Session
 
+from ._e2e_providers import openai_compatible_rotator
 from ._mock_model_api import MockModelAPI
 
 if TYPE_CHECKING:
@@ -40,29 +35,6 @@ requires_real_opencode = pytest.mark.skipif(
     shutil.which("opencode") is None,
     reason="opencode CLI not found in PATH",
 )
-
-
-def _auth_rotator(tmp_path: Path, base_url: str) -> AuthRotator:
-    """Build one unused OpenAI-compatible opencode provider for the mock endpoint."""
-    rotator = AuthRotator(
-        state_path=tmp_path / "auth_state.json",
-        env_path=tmp_path / ".env",
-        runtime="opencode",
-    )
-    getattr(rotator, "_providers").append(
-        AuthProvider(
-            provider_type=AuthProviderType.API_KEY,
-            status=KeyStatus.UNUSED,
-            key="test-opencode-key",
-            model="mock-gateway/mock-model",
-            base_url=base_url,
-            runtime="opencode",
-            provider_kind="@ai-sdk/openai-compatible",
-            provider_kind_url=base_url,
-            provider_kind_source="explicit",
-        )
-    )
-    return rotator
 
 
 def _worker_session(tmp_path: Path) -> Session:
@@ -105,7 +77,7 @@ async def test_real_opencode_with_mock_api_streams_events(
 
     with MockModelAPI() as mock_api:
         session = _worker_session(tmp_path)
-        session.set_auth_rotator(_auth_rotator(tmp_path, mock_api.base_url))
+        session.set_auth_rotator(openai_compatible_rotator(tmp_path, mock_api.base_url))
         events = [event async for event in session.query("Reply exactly OK")]
 
     event_types = [event.event_type.value for event in events]

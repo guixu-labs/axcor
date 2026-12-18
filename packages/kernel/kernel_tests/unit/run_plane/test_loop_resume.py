@@ -236,8 +236,8 @@ async def test_resume_without_native_session_id_keeps_gate_and_manual_input(monk
     session = FakeSession(prompts, [[]])
     session.native_session_id = None
     session.current_iteration = 3
-    session._resume_next = True
-    session._pending_gate_feedback = "reviewer 反馈：请重写输出"
+    monkeypatch.setattr(session, "_resume_next", True)
+    monkeypatch.setattr(session, "_pending_gate_feedback", "reviewer 反馈：请重写输出")
 
     async def poll_manual_prompt() -> str:
         return "改用方案 B"

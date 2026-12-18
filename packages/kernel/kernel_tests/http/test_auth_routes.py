@@ -58,11 +58,6 @@ class _RotatorStub:
     def get_api_keys_for_ui():
         return [{"label": "k1"}]
 
-    async def set_keys_validated(self, keys):
-        if keys == ["bad"]:
-            raise ValueError("invalid key entry")
-        self.saved_keys = keys
-
     @staticmethod
     def activate_provider(index):
         return index == 0
@@ -71,9 +66,6 @@ class _RotatorStub:
     def get_active_provider_index():
         return 0
 
-    def delete_provider(self, index):
-        return 0 <= index < self._provider_count
-
     @staticmethod
     def get_global_settings_dict():
         return {"auto_switch": True}
@@ -81,6 +73,14 @@ class _RotatorStub:
     @staticmethod
     def find_changed_provider_slots(keys):
         return []
+
+    async def set_keys_validated(self, keys):
+        if keys == ["bad"]:
+            raise ValueError("invalid key entry")
+        self.saved_keys = keys
+
+    def delete_provider(self, index):
+        return 0 <= index < self._provider_count
 
     def get_provider_count(self):
         return self._provider_count
@@ -106,6 +106,9 @@ class _RotatorStub:
         self.model_catalog_path = model_catalog_path
         self.candidate_args = (key, model, base_url, runtime, force)
         self.candidate_type = provider_type
+        return await self.candidate_result(key, model, base_url, runtime, force)
+
+    async def candidate_result(self, key, model, base_url, runtime, force):
         return {"success": True, "runtime": runtime, "provider_kind": None}
 
     def set_global_settings(self, **kwargs):
@@ -331,25 +334,29 @@ def test_subscription_can_be_tested_and_saved_over_http_without_a_key() -> None:
     assert rotator.saved_keys == entries
 
 
-@pytest.mark.parametrize("token_state", ["valid", "settings_changed", "catalog_changed"])
-def test_save_provider_appends_tested_provider_without_probing(
-    tmp_path, monkeypatch, token_state
-) -> None:
-    """The tested configuration can be appended once without running either probe again."""
+def _counting_probes(monkeypatch) -> dict:
+    """替换两条探测路径并计数：Worker 报运行时不可用，Reviewer 返回成功。"""
     calls = {"worker": 0, "reviewer": 0}
 
     def unavailable_worker(*args, **kwargs):
-        """Count Worker probes and simulate an unavailable runtime."""
         calls["worker"] += 1
         raise FileNotFoundError("worker unavailable")
 
     async def successful_reviewer(*args, **kwargs):
-        """Count Reviewer probes and return a successful response."""
         calls["reviewer"] += 1
         return HttpResult(text="OK", is_error=False, error="")
 
     monkeypatch.setattr("workflow_controller.driver.factory.create_driver", unavailable_worker)
     monkeypatch.setattr(AnthropicHttpClient, "request", successful_reviewer)
+    return calls
+
+
+@pytest.mark.parametrize("token_state", ["valid", "settings_changed", "catalog_changed"])
+def test_save_provider_appends_tested_provider_without_probing(
+    tmp_path, monkeypatch, token_state
+) -> None:
+    """The tested configuration can be appended once without running either probe again."""
+    calls = _counting_probes(monkeypatch)
     rotator = AuthRotator(state_path=tmp_path / "auth_state.json", env_path=tmp_path / ".env")
     rotator.set_keys([{"key": "original", "model": "original-model", "runtime": "claude_sdk"}])
     client = TestClient(_auth_app(rotator))
@@ -731,42 +738,29 @@ async def test_settings_roundtrip() -> None:
     assert rotator.saved == {"auto_switch": False}
 
 
+def _probe_payload(capability, status, checked_at, error):
+    """单条探测结果：字段组与真实 _probe_validations 的应答一致。"""
+    return {
+        "capability": capability,
+        "status": status,
+        "fingerprint": "example-fingerprint",
+        "checked_at": checked_at,
+        "error": error,
+        "thinking_mode": "",
+        "thinking_modes": [],
+    }
+
+
 class _FullPayloadRotatorStub(_RotatorStub):
     """返回与真实 _probe_validations 相同的 payload（可选字段已省略）。"""
 
-    async def validate_candidate(
-        self,
-        key,
-        model,
-        base_url,
-        runtime,
-        *,
-        force,
-        model_catalog_path=None,
-        provider_type=None,
-    ):
+    async def candidate_result(self, key, model, base_url, runtime, force):
         return {
             "success": True,
             "runtime": runtime or "claude_sdk",
             "fingerprint": "example-fingerprint",
-            "worker": {
-                "capability": "worker/claude_sdk",
-                "status": "valid",
-                "fingerprint": "example-fingerprint",
-                "checked_at": "2026-11-18T01:00:00Z",
-                "error": "",
-                "thinking_mode": "",
-                "thinking_modes": [],
-            },
-            "reviewer": {
-                "capability": "reviewer",
-                "status": "invalid",
-                "fingerprint": "example-fingerprint",
-                "checked_at": None,
-                "error": "Reviewer probe failed",
-                "thinking_mode": "",
-                "thinking_modes": [],
-            },
+            "worker": _probe_payload("worker/claude_sdk", "valid", "2026-11-18T01:00:00Z", ""),
+            "reviewer": _probe_payload("reviewer", "invalid", None, "Reviewer probe failed"),
             "error": "",
         }
 
@@ -774,17 +768,7 @@ class _FullPayloadRotatorStub(_RotatorStub):
 class _SchemaDriftRotatorStub(_RotatorStub):
     """返回偏离响应结构的内部 payload（新增枚举值且缺必填字段）。"""
 
-    async def validate_candidate(
-        self,
-        key,
-        model,
-        base_url,
-        runtime,
-        *,
-        force,
-        model_catalog_path=None,
-        provider_type=None,
-    ):
+    async def candidate_result(self, key, model, base_url, runtime, force):
         return {"success": True, "runtime": runtime, "worker": {"status": "unexpected"}}
 
 

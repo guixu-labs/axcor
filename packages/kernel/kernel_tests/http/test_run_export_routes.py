@@ -21,9 +21,6 @@ from typing import TYPE_CHECKING, Any
 import pytest
 from fastapi import HTTPException
 
-if TYPE_CHECKING:
-    from pathlib import Path
-
 from workflow_controller.api.http.routes import runs_routes as rr
 from workflow_controller.api.http.routes.runs_routes import (
     export_cancel,
@@ -33,6 +30,9 @@ from workflow_controller.api.http.routes.runs_routes import (
 )
 from workflow_controller.api.run_api import RunAPI, RunApiNotFoundError
 from workflow_controller.core.runs import RunKind, RunStatus
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 def _export_task_row(

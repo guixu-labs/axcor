@@ -23,9 +23,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
 
-def _build_responses_sse_stream() -> bytes:
-    """Build one complete OpenAI Responses API event stream."""
-    events: list[tuple[str, dict]] = [
+def _response_open_events() -> list[tuple[str, dict]]:
+    """流的前段：响应创建、输出项与文本分片就位。"""
+    return [
         (
             "response.created",
             {
@@ -60,6 +60,12 @@ def _build_responses_sse_stream() -> bytes:
                 "part": {"type": "output_text", "text": ""},
             },
         ),
+    ]
+
+
+def _response_text_events() -> list[tuple[str, dict]]:
+    """流的中段：文本增量与分片完成。"""
+    return [
         (
             "response.output_text.delta",
             {
@@ -80,6 +86,12 @@ def _build_responses_sse_stream() -> bytes:
                 "part": {"type": "output_text", "text": "OK"},
             },
         ),
+    ]
+
+
+def _response_close_events() -> list[tuple[str, dict]]:
+    """流的后段：输出项完成与响应完成（含用量）。"""
+    return [
         (
             "response.output_item.done",
             {
@@ -110,6 +122,11 @@ def _build_responses_sse_stream() -> bytes:
             },
         ),
     ]
+
+
+def _build_responses_sse_stream() -> bytes:
+    """Build one complete OpenAI Responses API event stream."""
+    events = [*_response_open_events(), *_response_text_events(), *_response_close_events()]
     chunks: list[bytes] = []
     for event_type, data in events:
         chunks.append(f"event: {event_type}\n".encode())
@@ -148,7 +165,7 @@ class _MockModelHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.0"
     server: _ModelServer
 
-    def do_POST(self) -> None:
+    def handle_post(self) -> None:
         """Capture the request and return one deterministic assistant response."""
         path = urlsplit(self.path).path
         if path not in ("/v1/responses", "/v1/messages", "/v1/chat/completions"):
@@ -199,6 +216,9 @@ class _MockModelHandler(BaseHTTPRequestHandler):
             }
         self._send_json(200, payload)
 
+    def log_message(self, *_args: object) -> None:
+        pass
+
     def _send_json(self, status: int, payload: dict[str, object]) -> None:
         """Send one JSON HTTP response."""
         body = json.dumps(payload).encode("utf-8")
@@ -217,8 +237,9 @@ class _MockModelHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def log_message(self, *_args: object) -> None:
-        pass
+
+# http.server 按请求方法名派发到 do_POST；实现用 snake_case 命名，这里登记协议别名。
+setattr(_MockModelHandler, "do_POST", _MockModelHandler.handle_post)
 
 
 class _ModelServer(ThreadingHTTPServer):
@@ -236,6 +257,15 @@ class MockModelAPI:
         self._server = _ModelServer()
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
 
+    def __enter__(self) -> MockModelAPI:
+        self._thread.start()
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+        self._thread.join(timeout=5)
+
     @property
     def base_url(self) -> str:
         return f"http://127.0.0.1:{self._server.server_address[1]}/v1"
@@ -247,12 +277,3 @@ class MockModelAPI:
     @property
     def requests(self) -> list[CapturedRequest]:
         return self._server.state.all()
-
-    def __enter__(self) -> MockModelAPI:
-        self._thread.start()
-        return self
-
-    def __exit__(self, *_exc: object) -> None:
-        self._server.shutdown()
-        self._server.server_close()
-        self._thread.join(timeout=5)

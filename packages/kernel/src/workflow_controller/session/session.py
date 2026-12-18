@@ -227,6 +227,10 @@ class Session:
         """当前会话的 driver hook 组装。"""
         return self._driver_hooks
 
+    @property
+    def is_query_active(self) -> bool:
+        return self._active_since is not None
+
     def set_state_change_hook(
         self,
         hook: Callable[[str, SessionState, SessionState], None] | None,
@@ -397,10 +401,6 @@ class Session:
     async def inject_feedback(self, feedback: str) -> None:
         """程序化反馈入队（FIFO，不释放问句停等）。"""
         await self._feedback_prompt_queue.put(feedback)
-
-    @property
-    def is_query_active(self) -> bool:
-        return self._active_since is not None
 
     @asynccontextmanager
     async def manual_prompt_guard(self):
