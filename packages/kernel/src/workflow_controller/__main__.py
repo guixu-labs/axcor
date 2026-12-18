@@ -73,7 +73,7 @@ def cmd_provenance_serve(project: Path, ignore: tuple[str, ...], max_file_bytes:
 @click.pass_context
 def cmd_codex_hook(ctx: click.Context, event: str) -> None:
     """转发 Codex 原生 command hook（内部命令，不接受端口参数）。"""
-    from workflow_controller.driver.hooks import run_codex_hook
+    from workflow_controller.driver.codex.hooks import run_codex_hook
 
     ctx.exit(run_codex_hook(event))
 

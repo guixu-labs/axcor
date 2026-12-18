@@ -27,7 +27,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from workflow_controller.core.auth_rotator import AuthRotator
-    from workflow_controller.driver.anthropic_http import AnthropicHttpClient
+    from workflow_controller.driver.claude.anthropic_http import AnthropicHttpClient
 
 logger = logging.getLogger(__name__)
 
@@ -105,7 +105,7 @@ class DriverReviewerRunner(ReviewerRunner):
         self._auth_rotator = rotator
 
     async def _run(self, request: _ReviewRequest) -> str:
-        from workflow_controller.driver.anthropic_http import AnthropicHttpClient
+        from workflow_controller.driver.claude.anthropic_http import AnthropicHttpClient
 
         call_model = await self._resolve_call_model(request.model)
         client = AnthropicHttpClient(timeout=request.timeout_seconds)

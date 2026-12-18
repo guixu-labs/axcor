@@ -38,7 +38,7 @@ async def _none():
 
 
 async def test_opencode_injects_provenance_plugin_per_process(tmp_path, monkeypatch):
-    from workflow_controller.driver import opencode as module
+    from workflow_controller.driver.opencode import cli as module
 
     captured = {}
 
@@ -68,7 +68,7 @@ async def test_opencode_injects_provenance_plugin_per_process(tmp_path, monkeypa
 
 
 async def test_opencode_without_provenance_does_not_inject_plugin(tmp_path, monkeypatch):
-    from workflow_controller.driver import opencode as module
+    from workflow_controller.driver.opencode import cli as module
 
     called = []
     original = module.build_config_content
@@ -90,7 +90,7 @@ async def test_opencode_without_provenance_does_not_inject_plugin(tmp_path, monk
 
 
 def test_opencode_adapter_uses_capture_routes_and_canonical_tool_names():
-    from workflow_controller.driver import opencode as module
+    from workflow_controller.driver.opencode import cli as module
 
     adapter = Path(module.__file__).with_name("opencode_file_changes.ts").read_text()
     assert 'post("/hooks/file-changes/pre"' in adapter

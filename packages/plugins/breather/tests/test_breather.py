@@ -1728,7 +1728,7 @@ class TestSubagentReturnHandoff:
 
 def _live_usage_event(tokens=150000):
     """真实 CLI 解析产物：主会话 assistant 用量即时事件。"""
-    from workflow_controller.driver.claude_cli import _cli_line_to_events
+    from workflow_controller.driver.claude.cli import _cli_line_to_events
 
     return _cli_line_to_events(
         json.dumps(

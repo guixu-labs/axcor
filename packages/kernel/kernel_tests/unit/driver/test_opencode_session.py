@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""opencode_session — best-effort subagent token lookup in opencode's session db.
+"""opencode.session — best-effort subagent token lookup in opencode's session db.
 
 Hermetic: each test builds a throwaway sqlite db under XDG_DATA_HOME so nothing
 touches the host's real ~/.local/share/opencode/opencode.db.
@@ -23,7 +23,7 @@ from __future__ import annotations
 import sqlite3
 from typing import TYPE_CHECKING
 
-from workflow_controller.driver.opencode_session import lookup_subagent_output_tokens
+from workflow_controller.driver.opencode.session import lookup_subagent_output_tokens
 from workflow_controller.transcript.opencode_store import opencode_db_path
 
 if TYPE_CHECKING:

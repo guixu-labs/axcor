@@ -49,8 +49,9 @@ from workflow_controller.core.auth_rotator.persistence import (
 )
 from workflow_controller.core.loop import SingleLoopEngine
 from workflow_controller.core.orchestrator import Orchestrator
-from workflow_controller.driver.codex_cli import CodexCLIDriver
-from workflow_controller.driver.hooks import CodexHookConfigWriter, DriverHooks
+from workflow_controller.driver.codex import CodexCLIDriver
+from workflow_controller.driver.codex.hooks import CodexHookConfigWriter
+from workflow_controller.driver.hooks import DriverHooks
 from workflow_controller.driver.protocol import SubscriptionBinding
 from workflow_controller.hooks.server import HookServer
 from workflow_controller.session.session import Session, SessionState

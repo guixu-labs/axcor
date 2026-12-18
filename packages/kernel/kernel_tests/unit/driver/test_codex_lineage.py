@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from workflow_controller.driver.codex_cli import _codex_subagent_starts
+from workflow_controller.driver.codex.cli import _codex_subagent_starts
 
 
 def _thread_started(thread_id: str) -> dict:

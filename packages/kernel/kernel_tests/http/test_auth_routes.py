@@ -30,7 +30,7 @@ from workflow_controller.api.auth_api import AuthAPI, AuthRotatorUnavailableErro
 from workflow_controller.api.http.routes import auth_routes
 from workflow_controller.core.auth_rotator import AuthRotator
 from workflow_controller.core.auth_rotator.settings import GlobalSettings
-from workflow_controller.driver.anthropic_http import AnthropicHttpClient, HttpResult
+from workflow_controller.driver.claude.anthropic_http import AnthropicHttpClient, HttpResult
 from workflow_controller.session.session import SessionState
 
 

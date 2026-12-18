@@ -22,7 +22,7 @@ instructions reach every agent in one registration + appended.
 
 Three surfaces (mirrors test_subagent_hint.py structure):
 
-- ``workflow_controller.driver.opencode_gate`` — ``build_config_content`` writes the combined
+- ``workflow_controller.driver.opencode.gate`` — ``build_config_content`` writes the combined
   instructions to a temp file and sets ``cfg["instructions"] = [path]``;
   ``_wrap_session_instruction`` wraps the text in a delimited block.
 - ``Orchestrator`` — the per-session ``_session_instructions`` registry
@@ -50,7 +50,7 @@ import pytest
 from workflow_controller.api.session_api import SessionAPI
 from workflow_controller.config.settings import AppConfig, HookServerConfig, ReviewerConfig
 from workflow_controller.core.orchestrator import Orchestrator
-from workflow_controller.driver.opencode_gate import (
+from workflow_controller.driver.opencode.gate import (
     _INSTRUCTION_FOOTER,
     _INSTRUCTION_HEADER,
     _wrap_session_instruction,

@@ -73,7 +73,7 @@ A Codex worker runtime
 
 ## 5. 模块 A：Codex 基础驱动
 
-职责：`packages/kernel/src/workflow_controller/driver/codex_cli.py` spawn `codex exec --json`，逐行解析 stdout JSONL，翻译为 Workflow Controller `Event`，管理子进程生命周期、argv/env/sandbox 映射，完成 Codex 专用凭证、进程级 config 覆盖与默认值装配，并在 worker query 内组装 per-query MCP gate；在 `packages/kernel/src/workflow_controller/driver/factory.py` 注册 `codex_cli` 分支。
+职责：`packages/kernel/src/workflow_controller/driver/codex/cli.py` spawn `codex exec --json`，逐行解析 stdout JSONL，翻译为 Workflow Controller `Event`，管理子进程生命周期、argv/env/sandbox 映射，完成 Codex 专用凭证、进程级 config 覆盖与默认值装配，并在 worker query 内组装 per-query MCP gate；在 `packages/kernel/src/workflow_controller/driver/factory.py` 注册 `codex_cli` 分支。
 
 关键点：
 
@@ -162,7 +162,7 @@ Codex Driver 遵循[统一的执行准备与查询生命周期](driver-execution
   运行期 hooks 定义保持 immutable，`query()` 不按查询重写配置。本地
   command 回流器把 Stop / SubagentStart / SubagentStop 回流 HookServer，
   query/session 相关信息只通过
-  hook payload 或 invocation env 传递；`codex_cli.query()` 只接收注入的
+  hook payload 或 invocation env 传递；`CodexCLIDriver.query()` 只接收注入的
   hooks 配置，A 不 import B。
   启动命令切换 Python 别名时，若两个别名位于同一目录并指向同一文件，
   复用原 hooks 命令和定义哈希。别名在不同目录或指向不同文件时，按未知配置拒绝；
@@ -204,8 +204,8 @@ Stop 链路固定为：
 
 - C MCP gate：从 opencode 抽 runtime 无关的 `runtime_gate.py`，复用 per-query 生命周期语义——在“同一 session 同时最多一个 query”的既有假设下，Codex runtime 在每次 `query()` 内启动 gate，取得本次 OS 分配端口对应的 streamable-http URL，并在 query 结束（含正常结束、失败、取消、异常）后有界停止；URL 不跨 invocation 复用，并经 `hooks` / `session_id` 闭包路由。不同 session 的 gate 与回调天然隔离。
 - 配置注入：gate URL 是 Codex runtime 的 invocation 内局部数据，不进入通用 `Driver.query()` 协议；runtime 把它翻译成 per-invocation `-c` 覆盖——`mcp_servers.workflow_controller_gate.url`、`required=true`、`tool_timeout_sec`，以及 `workflow_controller_ask.approval_mode="approve"`——与 provider override 同通道，只作用于当前子进程、不落盘。不写共享 `<workspace>/.codex/config.toml`，避免共享 `CODEX_HOME` 的并发 session 互相覆盖。
-- A/C 边界：Codex runtime 负责 per-query gate 生命周期，并在同一 invocation 内把 URL 翻译为 `-c` 配置；`Session` 不启动、不停止 gate，也不知道 gate URL 或实现。argv/env 与事件翻译等基础能力仍保持在 `codex_cli.py`，runtime 无关 gate 实现保持在 `runtime_gate.py`。
-- 抽取边界：`PerQueryGate`、`_GateServer`、`workflow_controller_ask` tool 注册、`answer_via_gate_with_keepalive` 及 MCP context 保活逻辑迁入 `runtime_gate.py`；`build_config_content`、`WORKER_AGENT_NAME`、agents / instructions 等 opencode 专属逻辑留在 `opencode_gate.py`。opencode 侧通过 import / re-export 保持现有入口稳定，抽取后既有 opencode gate 单测不回归。
+- A/C 边界：Codex runtime 负责 per-query gate 生命周期，并在同一 invocation 内把 URL 翻译为 `-c` 配置；`Session` 不启动、不停止 gate，也不知道 gate URL 或实现。argv/env 与事件翻译等基础能力仍保持在 `codex/cli.py`，runtime 无关 gate 实现保持在 `runtime_gate.py`。
+- 抽取边界：`PerQueryGate`、`_GateServer`、`workflow_controller_ask` tool 注册、`answer_via_gate_with_keepalive` 及 MCP context 保活逻辑迁入 `runtime_gate.py`；`build_config_content`、`WORKER_AGENT_NAME`、agents / instructions 等 opencode 专属逻辑留在 `opencode/gate.py`。opencode 侧通过 import / re-export 保持现有入口稳定，抽取后既有 opencode gate 单测不回归。
 - 启用范围：仅 worker session 的正常 `query()` 启用 gate（条件：effective runtime 为 Codex 且 `on_gate_question` 已接线）；auth rotator 的 provider 探测与 feedback evaluator 的内部调用不启动 gate，继续保持只读、可自动退出的保守参数。
 - 失败语义：C 显式启用但 gate 启动失败时 fail-closed——Codex runtime 不 spawn Codex 子进程，向会话产出 `ERROR` + `ITERATION_END(reason=gate_failed)`，不得降级为无 gate 继续运行；`required=true` 必须使 Codex 对 gate MCP 初始化失败直接失败。运行中 gate 崩溃或 MCP 断连按 Codex 事件流的 `turn.failed` / `error` 处理，Codex runtime 在 finally 停止 gate。任何 gate 失败路径都不得回退 `--dangerously-bypass-approvals-and-sandbox`。
 - 实现链路：`CodexCLIDriver.query()` 在参数和 provider 环境校验后、spawn Codex 前检查 `hooks.on_gate_question`；存在则创建 `PerQueryGate(require_callback=True)` 并启动，随后把本次局部 `gate.url` 传给既有 `_codex_config_overrides()` 生成 `-c` 参数。query 的正常、失败、取消和异常路径都停止 gate；未接线 callback 或内部 provider 探测 / feedback 调用则不创建 gate。
@@ -241,7 +241,7 @@ Stop 链路固定为：
 #### D 的施工路线
 
 1. 固化协议 fixture：把 Codex CLI `0.166.0` 实测的父 `collab_tool_call` 事件、子 `session_meta`、function call、CommandExecution、function output、AgentMessage 与 `task_complete` 样例固化为内联测试夹具；解析器对 schema 变化 fail-open 并记录 debug，不让主 query 失败。
-2. 实现 `codex_store.py` 纯读层：rollout 精确查找、首行 meta 校验、字节 offset tail、完整 JSONL 行解析、`ordinal/call_id` 去重与进度块归一；不写、不删除、不移动 Codex 文件。
+2. 实现 `codex/store.py` 纯读层：rollout 精确查找、首行 meta 校验、字节 offset tail、完整 JSONL 行解析、`ordinal/call_id` 去重与进度块归一；不写、不删除、不移动 Codex 文件。
 3. 扩展 A 的数据回调：父 stdout parser 识别 `thread.started` 与 `collab_tool_call`，把 parent id 和 spawn/wait/close 事实交给注入的 observer；observer 缺失时行为保持现状，主事件翻译不回归。
 4. 实现 monitor 编排：按 spawn child id 启动文件查找与 tail task，维护 `discovered/active/completed` 状态、B start 对账缓冲、stop 对账和 query 结束清理；progress 只调用 `DriverHooks.on_subagent_progress`。
 5. 补齐并发与生命周期测试：两个 Codex session 共享 `CODEX_HOME` 时，在时限内等待两个会话各自收到进度，再关停监视器并核对事件归属。rollout 延迟创建、start 晚于进度、stop 晚于 `task_complete`、resume 历史文件、大输出截断、query cancel 均有断言。

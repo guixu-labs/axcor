@@ -25,7 +25,7 @@ import json
 import sqlite3
 from typing import TYPE_CHECKING
 
-from workflow_controller.driver.opencode_session import (
+from workflow_controller.driver.opencode.session import (
     list_descendant_sessions,
     list_subagent_session_ids,
     read_subagent_messages,

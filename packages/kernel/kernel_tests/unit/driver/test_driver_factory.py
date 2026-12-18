@@ -17,9 +17,8 @@ from __future__ import annotations
 import pytest
 
 from workflow_controller.driver import factory
-from workflow_controller.driver.claude_cli import ClaudeCLIDriver
-from workflow_controller.driver.claude_sdk import ClaudeSDKDriver
-from workflow_controller.driver.codex_cli import CodexCLIDriver
+from workflow_controller.driver.claude import ClaudeCLIDriver, ClaudeSDKDriver
+from workflow_controller.driver.codex import CodexCLIDriver
 from workflow_controller.driver.dsh import DshDriver
 from workflow_controller.driver.opencode import OpenCodeDriver
 from workflow_controller.session.events import EventType

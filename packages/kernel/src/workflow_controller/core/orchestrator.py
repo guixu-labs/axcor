@@ -104,8 +104,8 @@ from workflow_controller.core.reviewer_service import ReviewerService
 from workflow_controller.core.runs import RunKind, RunNotFoundError, RunStore
 from workflow_controller.core.session_run_affiliation import SessionRunAffiliationService
 from workflow_controller.core.subagent_tracker import SubagentTracker
+from workflow_controller.driver.codex.hooks import CodexHookConfigWriter
 from workflow_controller.driver.hooks import (
-    CodexHookConfigWriter,
     DriverHooks,
     SubagentProgressBridge,
 )

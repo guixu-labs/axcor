@@ -32,8 +32,8 @@ from typing import TYPE_CHECKING, Any, TextIO
 from workflow_controller.config.reviewer import resolve_reviewer_thinking
 from workflow_controller.config.settings import AppConfig, SessionConfig, SessionReviewerConfig
 from workflow_controller.core.runs import RunKind, RunNotFoundError
-from workflow_controller.driver.anthropic_http import AnthropicHttpClient
-from workflow_controller.driver.opencode import _resolve_opencode_db_path
+from workflow_controller.driver.claude.anthropic_http import AnthropicHttpClient
+from workflow_controller.driver.opencode.cli import _resolve_opencode_db_path
 from workflow_controller.session.events import Event, EventType, outcome_kind_for_reason
 from workflow_controller.transcript.sources import (
     claude_config_dirs,

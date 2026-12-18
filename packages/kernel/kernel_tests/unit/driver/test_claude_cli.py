@@ -22,8 +22,8 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from workflow_controller.driver._permission import effective_permission_mode
-from workflow_controller.driver.claude_cli import (
+from workflow_controller.driver.claude._permission import effective_permission_mode
+from workflow_controller.driver.claude.cli import (
     ClaudeCLIDriver,
     ClaudeCLIExitError,
     _build_args,
@@ -76,7 +76,7 @@ async def test_cli_process_uses_session_cwd(monkeypatch, tmp_path):
     monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
     spawn = AsyncMock(side_effect=FileNotFoundError("claude"))
     monkeypatch.setattr(
-        "workflow_controller.driver.claude_cli.asyncio.create_subprocess_exec", spawn
+        "workflow_controller.driver.claude.cli.asyncio.create_subprocess_exec", spawn
     )
     driver = ClaudeCLIDriver()
 
@@ -94,7 +94,7 @@ async def test_spawn_failure_emits_iteration_end(tmp_path, monkeypatch):
     monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
     spawn = AsyncMock(side_effect=FileNotFoundError("claude"))
     monkeypatch.setattr(
-        "workflow_controller.driver.claude_cli.asyncio.create_subprocess_exec", spawn
+        "workflow_controller.driver.claude.cli.asyncio.create_subprocess_exec", spawn
     )
 
     events = [
@@ -129,7 +129,7 @@ async def test_missing_cpx_reports_wrapper_command_and_remedy(tmp_path, monkeypa
     monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
     spawn = AsyncMock(side_effect=FileNotFoundError("cpx"))
     monkeypatch.setattr(
-        "workflow_controller.driver.claude_cli.asyncio.create_subprocess_exec", spawn
+        "workflow_controller.driver.claude.cli.asyncio.create_subprocess_exec", spawn
     )
     events = []
     async for event in ClaudeCLIDriver(
@@ -149,7 +149,7 @@ async def test_unexecutable_command_reports_execute_error(tmp_path, monkeypatch)
     monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
     spawn = AsyncMock(side_effect=PermissionError("Permission denied"))
     monkeypatch.setattr(
-        "workflow_controller.driver.claude_cli.asyncio.create_subprocess_exec", spawn
+        "workflow_controller.driver.claude.cli.asyncio.create_subprocess_exec", spawn
     )
     events = []
     async for event in ClaudeCLIDriver(
@@ -277,7 +277,7 @@ async def test_nonzero_exit_after_error_result_still_reports_exit_code(tmp_path,
 @pytest.mark.asyncio
 async def test_stderr_drain_timeout_does_not_hang(tmp_path, monkeypatch):
     # 分离孙进程持有 stderr 写端时管道永不 EOF：排空须超时放弃，query 不挂死。
-    monkeypatch.setattr("workflow_controller.driver.claude_cli._STDERR_DRAIN_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr("workflow_controller.driver.claude.cli._STDERR_DRAIN_TIMEOUT_SECONDS", 0.05)
     driver = ClaudeCLIDriver()
 
     class EndlessStream:
@@ -317,7 +317,7 @@ async def test_stderr_semantic_levels_and_error_tail(caplog):
     lines = deque(maxlen=20)
     error_lines = deque(maxlen=20)
 
-    with caplog.at_level(logging.DEBUG, logger="workflow_controller.driver.claude_cli"):
+    with caplog.at_level(logging.DEBUG, logger="workflow_controller.driver.claude.cli"):
         _log_stderr_line(b"Reading additional input from stdin...\n", lines, error_lines)
         _log_stderr_line(b"[cpx-cli] launching: claude\n", lines, error_lines)
         _log_stderr_line(b"plain continuation\n", lines, error_lines)
@@ -422,27 +422,31 @@ class TestPermissionMode:
 
     @staticmethod
     def test_root_bypass_permissions_downgrades_to_accept_edits(monkeypatch, caplog):
-        monkeypatch.setattr("workflow_controller.driver._permission._is_root", lambda: True)
-        monkeypatch.setattr("workflow_controller.driver._permission._warned_root_downgrade", False)
-        with caplog.at_level("WARNING", logger="workflow_controller.driver._permission"):
+        monkeypatch.setattr("workflow_controller.driver.claude._permission._is_root", lambda: True)
+        monkeypatch.setattr(
+            "workflow_controller.driver.claude._permission._warned_root_downgrade", False
+        )
+        with caplog.at_level("WARNING", logger="workflow_controller.driver.claude._permission"):
             assert effective_permission_mode("bypassPermissions") == "acceptEdits"
         assert any("downgrading permission mode" in r.message for r in caplog.records)
 
     @staticmethod
     def test_non_root_bypass_permissions_is_preserved(monkeypatch):
-        monkeypatch.setattr("workflow_controller.driver._permission._is_root", lambda: False)
+        monkeypatch.setattr("workflow_controller.driver.claude._permission._is_root", lambda: False)
         assert effective_permission_mode("bypassPermissions") == "bypassPermissions"
 
     @staticmethod
     def test_root_explicit_mode_is_preserved(monkeypatch):
-        monkeypatch.setattr("workflow_controller.driver._permission._is_root", lambda: True)
+        monkeypatch.setattr("workflow_controller.driver.claude._permission._is_root", lambda: True)
         assert effective_permission_mode("default") == "default"
 
     @staticmethod
     def test_warns_only_once_per_process(monkeypatch, caplog):
-        monkeypatch.setattr("workflow_controller.driver._permission._is_root", lambda: True)
-        monkeypatch.setattr("workflow_controller.driver._permission._warned_root_downgrade", False)
-        with caplog.at_level("WARNING", logger="workflow_controller.driver._permission"):
+        monkeypatch.setattr("workflow_controller.driver.claude._permission._is_root", lambda: True)
+        monkeypatch.setattr(
+            "workflow_controller.driver.claude._permission._warned_root_downgrade", False
+        )
+        with caplog.at_level("WARNING", logger="workflow_controller.driver.claude._permission"):
             assert effective_permission_mode("bypassPermissions") == "acceptEdits"
             assert effective_permission_mode("bypassPermissions") == "acceptEdits"
             assert effective_permission_mode("bypassPermissions") == "acceptEdits"
@@ -453,7 +457,7 @@ class TestPermissionMode:
 
     @staticmethod
     def test_root_escape_hatch_keeps_bypass_permissions(monkeypatch):
-        monkeypatch.setattr("workflow_controller.driver._permission._is_root", lambda: True)
+        monkeypatch.setattr("workflow_controller.driver.claude._permission._is_root", lambda: True)
         monkeypatch.setenv("WORKFLOW_CONTROLLER_CLAUDE_KEEP_BYPASS_PERMISSIONS", "1")
         assert effective_permission_mode("bypassPermissions") == "bypassPermissions"
 
@@ -721,7 +725,7 @@ class TestCliLineToEvents:
 
 
 class TestToolEventAlignment:
-    """claude_cli._parse_assistant 从 tool_use + tool_result block 配对发
+    """claude.cli._parse_assistant 从 tool_use + tool_result block 配对发
     独立 TOOL_USE / TOOL_RESULT / TOOL_CALL 事件。ASSISTANT_MESSAGE.content
     只保留 text/thinking 块。
     """
@@ -1038,7 +1042,7 @@ def test_claude_workspace_trust_respects_git_boundary(
     tmp_path, git_marker, own, repo, parent, inherits
 ):
     """Check first grants and trust inheritance with directory and worktree markers."""
-    import workflow_controller.driver.claude_cli as claude_cli
+    import workflow_controller.driver.claude.cli as claude_cli
 
     root = tmp_path / "repo"
     workspace = root / "workspace"
@@ -1094,7 +1098,7 @@ async def test_prepared_claude_workspace_cannot_be_retrusted_after_revocation(
         raise FileNotFoundError("fake")
 
     monkeypatch.setattr(
-        "workflow_controller.driver.claude_cli.asyncio.create_subprocess_exec", fake_spawn
+        "workflow_controller.driver.claude.cli.asyncio.create_subprocess_exec", fake_spawn
     )
     events = []
     driver = ClaudeCLIDriver(claude_bin="claude")
@@ -1122,7 +1126,7 @@ async def test_claude_preparation_fails_closed_when_trust_config_vanishes_before
     tmp_path, monkeypatch
 ):
     """原子写后、回读前配置被并发移除时，仍按信任准备失败处理，而非 KeyError 逃逸。"""
-    import workflow_controller.driver.claude_cli as claude_cli
+    import workflow_controller.driver.claude.cli as claude_cli
 
     monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
     home = tmp_path / "home"
@@ -1166,7 +1170,7 @@ async def _no_trust_write_query_events(
         raise FileNotFoundError("fake")
 
     monkeypatch.setattr(
-        "workflow_controller.driver.claude_cli.asyncio.create_subprocess_exec", fake_spawn
+        "workflow_controller.driver.claude.cli.asyncio.create_subprocess_exec", fake_spawn
     )
     events = []
     driver = create_driver("claude_cli", for_provider_probe=for_provider_probe)

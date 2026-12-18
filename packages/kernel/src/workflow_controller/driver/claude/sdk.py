@@ -28,10 +28,10 @@ from typing import TYPE_CHECKING, Any, override
 
 from workflow_controller.core._subagent import summarize_subagent_transcript
 from workflow_controller.core.auth_rotator.signal import LimitMatch, LimitSignal, Scope
-from workflow_controller.driver._content import extract_user_message_blocks
-from workflow_controller.driver._permission import effective_permission_mode
-from workflow_controller.driver.claude_events import tool_pair_events
-from workflow_controller.driver.claude_lineage import ClaudeSubagentLineage
+from workflow_controller.driver.claude._content import extract_user_message_blocks
+from workflow_controller.driver.claude._permission import effective_permission_mode
+from workflow_controller.driver.claude.events import tool_pair_events
+from workflow_controller.driver.claude.lineage import ClaudeSubagentLineage
 from workflow_controller.driver.cli_base import CLIDriverBase, QueryOptions, error_end_events
 
 if TYPE_CHECKING:

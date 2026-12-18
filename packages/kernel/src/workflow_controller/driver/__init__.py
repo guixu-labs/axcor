@@ -12,9 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from workflow_controller.driver.claude_cli import ClaudeCLIDriver
-from workflow_controller.driver.claude_sdk import ClaudeSDKDriver
-from workflow_controller.driver.codex_cli import CodexCLIDriver
+from workflow_controller.driver.claude import ClaudeCLIDriver, ClaudeSDKDriver
+from workflow_controller.driver.codex import CodexCLIDriver
 from workflow_controller.driver.factory import create_driver
 from workflow_controller.driver.opencode import OpenCodeDriver
 from workflow_controller.driver.protocol import Driver

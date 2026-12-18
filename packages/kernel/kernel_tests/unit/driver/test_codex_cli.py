@@ -26,8 +26,10 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from workflow_controller.driver import cli_base, codex_catalog, codex_cli
-from workflow_controller.driver.codex_cli import (
+from workflow_controller.driver import cli_base
+from workflow_controller.driver.codex import catalog as codex_catalog
+from workflow_controller.driver.codex import cli as codex_cli
+from workflow_controller.driver.codex.cli import (
     CodexCLIDriver,
     _build_args,
     _codex_config_overrides,
@@ -39,8 +41,8 @@ from workflow_controller.driver.codex_cli import (
     _resolve_codex_reset_at,
     _stderr_tail_text,
 )
+from workflow_controller.driver.codex.hooks import CodexHookConfigWriter
 from workflow_controller.driver.hooks import (
-    CodexHookConfigWriter,
     DriverHooks,
     SubagentProgressBridge,
 )
@@ -910,7 +912,7 @@ async def test_drain_stderr_downgrades_known_and_unknown_noise(caplog):
     tail = deque()
     error_tail = deque()
 
-    with caplog.at_level(logging.DEBUG, logger="workflow_controller.driver.codex_cli"):
+    with caplog.at_level(logging.DEBUG, logger="workflow_controller.driver.codex.cli"):
         await _drain_stderr(proc, tail, error_tail)
 
     assert [record.levelno for record in caplog.records] == [
@@ -1567,7 +1569,7 @@ async def test_subscription_hook_check_maps_malformed_config_to_unsupported(
 @pytest.mark.asyncio
 async def test_subscription_hook_check_reports_version_conflict_as_retryable(monkeypatch, tmp_path):
     """重叠激活的版本化写入冲突按可重试失败报告，而不是误导为 CLI 不支持。"""
-    from workflow_controller.driver.hooks import CodexHookConfigWriter
+    from workflow_controller.driver.codex.hooks import CodexHookConfigWriter
 
     project = (tmp_path / "workspace").resolve()
     CodexHookConfigWriter().prepare(project)
@@ -1792,7 +1794,7 @@ async def test_app_server_line_maps_truncated_large_line_to_incomplete_error():
         async def readexactly(self, n):
             raise asyncio.IncompleteReadError(b"abc", 3)
 
-    from workflow_controller.driver import codex_hook_trust
+    from workflow_controller.driver.codex import hook_trust as codex_hook_trust
 
     with pytest.raises(codex_hook_trust.CodexHookResponseIncompleteError):
         await codex_hook_trust._read_app_server_line(_TruncatedReader())
@@ -1821,7 +1823,7 @@ def test_confirmed_authorizations_treats_empty_history_db_as_first_use(tmp_path)
 @pytest.mark.asyncio
 async def test_subscription_hook_check_reports_timeout_as_retryable(monkeypatch, tmp_path):
     """探测超时不归入「CLI 不支持」，提示缓慢启动/瞬时挂起并建议重试激活。"""
-    from workflow_controller.driver import codex_cli
+    from workflow_controller.driver.codex import cli as codex_cli
 
     monkeypatch.setattr(codex_cli, "_HOOK_TRUST_TIMEOUT", 0.05)
     app_server = AsyncMock()
@@ -1854,7 +1856,7 @@ async def test_subscription_hook_check_reports_timeout_as_retryable(monkeypatch,
 @pytest.mark.asyncio
 async def test_subscription_hook_check_drain_timeout_does_not_hang(monkeypatch, tmp_path):
     """stderr 读端被外部持有而挂死时，收尾有防御性超时，不无限阻塞激活。"""
-    from workflow_controller.driver import codex_cli
+    from workflow_controller.driver.codex import cli as codex_cli
 
     monkeypatch.setattr(codex_cli, "_HOOK_TRUST_DRAIN_TIMEOUT", 0.05)
     app_server = AsyncMock()
@@ -1912,7 +1914,7 @@ async def test_missing_cpx_reports_wrapper_command_and_remedy(monkeypatch):
     """验证 cpx 缺失时按 wrapper 报错。"""
     spawn = AsyncMock(side_effect=FileNotFoundError("cpx"))
     monkeypatch.setattr(
-        "workflow_controller.driver.codex_cli.asyncio.create_subprocess_exec", spawn
+        "workflow_controller.driver.codex.cli.asyncio.create_subprocess_exec", spawn
     )
     events = []
     async for event in CodexCLIDriver(
@@ -1942,7 +1944,7 @@ async def test_glm_5_2_preset_catalog_is_injected(monkeypatch, tmp_path):
     assert catalog is not None
     spawn = AsyncMock(return_value=_FakeCodexProc(0, [b""], []))
     monkeypatch.setattr(
-        "workflow_controller.driver.codex_cli.asyncio.create_subprocess_exec", spawn
+        "workflow_controller.driver.codex.cli.asyncio.create_subprocess_exec", spawn
     )
 
     _ = []
@@ -1966,7 +1968,7 @@ async def test_claude_model_with_catalog_is_passed_to_codex(monkeypatch, tmp_pat
     catalog.write_text('{"models":[{"slug":"claude-opus-5-5"}]}', encoding="utf-8")
     spawn = AsyncMock(return_value=_FakeCodexProc(0, [b""], []))
     monkeypatch.setattr(
-        "workflow_controller.driver.codex_cli.asyncio.create_subprocess_exec", spawn
+        "workflow_controller.driver.codex.cli.asyncio.create_subprocess_exec", spawn
     )
 
     events = []
@@ -1987,7 +1989,7 @@ async def test_claude_model_with_catalog_is_passed_to_codex(monkeypatch, tmp_pat
 async def test_missing_provider_catalog_omits_codex_config(monkeypatch):
     spawn = AsyncMock(return_value=_FakeCodexProc(0, [b""], []))
     monkeypatch.setattr(
-        "workflow_controller.driver.codex_cli.asyncio.create_subprocess_exec", spawn
+        "workflow_controller.driver.codex.cli.asyncio.create_subprocess_exec", spawn
     )
 
     _ = []
@@ -2006,7 +2008,7 @@ async def test_missing_provider_catalog_omits_codex_config(monkeypatch):
 async def test_query_spawns_codex_in_requested_cwd(monkeypatch, tmp_path):
     spawn = AsyncMock(return_value=_FakeCodexProc(0, [b""], []))
     monkeypatch.setattr(
-        "workflow_controller.driver.codex_cli.asyncio.create_subprocess_exec", spawn
+        "workflow_controller.driver.codex.cli.asyncio.create_subprocess_exec", spawn
     )
 
     async for _ in CodexCLIDriver().query(
@@ -2127,7 +2129,7 @@ async def test_query_cancellation_stops_gate_before_stream(monkeypatch, cancel_d
         lambda *, hooks, session_id, require_callback: gate,
     )
     monkeypatch.setattr(
-        "workflow_controller.driver.codex_cli.asyncio.create_subprocess_exec",
+        "workflow_controller.driver.codex.cli.asyncio.create_subprocess_exec",
         fake_spawn,
     )
     events = CodexCLIDriver().query(

@@ -40,18 +40,18 @@ from workflow_controller.driver.cli_base import (
     kill_proc_group,
     spawn_failure_events,
 )
-from workflow_controller.driver.codex_catalog import (
+from workflow_controller.driver.codex.catalog import (
     INVALID_MODEL_CATALOG_ERROR,
     validate_provider_catalog,
 )
-from workflow_controller.driver.codex_hook_trust import (
+from workflow_controller.driver.codex.hook_trust import (
     CodexHookResponseIncompleteError,
     CodexHookResponseTooLargeError,
     CodexHookVersionConflictError,
     check_codex_hook_trust,
 )
-from workflow_controller.driver.codex_store import SubagentProgressMonitor
-from workflow_controller.driver.hooks import CodexHookConfigWriter
+from workflow_controller.driver.codex.hooks import CodexHookConfigWriter
+from workflow_controller.driver.codex.store import SubagentProgressMonitor
 from workflow_controller.driver.provider_env_builder import ProviderEnvBuilder
 from workflow_controller.hooks.server import HookServerStartupError
 
