@@ -580,6 +580,39 @@ def _record_restore(
     record.update(extra)
 
 
+def _pending_reset(row: Mapping[str, Any]) -> bool:
+    """恢复只接受尚未开始执行、没有新会话的节点。"""
+    return row.get("status") == "pending" and not any(
+        row.get(key)
+        for key in ("attempts", "started_at", "workflow_controller_session_id", "verify_session_id")
+    )
+
+
+def _matches_archived_workspaces(
+    nodes: Mapping[str, Any],
+    previous: Mapping[str, Any],
+    reset: set[str],
+    note: IntegrationLineRetracted | None,
+) -> bool:
+    """逐项核对旧映射和失效后的代次，允许中断前已清空部分映射。"""
+    expected = set()
+    for node_id in reset:
+        archived = previous.get(node_id, {})
+        scope, epoch = archived.get("workspace_scope_id"), archived.get("workspace_scope_epoch")
+        if not scope or not isinstance(epoch, int) or epoch < 1:
+            return False
+        current = nodes.get(node_id, {})
+        mapping = current.get("workspace_scope_id"), current.get("workspace_scope_epoch", 0)
+        if mapping not in ((None, 0), (scope, epoch)):
+            return False
+        expected.add((scope, epoch + 1))
+    if len(expected) != len(reset):
+        return False
+    return note is None or (
+        len(note.invalidated) == len(reset) and set(note.invalidated) == expected
+    )
+
+
 class GraphRollbackController:
     """回滚操作状态机：受理登记、推进发动作、回执落账、恢复降相与重建收尾。"""
 
@@ -750,8 +783,18 @@ class GraphRollbackController:
             self._fail(record, f"集成线回退回执根代次异常：{note.new_root_epoch}")
             return True
         invalidated_nodes = self._invalidated_nodes(_invalidated_scopes(note))
-        if record["node_id"] not in invalidated_nodes:
-            self._fail(record, "回退回执的失效集不含目标作用域（谱系对不上账）")
+        target = record["node_id"]
+        if (
+            target not in invalidated_nodes
+            or self._host.state.gen(target) != record["expected_gen"]
+        ):
+            recovered = self._interrupted_reset(record, note)
+            if recovered is not None:
+                self._finish_integrated_restore(record, recovered, note, actions)
+            elif target not in invalidated_nodes:
+                self._fail(record, "回退回执的失效集不含目标作用域（谱系对不上账）")
+            else:
+                self._fail(record, "回滚计划陈旧：目标代次已变化")
             return True
         plan = self._restore_plan(record, "已合并回滚", invalidated_nodes)
         if plan is None:
@@ -971,10 +1014,73 @@ class GraphRollbackController:
             )
         )
 
+    def _interrupted_reset(
+        self, record: Mapping[str, Any], note: IntegrationLineRetracted | None = None
+    ) -> scheduler.RollbackPlan | None:
+        """识别暂停恢复时已完成换代、却在清理旧子图时中断的单目标回滚。"""
+        if (
+            not self._host.maintenance_paused
+            or not record.get("retract_op_id")
+            or record.get("new_gen")
+        ):
+            return None
+        state = self._host.state
+        target, old = record["node_id"], record["expected_gen"]
+        new = state.max_gen()
+        snap = state.snapshot()
+        edges = snap.get("rollback_edges") or []
+        expected_edge = {"from": target, "from_gen": old, "to": target, "to_gen": new}
+        if not edges or new <= old or edges[-1] != expected_edge:
+            return None
+
+        nodes = snap["nodes"]
+        active = {nid for nid, row in nodes.items() if row.get("gen") == new}
+        if target not in active or not all(_pending_reset(nodes[nid]) for nid in active):
+            return None
+        previous: dict[str, Any] = {}
+        for row in snap.get("retired_instances", {}).values():
+            nid = row.get("id")
+            if nid and row.get("gen", -1) > previous.get(nid, {}).get("gen", -1):
+                previous[nid] = row
+        prior = previous.get(target, {})
+        if (
+            prior.get("gen") != old
+            or prior.get("status") != "passed"
+            or prior.get("workspace_scope_id") != record["scope_id"]
+            or prior.get("workspace_scope_epoch") != record["scope_epoch"]
+        ):
+            return None
+
+        discarded = {
+            nid: list(previous[nid]["subgraph_node_ids"])
+            for nid in active
+            if previous.get(nid, {}).get("subgraph_node_ids")
+        }
+        children = {child for ids in discarded.values() for child in ids}
+        reset = active | children
+        if (
+            not children
+            or children.intersection(nodes)
+            or not _matches_archived_workspaces(nodes, previous, reset, note)
+        ):
+            return None
+        return scheduler.RollbackPlan(
+            target=target,
+            trigger_node=target,
+            trigger_gen=old,
+            reason=record.get("reason") or "",
+            new_gen=new,
+            reset_nodes=reset,
+            stop_nodes=set(),
+            parent_gen_node=None,
+            old_parent_gen=0,
+            discard_subgraphs=discarded,
+        )
+
     def _advance_integrated(self, record: dict[str, Any], actions: list[RunAction]) -> None:
         """已合并链的登记态推进：核验映射与代次后发集成线回退动作。"""
         drift = _target_drift(record, self._host.state)
-        if drift is not None:
+        if drift is not None and self._interrupted_reset(record) is None:
             self._fail(record, drift)
             return
         targets = (
@@ -1172,9 +1278,18 @@ class GraphRollbackController:
         """
         self._stop_plan_sessions(plan, actions)
         scheduler.apply_rollback(self._host.state, self._host.dag, plan)
+        self._finish_integrated_restore(record, plan, note, actions)
+
+    def _finish_integrated_restore(
+        self,
+        record: dict[str, Any],
+        plan: scheduler.RollbackPlan,
+        note: IntegrationLineRetracted,
+        actions: list[RunAction],
+    ) -> None:
+        """完成换代后的清理和确认，恢复时不再执行换代。"""
         self._retire_reset_activities(plan, actions)
-        for nid in plan.reset_nodes:
-            self._host.state.clear_node_workspace(nid)
+        self._clear_reset_workspaces(plan.reset_nodes, plan.discard_subgraphs)
         self._emit_restore_committed(
             record,
             plan,
@@ -1514,6 +1629,12 @@ class GraphRollbackController:
             )
         )
 
+    def _clear_reset_workspaces(self, ids: set[str], discarded: dict[str, list[str]]) -> None:
+        """跳过调度器已移除的子节点，其他节点缺失仍按异常处理。"""
+        removed = {child for children in discarded.values() for child in children}
+        for node_id in ids - removed:
+            self._host.state.clear_node_workspace(node_id)
+
     def _fall_batch_slice(
         self,
         record: dict[str, Any],
@@ -1526,8 +1647,7 @@ class GraphRollbackController:
         self._stop_plan_sessions(plan, actions)
         scheduler.apply_batch_slice(self._host.state, self._host.dag, plan)
         self._retire_reset_activities(plan, actions)
-        for nid in clear_mapping_nodes:
-            self._host.state.clear_node_workspace(nid)
+        self._clear_reset_workspaces(clear_mapping_nodes, plan.discard_subgraphs)
         record["covered"] = sorted(set(record.get("covered") or []) | plan.reset_nodes)
         record["discarded"] = {
             **(record.get("discarded") or {}),
