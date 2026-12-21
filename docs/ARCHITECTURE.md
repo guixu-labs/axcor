@@ -671,7 +671,7 @@ Driver (ABC)
 
 反馈评估通过 `Driver.query_for_evaluation()` 传入提示词、模型和 provider 环境。Driver 负责模型回退、轮数及工具权限。基类默认实现沿用单轮和工具禁用列表且模型回退保持运行时中立（各驱动自带 `evaluation_default_model`：Claude 驱动沿用 `claude-sonnet-4-6`，opencode 走其配置默认）；Codex 使用 provider 模型和只读沙箱。
 
-Provider 校验通过 `Driver.query_for_worker_probe()` 启动 worker 探测。`AuthRotator` 负责选择 provider、处理超时、清理进程并记录验证结果。Driver 负责探测参数、权限和事件流边界。默认使用单轮和工具限制，在首个成功的助手消息或步骤结果处结束。探测通过工厂的 `for_provider_probe=True` 创建驱动，Claude CLI 因此跳过项目目录信任预写。Codex 使用只读沙箱，成功事件到达后继续读取事件流，让子进程完成写入。
+Provider 校验通过 `Driver.query_for_worker_probe()` 启动 worker 探测。`AuthRotator` 负责选择 provider、处理超时（worker 探测上界 3 分钟）、清理进程并记录验证结果。Driver 负责探测参数、权限和事件流边界。默认使用单轮和工具限制，在首个成功的助手消息或步骤结果处结束。探测通过工厂的 `for_provider_probe=True` 创建驱动，Claude CLI 因此跳过项目目录信任预写。Codex 使用只读沙箱，成功事件到达后继续读取事件流，让子进程完成写入。
 
 **Provider 环境准备。** Session、Breather 的会话探测和 worker provider 校验经 `Driver.prepare_model_and_env()` 使用当前 driver 的 `ProviderEnvBuilder`。它是由 driver 类型共享的无状态策略，将已选 provider 的设置和请求模型转换为查询的 `(model, env)`。`AuthRotator` 负责选源、换源、能力探测和验证缓存，并提供 `ProviderSettings`，其中保存单次查询所需的 provider 字段和全局默认值。
 

@@ -56,7 +56,7 @@ logger = logging.getLogger(__name__)
 _INVALID_VALIDATION_RETRY_SECONDS: float = 60.0
 _PROBE_KIND_TTL_SECONDS: float = 300.0
 _MAX_PROVIDER_SAVE_TOKENS = 128
-_WORKER_PROBE_TIMEOUT_S = 45
+_WORKER_PROBE_TIMEOUT_S = 3 * 60
 _THINKING_PREFERENCES: dict[str, tuple[str, ...]] = {
     "enabled": ("enabled", "adaptive", "omitted", "disabled"),
     "adaptive": ("adaptive", "omitted", "enabled", "disabled"),
@@ -206,7 +206,7 @@ async def _run_worker_probe(
         [AuthProvider, str, dict[str, Any], SubscriptionBinding | None], Awaitable[None]
     ],
 ) -> ProviderValidation:
-    """Run one bounded worker probe (45s cap) and summarize it as a validation."""
+    """Run one bounded worker probe (3-minute cap) and summarize it as a validation."""
     # driver/error/saw_success 经 dict 传出：超时取消协程后宿主仍能拿到
     # 已创建的 driver 做清理、保留取消前已记录的成功信号
     state: dict[str, Any] = {"driver": None, "error": "", "saw_success": False}
@@ -225,7 +225,7 @@ async def _run_worker_probe(
                     consume(provider, tmp, state, binding), timeout=_WORKER_PROBE_TIMEOUT_S
                 )
     except TimeoutError:
-        state["error"] = "worker validation timed out after 45s"
+        state["error"] = f"worker validation timed out after {_WORKER_PROBE_TIMEOUT_S}s"
     except Exception as exc:
         state["error"] = _sanitize_probe_error(str(exc), provider.key)
     finally:
