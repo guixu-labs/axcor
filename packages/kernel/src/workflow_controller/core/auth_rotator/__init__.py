@@ -68,6 +68,7 @@ _RESET_BUFFER_SECONDS: float = 60.0
 _INVALID_VALIDATION_RETRY_SECONDS: float = 60.0
 _PROBE_KIND_TTL_SECONDS: float = 300.0
 _MAX_PROVIDER_SAVE_TOKENS = 128
+_WORKER_PROBE_TIMEOUT_S = 3 * 60
 if TYPE_CHECKING:
     from collections.abc import Callable
 
@@ -1526,7 +1527,8 @@ class AuthRotator:
         try:
             if cwd:
                 await asyncio.wait_for(
-                    self._consume_worker_probe(provider, cwd, state, binding), timeout=45
+                    self._consume_worker_probe(provider, cwd, state, binding),
+                    timeout=_WORKER_PROBE_TIMEOUT_S,
                 )
             else:
                 with tempfile.TemporaryDirectory(
@@ -1534,10 +1536,11 @@ class AuthRotator:
                     ignore_cleanup_errors=True,
                 ) as tmp:
                     await asyncio.wait_for(
-                        self._consume_worker_probe(provider, tmp, state, binding), timeout=45
+                        self._consume_worker_probe(provider, tmp, state, binding),
+                        timeout=_WORKER_PROBE_TIMEOUT_S,
                     )
         except TimeoutError:
-            state["error"] = "worker validation timed out after 45s"
+            state["error"] = f"worker validation timed out after {_WORKER_PROBE_TIMEOUT_S}s"
         except Exception as exc:
             state["error"] = self._sanitize_probe_error(str(exc), provider.key)
         finally:
