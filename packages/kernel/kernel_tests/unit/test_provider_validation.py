@@ -1041,6 +1041,7 @@ async def test_worker_probe_timeout_is_invalid_and_cleans_up(
     captured: dict = {}
 
     async def immediate_timeout(awaitable, timeout):
+        captured["timeout"] = timeout
         awaitable.close()
         raise TimeoutError
 
@@ -1055,6 +1056,7 @@ async def test_worker_probe_timeout_is_invalid_and_cleans_up(
     result = await _rotator(tmp_path).validate_candidate("sk", "m", "", "claude_sdk")
 
     assert result["success"] is True
+    assert captured["timeout"] == 180
     assert "timed out" in result["worker"]["error"]
 
 
