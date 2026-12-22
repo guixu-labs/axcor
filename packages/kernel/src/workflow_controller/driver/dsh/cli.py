@@ -411,7 +411,6 @@ async def _iter_headless_lines(proc: asyncio.subprocess.Process) -> AsyncIterato
 class DshDriver(CLIDriverBase):
     """Runs one WFC query through DSH headless JSON mode."""
 
-    driver_id = "dsh"
     provider_env_builder = _DshProviderEnvBuilder()
 
     def __init__(

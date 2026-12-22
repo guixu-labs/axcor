@@ -182,7 +182,9 @@ async def test_manual_message_reaches_worker_before_stale_reviewer_feedback(
 ) -> None:
     """长跑结束后发送的人工消息，应先于任何 reviewer 反馈送达会在当前轮内继续的 worker。"""
     worker = _ScriptedWorker(continues_turn_on_stop_block=True)
-    monkeypatch.setattr(Session, "_create_driver_for_query", lambda self, iteration: worker)
+    monkeypatch.setattr(
+        Session, "_create_driver_for_query", lambda self, iteration, driver_id: worker
+    )
     _script_reviewer(monkeypatch, [_BLOCK, _BLOCK, _LET_EXIT])
     async with _started_orchestrator(tmp_path) as orchestrator:
         session = await _start_worker_session(orchestrator, tmp_path, LoopConfig())
@@ -204,7 +206,9 @@ async def test_reviewer_feedback_reaches_next_turn_when_worker_does_not_continue
 ) -> None:
     """worker 不在当前轮内继续时，reviewer 反馈应作为下一轮 prompt 送达，且用后不残留。"""
     worker = _ScriptedWorker(continues_turn_on_stop_block=False)
-    monkeypatch.setattr(Session, "_create_driver_for_query", lambda self, iteration: worker)
+    monkeypatch.setattr(
+        Session, "_create_driver_for_query", lambda self, iteration, driver_id: worker
+    )
     _script_reviewer(monkeypatch, [_BLOCK, _LET_EXIT])
     async with _started_orchestrator(tmp_path) as orchestrator:
         # 评估器从不判定完成，循环才能进入读取反馈的下一轮
@@ -224,7 +228,9 @@ async def test_stop_review_finishing_after_session_stop_leaves_no_feedback(
 ) -> None:
     """会话停止后才完成的 Stop 审查，不应再往反馈队列里写入反馈。"""
     worker = _ScriptedWorker(continues_turn_on_stop_block=True, run_until_stopped=True)
-    monkeypatch.setattr(Session, "_create_driver_for_query", lambda self, iteration: worker)
+    monkeypatch.setattr(
+        Session, "_create_driver_for_query", lambda self, iteration, driver_id: worker
+    )
     entered = asyncio.Event()
     release = asyncio.Event()
 

@@ -31,7 +31,7 @@ from workflow_controller.driver.factory import canonical_driver_id, resolve_driv
 from workflow_controller.session.events import Event, EventType, outcome_kind_for_reason
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
+    from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Coroutine
 
     from workflow_controller.core.auth_rotator import AuthRotator
     from workflow_controller.core.loop import LoopStatus
@@ -294,7 +294,7 @@ class Session:
             hooks=hooks if hooks is not None else self._driver_hooks,
         )
 
-    async def query(self, prompt: str, iteration: int = 1) -> AsyncIterator[Event]:
+    async def query(self, prompt: str, iteration: int = 1) -> AsyncGenerator[Event, None]:
         if self.pause_requested:
             return
         self.state = SessionState.RUNNING
@@ -302,9 +302,11 @@ class Session:
         self.current_prompt = prompt
 
         try:
-            await self._apply_resolved_provider()
+            driver_id = resolve_driver_id(self.config.runtime, driver_id=self.bound_driver_id)
+            await self._apply_resolved_provider(driver_id)
             binding = self.resolve_query_binding()
-            driver = self._create_driver_for_query(iteration)
+            driver = self._create_driver_for_query(iteration, driver_id)
+            self.driver_id = driver_id
             model, driver_env = self.prepare_model_and_env(driver)
             self._resume_next = False
             self._driver = driver
@@ -544,25 +546,20 @@ class Session:
         self._active_since = None
         self.state = state
 
-    def _create_driver_for_query(self, iteration: int) -> Driver:
+    def _create_driver_for_query(self, iteration: int, driver_id: str) -> Driver:
         from workflow_controller.driver.factory import create_driver
 
         # iteration 2+ 默认续同一原生会话（保留上下文，让 loop 多轮无缝 +
         # handoff 有累积前提）；iteration 1 冷启动；_resume_next（用户点 Resume）强制续。
         should_resume = self._resume_next or (iteration > 1 and self.native_session_id is not None)
         resume_id = self.native_session_id if should_resume else None
-        driver_id = self.bound_driver_id
-        driver = create_driver(
-            driver_id or self.config.runtime,
+        return create_driver(
+            driver_id,
             driver_id=driver_id,
             cli_wrapper=getattr(self.config, "cli_wrapper", ""),
             permission_mode=getattr(self.config, "permission_mode", "bypassPermissions"),
             resume=resume_id,
         )
-        if self.driver_id is None:
-            # 直接调用 Session.query() 时没有编排器预先登记驱动。
-            self.driver_id = getattr(type(driver), "driver_id", None)
-        return driver
 
     async def _process_query_event(self, event: Event, driver_error: str) -> str:
         self.last_activity = datetime.now(tz=UTC)
@@ -590,11 +587,10 @@ class Session:
             await self.emit_outcome("failed")
         return driver_error
 
-    async def _apply_resolved_provider(self) -> None:
+    async def _apply_resolved_provider(self, runtime: str) -> None:
         """auth_rotator 解析可用 provider 并同步 config（必要时通知回调）。"""
         if self._auth_rotator is None or self.config.provider_index is None:
             return
-        runtime = resolve_driver_id(self.config.runtime, driver_id=self.bound_driver_id)
         provider_index = self._auth_rotator.resolve_available_provider(
             self.config.provider_index,
             runtime=runtime,

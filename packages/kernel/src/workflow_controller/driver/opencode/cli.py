@@ -275,7 +275,6 @@ class _OpenCodeProviderEnvBuilder(ProviderEnvBuilder):
 class OpenCodeDriver(CLIDriverBase):
     """Runs the opencode agent via the `opencode run` CLI (subprocess)."""
 
-    driver_id = "opencode"
     provider_env_builder = _OpenCodeProviderEnvBuilder()
 
     def __init__(

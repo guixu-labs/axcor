@@ -26,8 +26,8 @@ logger = logging.getLogger(__name__)
 _background_tasks: set[asyncio.Task[Any]] = set()
 
 
-async def finish_before_cancel(write: Awaitable[None]) -> None:
-    """等待登记或回滚完成再传递取消，优先报告写入失败。"""
+async def finish_before_cancel[T](write: Awaitable[T]) -> T:
+    """等待写入完成再传递取消，优先报告写入失败。"""
     task = asyncio.ensure_future(write)
     cancelled = None
     while not task.done():
@@ -35,9 +35,10 @@ async def finish_before_cancel(write: Awaitable[None]) -> None:
             await asyncio.shield(task)
         except asyncio.CancelledError as exc:
             cancelled = exc
-    task.result()
+    result = task.result()
     if cancelled is not None:
         raise cancelled
+    return result
 
 
 def spawn(coro: Coroutine[Any, Any, Any], *, name: str | None = None) -> asyncio.Task[Any]:

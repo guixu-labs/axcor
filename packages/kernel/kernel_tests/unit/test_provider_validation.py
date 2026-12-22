@@ -2631,6 +2631,7 @@ async def test_claude_alias_reuses_provider_validation(tmp_path, monkeypatch, co
 
 async def test_oauth_probe_ignores_worker_override(tmp_path, monkeypatch):
     """Claude CLI 的 OAuth 检查不能发给环境覆盖的 Worker 驱动。"""
+    from workflow_controller.driver.claude import ClaudeCLIDriver
     from workflow_controller.driver.factory import create_driver
 
     rotator = _rotator(tmp_path)
@@ -2640,13 +2641,13 @@ async def test_oauth_probe_ignores_worker_override(tmp_path, monkeypatch):
 
     def record_probe(*args, **kwargs):
         """由真实工厂选出驱动，仅替换外部查询。"""
-        probes.append(create_driver(*args, **kwargs).driver_id)
+        probes.append(type(create_driver(*args, **kwargs)))
         return _ProbeDriver({})
 
     monkeypatch.setattr("workflow_controller.driver.factory.create_driver", record_probe)
     monkeypatch.setenv("WORKFLOW_CONTROLLER_DRIVER", "opencode")
     await rotator.check_auth()
-    assert probes == ["claude_cli"]
+    assert probes == [ClaudeCLIDriver]
 
 
 async def test_bound_provider_probe_uses_session_driver_after_override(

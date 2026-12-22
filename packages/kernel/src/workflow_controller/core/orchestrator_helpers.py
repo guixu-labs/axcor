@@ -48,7 +48,7 @@ from workflow_controller.session.events import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Iterable
+    from collections.abc import Callable, Iterable
 
     from workflow_controller.config.settings import (
         AppConfig,
@@ -83,6 +83,7 @@ class _StagedActivation(NamedTuple):
     original_config: SessionConfig
     original_native_id: str | None
     original_driver_id: str | None
+    driver_id: str
     binding: SubscriptionBinding | None
     driver: Driver
     hooks: DriverHooks
@@ -225,26 +226,21 @@ async def _apply_staged_session_config(
     staged: _StagedActivation,
     *,
     pool: SessionPool,
-    prepare: Callable[[], Awaitable[None]] | None,
     fresh: bool,
 ) -> None:
-    """先保存准备好的身份，再更新会话并执行恢复或重新开始。"""
-    driver_id = staged.config.runtime
-    home = str(staged.binding.home) if staged.binding is not None else None
+    """先保存准备好的身份，再更新会话的配置快照。"""
+    home = staged.config.codex_subscription_home
     if (
         fresh
         or staged.snapshots_changed
-        or session.driver_id != driver_id
+        or session.driver_id != staged.driver_id
         or session.config.codex_subscription_home != home
     ):
-        config = staged.config.model_copy(
-            update={"runtime": session.config.runtime, "codex_subscription_home": home}
-        )
         await pool.save_binding(
             session,
-            driver_id,
+            staged.driver_id,
             None if fresh else session.native_session_id,
-            config=config,
+            config=staged.config,
             fresh=fresh,
         )
     if staged.snapshots_changed:
@@ -252,8 +248,6 @@ async def _apply_staged_session_config(
         session.config.model = staged.config.model
         session.config.reviewer = staged.config.reviewer
     session.config.codex_subscription_home = home
-    if prepare is not None:
-        await prepare()
 
 
 async def _await_loop_task_registration(

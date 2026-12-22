@@ -18,7 +18,7 @@ import asyncio
 import json
 import threading
 from contextlib import asynccontextmanager
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -28,6 +28,7 @@ from workflow_controller.core.orchestrator import Orchestrator
 from workflow_controller.driver.claude import ClaudeSDKDriver
 from workflow_controller.driver.opencode import OpenCodeDriver
 from workflow_controller.session.events import Event, EventType
+from workflow_controller.session.session import Session, SessionState
 
 
 @asynccontextmanager
@@ -93,9 +94,49 @@ def _assert_binding(orch, session, driver_id, native_id):
     assert session.driver_id == config["driver_id"] == driver_id
 
 
+async def test_direct_query_pins_the_validated_driver(monkeypatch, driver_calls):
+    """无编排器时构造失败不留绑定，选择供应商后环境改变也不会串驱动。"""
+    session = Session(config=SessionConfig(name="worker", runtime="claude_code"))
+    monkeypatch.setenv("WORKFLOW_CONTROLLER_DRIVER", "unknown")
+    events = [event async for event in session.query("offline")]
+    assert events[0].event_type == EventType.ERROR
+    assert session.driver_id is None
+
+    async def switch_env(index, model):
+        """模拟供应商变更回调期间环境发生变化。"""
+        monkeypatch.delenv("WORKFLOW_CONTROLLER_DRIVER")
+
+    rotator = Mock()
+    rotator.resolve_available_provider.return_value = 1
+    rotator.get_provider.return_value.model = "model"
+    rotator.resolve_provider_binding.return_value = rotator.provider_settings.return_value = None
+    session.config.provider_index = 0
+    session.set_auth_rotator(rotator)
+    session.set_provider_change_callback(switch_env)
+    monkeypatch.setenv("WORKFLOW_CONTROLLER_DRIVER", "opencode")
+    async for _ in session.query("offline"):
+        pass
+    assert rotator.resolve_available_provider.call_args.kwargs["runtime"] == "opencode"
+    assert session.driver_id == "opencode"
+    session.native_session_id = "ses-old"
+    async for _ in session.query("offline", iteration=2):
+        pass
+    assert driver_calls == [(OpenCodeDriver, None), (OpenCodeDriver, "ses-old")]
+
+
 async def test_resume_after_controller_restart(tmp_path, monkeypatch, driver_calls):
     """重建控制器后把原生 ID 交还 OpenCode，不能发给 Claude。"""
     async with _controller(tmp_path) as first:
+        prepare_session = Session.prepare_execution
+
+        async def check_request(session, driver, binding, config, **kwargs):
+            """校验准备副本保留用户别名，环境再变也不会改变本次选择。"""
+            assert config.runtime == session.config.runtime == "claude_code"
+            assert isinstance(driver, OpenCodeDriver)
+            monkeypatch.setenv("WORKFLOW_CONTROLLER_DRIVER", "claude_sdk")
+            await prepare_session(session, driver, binding, config, **kwargs)
+
+        monkeypatch.setattr(Session, "prepare_execution", check_request)
         session = await _start_worker(first, monkeypatch)
 
     async with _controller(tmp_path) as second:
@@ -108,6 +149,78 @@ async def test_resume_after_controller_restart(tmp_path, monkeypatch, driver_cal
         assert driver_calls == [(OpenCodeDriver, None), (OpenCodeDriver, "ses-old")]
         prepare.assert_awaited_once()
         _assert_binding(second, restored, "opencode", "ses-old")
+
+
+@pytest.mark.parametrize("failure", ["roster", "route", "route_cancel"])
+async def test_native_registration_failure_stops_loop(tmp_path, monkeypatch, driver_calls, failure):
+    """第一轮登记失败时停止，不让第二轮冷启动或产生完成结局。"""
+    async with _controller(tmp_path) as orch:
+        store = orch.event_router.store_session
+        failed = False
+
+        async def fail_first_id(sid, **fields):
+            """只拦截首次携带原生 ID 的写入，允许后续失败终态落库。"""
+            nonlocal failed
+            if fields["native_session_id"] and not failed:
+                failed = True
+                raise OSError("roster unavailable")
+            await store(sid, **fields)
+
+        async def cancel_during_cleanup():
+            """登记失败后，在调用方等待驱动清理期间连续取消两次。"""
+            worker = orch.pool.get_by_name("worker")
+            task = orch._loop_tasks[worker.id]
+            task.cancel()
+            await asyncio.sleep(0)
+            task.cancel()
+
+        with monkeypatch.context() as patch:
+            kill = AsyncMock(
+                side_effect=cancel_during_cleanup if failure == "route_cancel" else None
+            )
+            patch.setattr(OpenCodeDriver, "kill", kill)
+            if failure == "roster":
+                patch.setattr(orch.event_router, "store_session", fail_first_id)
+            else:
+                patch.setattr(
+                    orch.run_store,
+                    "set_session_native_id",
+                    AsyncMock(side_effect=OSError("route unavailable")),
+                )
+            session = await orch.start_session_with_config(
+                SessionConfig(
+                    name="worker",
+                    runtime="opencode",
+                    cwd=str(tmp_path),
+                    initial_prompt="offline",
+                    loop=LoopConfig(
+                        max_iterations=2, evaluator="pass_through", question_detect=False
+                    ),
+                )
+            )
+            assert await orch.wait_session_done(session.id, wait_timeout=5)
+        assert driver_calls == [(OpenCodeDriver, None)]
+        kill.assert_awaited_once()
+        assert session.driver is None
+        row = orch.event_router.get_session_sync(session.id)
+        assert row is not None
+        assert row["state"] == session.state.value == SessionState.FAILED.value
+        assert row["loop_status"] == session.loop_status == "no"
+        assert row["stop_reason"] == session.stop_reason == "error"
+        assert row["result"] == session.result == "fail"
+        assert session.last_error and row["last_error"] == session.last_error
+        events = await orch.event_router.get_events(session.id)
+        outcomes = [e.data for e in events if e.event_type == EventType.SESSION_OUTCOME]
+        assert [(e["kind"], e["last_error"]) for e in outcomes] == [("failed", session.last_error)]
+        assert orch.resolve_cli_session_id("ses-old") is None
+        assert await orch.run_store.find_session_by_native_id("ses-old") is None
+        native_id = None if failure == "roster" else "ses-old"
+        assert row["native_session_id"] == session.native_session_id == native_id
+
+        await orch.resume_session(session.id)
+        assert await orch.wait_session_done(session.id, wait_timeout=5)
+        assert driver_calls == [(OpenCodeDriver, None), (OpenCodeDriver, native_id)]
+        assert await orch.run_store.find_session_by_native_id("ses-old") == session.id
 
 
 @pytest.mark.parametrize(
@@ -320,16 +433,41 @@ async def test_cancelled_registration_finishes_before_reset(tmp_path, monkeypatc
         assert await orch._resolve_hook_session("old") is None
 
 
-async def test_rollback_failure_surfaces_after_cancellation(tmp_path, monkeypatch, driver_calls):
-    """取消后未能恢复旧记录时，调用方必须知道持久化状态已不可靠。"""
+async def test_reviewer_update_waits_for_restart_commit(tmp_path, monkeypatch, driver_calls):
+    """清空路由后并发修改 Reviewer，重载时保留新绑定和用户更新。"""
     async with _controller(tmp_path) as orch:
         session = await _start_worker(orch, monkeypatch)
-        monkeypatch.setattr(orch.pool, "persist", AsyncMock(side_effect=[True, False]))
+        release = orch.affiliation.release_native_session_id
+        cleared, proceed = asyncio.Event(), asyncio.Event()
+
+        async def hold_after_clear(sid, native_id):
+            """在 SQLite 清空路由和内存切换之间暂停。"""
+            await release(sid, native_id)
+            cleared.set()
+            await proceed.wait()
+
+        monkeypatch.setattr(orch.affiliation, "release_native_session_id", hold_after_clear)
         monkeypatch.setattr(
-            orch.affiliation,
-            "release_native_session_id",
-            AsyncMock(side_effect=asyncio.CancelledError),
+            orch, "_ensure_session_reviewer", AsyncMock(side_effect=RuntimeError("reviewer failed"))
         )
-        with pytest.raises(RuntimeError, match="Failed to restore driver binding"):
-            await orch.pool.save_binding(session, "claude_sdk", None, fresh=True)
-        assert session.native_session_id == "ses-old"
+        restart = asyncio.create_task(orch.restart_session(session.id))
+        try:
+            await asyncio.wait_for(cleared.wait(), 5)
+            update = asyncio.create_task(orch.set_session_reviewer_mode(session.id, "manual"))
+            await asyncio.sleep(0)
+            assert session.config.reviewer.mode == "manual"
+        finally:
+            proceed.set()
+        with pytest.raises(RuntimeError, match="reviewer failed"):
+            await asyncio.wait_for(restart, 5)
+        await asyncio.wait_for(update, 5)
+
+        _assert_binding(orch, session, "claude_sdk", None)
+        assert session.config.reviewer.mode == "manual"
+        assert orch.resolve_cli_session_id("ses-old") is None
+        assert await orch.run_store.find_session_by_native_id("ses-old") is None
+        assert orch.pool.discard(session.id)
+        restored = orch.pool.restore_from_store(session.id)
+        assert restored is not None and restored.config.reviewer.mode == "manual"
+        _assert_binding(orch, restored, "claude_sdk", None)
+        assert await orch._resolve_hook_session("ses-old") is None

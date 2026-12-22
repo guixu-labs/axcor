@@ -53,7 +53,7 @@ _EXISTING = {
     ("core/auth_rotator/probing.py", "_compute_provider_fingerprint"): 1,
     ("core/orchestrator.py", "Orchestrator.make_driver_hooks"): 1,
     ("core/orchestrator.py", "Orchestrator._ensure_session_snapshots"): 1,
-    ("session/session.py", "Session._apply_resolved_provider"): 1,
+    ("session/session.py", "Session.query"): 1,
 }
 
 

@@ -114,7 +114,9 @@ class SessionPool:
 
     async def persist(self, session: Session) -> bool:
         """公开回写面：外部调用点（orchestrator 恢复链等）落 sessions 表投影，返回是否写入成功。"""
-        return await self._persist_session(session)
+        # 取锁后再生成整行快照，取消时也要等 SQLite 写完才能换绑。
+        async with session.binding_lock:
+            return await finish_before_cancel(self._persist_session(session))
 
     async def register_native_id(
         self,
@@ -168,7 +170,7 @@ class SessionPool:
     ) -> None:
         """持有会话锁时保存副本，写入与路由清理成功后再更新原会话。"""
         # 取消调用方不会停止 SQLite 写线程。等它写完再恢复旧行，以免迟到的写入覆盖重试。
-        write = asyncio.create_task(self.persist(pending))
+        write = asyncio.create_task(self._persist_session(pending))
         try:
             saved = await asyncio.shield(write)
             if (
@@ -182,7 +184,7 @@ class SessionPool:
 
             async def restore() -> None:
                 """清理路由失败或写入被取消时，先等后台写完再恢复原有身份。"""
-                if await write and not await self.persist(session):
+                if await write and not await self._persist_session(session):
                     raise RuntimeError(f"Failed to restore driver binding for session {session.id}")
 
             await finish_before_cancel(restore())
@@ -226,7 +228,7 @@ class SessionPool:
             except Exception:
                 logger.exception("run 归属铸造失败（session=%s）", session.id)
         if not roster_persisted:
-            await self._persist_session(session)
+            await self.persist(session)
         return session
 
     def get(self, session_id: str) -> Session | None:
@@ -254,25 +256,25 @@ class SessionPool:
         session = self._sessions.get(session_id)
         if session:
             await session.stop()
-            await self._persist_session(session)
+            await self.persist(session)
 
     async def pause(self, session_id: str) -> None:
         session = self._sessions.get(session_id)
         if session:
             await session.pause()
-            await self._persist_session(session)
+            await self.persist(session)
 
     async def play(self, session_id: str) -> None:
         session = self._sessions.get(session_id)
         if session:
             await session.play()
-            await self._persist_session(session)
+            await self.persist(session)
 
     async def resume(self, session_id: str) -> None:
         session = self._sessions.get(session_id)
         if session:
             await session.resume()
-            await self._persist_session(session)
+            await self.persist(session)
 
     async def inject_prompt(self, session_id: str, prompt: str) -> None:
         session = self._sessions.get(session_id)

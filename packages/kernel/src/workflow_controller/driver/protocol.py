@@ -20,7 +20,7 @@ import os
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, ClassVar
+from typing import TYPE_CHECKING
 
 from workflow_controller.driver.provider_env_builder import DEFAULT_PROVIDER_ENV_BUILDER
 
@@ -58,9 +58,6 @@ class SubscriptionBinding:
 
 class Driver(ABC):
     """Abstract driver for running an AI coding agent."""
-
-    #: 会话恢复使用的稳定工厂键。
-    driver_id: ClassVar[str]
 
     #: 反馈评估的默认模型；基类保持运行时中立（空串交各驱动自决），
     #: Claude 驱动覆写为各自默认模型，opencode 走其配置默认。
