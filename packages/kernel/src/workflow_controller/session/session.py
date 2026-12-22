@@ -137,14 +137,14 @@ class Session:
 
         # Set by stop() to distinguish user-initiated stop from auth-switch
         # restart (LoopEngine treats them differently). Defaults to "user_stop".
-        self.last_stop_reason: str = "user_stop"
+        self.last_stop_reason: str | None = "user_stop"
 
         # ── New design fields (redesign.md §1.4) ──
         self.loop_status: str = "yes"
         self.stop_reason: str | None = None
         self.loop_hold: str | None = None
         self.birth_handoff_doc: str | None = None
-        self.result: str = "fail"
+        self.result: str | None = "fail"
 
         # Per-plugin metadata (e.g. agent_traceback's birth_traceback: origin
         # session/checkpoint for fork tracking). Generic dict — plugins own
@@ -445,21 +445,22 @@ class Session:
             await self.pause_event.wait()
             self.state = SessionState.RUNNING
 
-    def reset(self) -> None:
-        self.state = SessionState.IDLE
-        self.pause_requested = False
-        self.pause_event.set()
-        self._stop_requested = False
-        self.driver_id = None
+    def reset(self, *, driver_id: str | None = None) -> None:
+        """重新开始时清除旧执行的进度和结局，保留会话本身的身份。"""
+        self.driver_id = driver_id
         self.native_session_id = None
+        self._resume_next = False
+        self._resume_reprompt = False
+        self.current_iteration = 0
+        self.final_loop_status = None
+        self.last_error = None
         self.retry_scheduled_at = None
         self.retry_count = 0
-        self.loop_status = "yes"
-        self.stop_reason = None
         self.loop_hold = None
         self.pending_stage_review = None
         self.last_worker_text = ""
         self.stages_complete = False
+        self._reset_execution_segment(state=SessionState.IDLE)
 
     # ── loop / orchestrator 的公有访问口（受保护运行态经方法读写）──
 
@@ -527,18 +528,18 @@ class Session:
             raise ValueError("Codex session belongs to a different authentication configuration")
         return binding
 
-    def _reset_execution_segment(self) -> None:
+    def _reset_execution_segment(self, *, state: SessionState = SessionState.RUNNING) -> None:
         """按新执行段重置控制标志与状态：超时预算从零计，不沿用上一段耗时。"""
         self.pause_requested = False
         self.pause_event.set()
         self._stop_requested = False
         self.last_stop_reason = None
-        self.state = SessionState.RUNNING
         self.loop_status = "yes"
         self.stop_reason = None
         self.result = None
         self.active_seconds = 0.0
         self._active_since = None
+        self.state = state
 
     def _create_driver_for_query(self, iteration: int) -> Driver:
         from workflow_controller.driver.factory import create_driver

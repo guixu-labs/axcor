@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Any
 
 from workflow_controller.driver.factory import canonical_driver_id
 from workflow_controller.session.session import Session, SessionState
+from workflow_controller.support.tasks import finish_rollback
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping
@@ -122,12 +123,19 @@ class SessionPool:
         native_session_id: str | None,
         *,
         config: SessionConfig | None = None,
+        fresh: bool = False,
     ) -> None:
-        """保存两项身份后才让调用方看到新绑定，失败时保留原会话。"""
+        """先保存绑定和重新开始时的初始状态，写入与路由清理成功后再更新原会话。"""
         pending = copy(session)
         pending.config = config if config is not None else session.config
-        pending.driver_id = driver_id
-        pending.native_session_id = native_session_id
+        if fresh:
+            # 预览重置后的完整记录，不唤醒原会话或发送状态事件。
+            pending.pause_event = asyncio.Event()
+            pending.set_state_change_hook(None)
+            pending.reset(driver_id=driver_id)
+        else:
+            pending.driver_id = driver_id
+            pending.native_session_id = native_session_id
         # 取消调用方不会停止 SQLite 写线程。等它写完再恢复旧行，以免迟到的写入覆盖重试。
         write = asyncio.create_task(self.persist(pending))
         try:
@@ -135,7 +143,7 @@ class SessionPool:
             if (
                 saved
                 and session.native_session_id
-                and not native_session_id
+                and not pending.native_session_id
                 and self._release_native_route
             ):
                 await self._release_native_route(session.id, session.native_session_id)
@@ -146,16 +154,15 @@ class SessionPool:
                 if await write and not await self.persist(session):
                     raise RuntimeError(f"Failed to restore driver binding for session {session.id}")
 
-            rollback = asyncio.create_task(restore())
-            while not rollback.done():
-                with contextlib.suppress(asyncio.CancelledError):
-                    await asyncio.shield(rollback)
-            rollback.result()
+            await finish_rollback(restore())
             raise
         if not saved:
             raise RuntimeError(f"Failed to persist driver binding for session {session.id}")
-        session.driver_id = driver_id
-        session.native_session_id = native_session_id
+        if fresh:
+            session.reset(driver_id=driver_id)
+        else:
+            session.driver_id = driver_id
+            session.native_session_id = native_session_id
 
     async def create(
         self,

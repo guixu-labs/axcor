@@ -18,6 +18,8 @@ from __future__ import annotations
 
 import asyncio
 
+import pytest
+
 from workflow_controller.config.settings import AppConfig, ReviewerConfig, SessionConfig
 from workflow_controller.core.orchestrator import Orchestrator
 from workflow_controller.core.runs import RunKind
@@ -66,6 +68,32 @@ class TestNativeHookRouting:
         by_sid = {r.session_id: r for r in rows}
         assert by_sid["s1"].native_session_id is None  # 旧持有行被清
         assert by_sid["s2"].native_session_id == "native-x"
+
+    async def test_cancelled_release_keeps_new_holder(self, tmp_path, monkeypatch):
+        """取消后补偿写入时，已交给另一会话的原生 ID 不能被抢回。"""
+        orch = Orchestrator(
+            AppConfig(project_dir=str(tmp_path), reviewer=ReviewerConfig(enabled=False)),
+            default_project_dir=tmp_path,
+        )
+        run = await orch.run_store.create("", "", kind=RunKind.CONTAINER)
+        await orch.affiliation.attach("s1", run.run_id, native_session_id="native-x")
+        replace = orch.run_store.replace_native_route
+
+        async def rebind_after_release(session_id, *, expected, replacement):
+            """在清空原路由和取消补偿之间让新会话取得路由。"""
+            changed = await replace(session_id, expected=expected, replacement=replacement)
+            if replacement is None:
+                assert changed
+                await orch.affiliation.attach("s2", run.run_id, native_session_id="native-x")
+                release.cancel()
+            return changed
+
+        monkeypatch.setattr(orch.run_store, "replace_native_route", rebind_after_release)
+        release = asyncio.create_task(orch._release_native_route("s1", "native-x"))
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(release, 5)
+        assert orch.resolve_cli_session_id("native-x") == "s2"
+        assert await orch.run_store.find_session_by_native_id("native-x") == "s2"
 
     async def test_in_memory_hit_skips_store_lookup(self, tmp_path):
         orch = Orchestrator(

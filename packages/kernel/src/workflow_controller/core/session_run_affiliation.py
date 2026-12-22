@@ -27,11 +27,13 @@ run_sessions 为准。
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from workflow_controller.core.runs import RunKind, RunNotFoundError
+from workflow_controller.support.tasks import finish_rollback
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -138,11 +140,30 @@ class SessionRunAffiliationService:
             run_id=aff.run_id, role=aff.role, context=context
         )
 
-    async def set_native_session_id(self, session_id: str, native_session_id: str | None) -> None:
+    async def set_native_session_id(self, session_id: str, native_session_id: str) -> None:
         """native 会话 id 记账（hook 路由权威源）；无归属静默跳过。"""
         if session_id not in self._cache:
             return
         await self._run_store.set_session_native_id(session_id, native_session_id)
+
+    async def release_native_session_id(self, session_id: str, native_id: str) -> None:
+        """取消时等 SQLite 写线程结束，只恢复这次确实清除的路由。"""
+        release = asyncio.create_task(
+            self._run_store.replace_native_route(session_id, expected=native_id, replacement=None)
+        )
+        try:
+            await asyncio.shield(release)
+        except asyncio.CancelledError:
+
+            async def restore() -> None:
+                """旧 ID 已有新持有人时，保留新绑定。"""
+                if await release:
+                    await self._run_store.replace_native_route(
+                        session_id, expected=None, replacement=native_id
+                    )
+
+            await finish_rollback(restore())
+            raise
 
     async def on_session_created(
         self,

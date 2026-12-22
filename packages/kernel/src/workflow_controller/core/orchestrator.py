@@ -2331,7 +2331,7 @@ class Orchestrator:
     async def _release_native_route(self, session_id: str, native_id: str) -> None:
         """重新开始后清理旧会话的路由，保留已转给其他会话的映射。"""
         if self._affiliation is not None:
-            await self._affiliation.set_native_session_id(session_id, None)
+            await self._affiliation.release_native_session_id(session_id, native_id)
         if self._cli_to_workflow_controller_session.get(native_id) == session_id:
             del self._cli_to_workflow_controller_session[native_id]
 

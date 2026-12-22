@@ -22,6 +22,12 @@
 
 供应商探测和缓存指纹都使用工厂解析后的驱动键。来自配置、环境覆盖或已保存绑定的 `claude_code` 与 `claude_sdk` 共用验证结果，切换到其他驱动则需要独立验证。`ensure_provider_capability()` 收到 `runtime` 时，对 Worker 和 Reviewer 都检查供应商是否匹配。使用独立供应商的 Reviewer 不传入 Worker 的运行时。
 
+### 重新开始时如何保存会话和 Hook 路由
+
+`restart_session()` 完成驱动准备后，先在副本上清除旧原生 ID 和上一轮的停止原因、结果、错误、计时和迭代进度。保存到 `sessions` 的第一条新绑定记录已经是待启动状态。即使 Reviewer 随后启动失败，也能读回一致的驱动和执行状态。普通续跑保留迭代进度。
+
+清理旧 Hook 路由时，只清除 `run_sessions` 中仍指向该原生 ID 的绑定。操作成功后再移除内存映射。若清理期间取消，等待 SQLite 写入结束，恢复本次清除且尚未转给其他会话的路由，再恢复原会话记录。调用方收到取消后可直接重试。
+
 ## 职责与状态
 
 - `Orchestrator.start_session_with_config()`、`play_session()`、`resume_session()`、`continue_session()` 和 `restart_session()` 均经 `_activate_session()` 进入 Session 执行准备。Orchestrator 暂存 Worker/Reviewer 配置，选定供应商绑定后准备受管 hooks。Session 将拟生效的目录、供应商配置、执行环境和 hook 回调交给 `Driver.prepare_execution()`。Driver 成功返回就绪或抛出错误。

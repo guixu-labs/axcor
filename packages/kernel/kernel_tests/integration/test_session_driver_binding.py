@@ -16,12 +16,14 @@
 
 import asyncio
 import json
+import threading
 from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock
 
 import pytest
 
 from workflow_controller.config.settings import AppConfig, LoopConfig, SessionConfig
+from workflow_controller.core.loop import LoopStatus
 from workflow_controller.core.orchestrator import Orchestrator
 from workflow_controller.driver.claude import ClaudeSDKDriver
 from workflow_controller.driver.opencode import OpenCodeDriver
@@ -125,6 +127,7 @@ async def test_failed_restart_preserves_binding_until_retry(
     async with _controller(tmp_path) as orch:
         session = await _start_worker(orch, monkeypatch)
         hooks = session.driver_hooks
+        iteration, result = session.current_iteration, session.result
         store = orch.event_router.store_session
 
         async def interrupt_new_binding(sid, **fields):
@@ -142,7 +145,7 @@ async def test_failed_restart_preserves_binding_until_retry(
                 patch.setattr(ClaudeSDKDriver, "prepare_execution", AsyncMock(side_effect=error))
             elif step == "release_route":
                 patch.setattr(
-                    orch.affiliation, "set_native_session_id", AsyncMock(side_effect=error)
+                    orch.affiliation, "release_native_session_id", AsyncMock(side_effect=error)
                 )
             else:
                 patch.setattr(orch.event_router, "store_session", interrupt_new_binding)
@@ -153,14 +156,90 @@ async def test_failed_restart_preserves_binding_until_retry(
         assert driver_calls == [(OpenCodeDriver, None)]
         assert not orch.has_running_runtime(session.id)
         assert session.driver_hooks is hooks
+        row = orch.event_router.get_session_sync(session.id)
+        assert row is not None
+        assert row["state"] == session.state.value == "stopped"
+        assert row["current_iteration"] == session.current_iteration == iteration
+        assert row["result"] == session.result == result
         _assert_binding(orch, session, "opencode", "ses-old")
         assert orch.resolve_cli_session_id("ses-old") == session.id
+        assert await orch.run_store.find_session_by_native_id("ses-old") == session.id
 
         await orch.restart_session(session.id)
         assert await orch.wait_session_done(session.id, wait_timeout=5)
         assert driver_calls == [(OpenCodeDriver, None), (ClaudeSDKDriver, None)]
         _assert_binding(orch, session, "claude_sdk", "claude-new")
         assert await orch._resolve_hook_session("ses-old") is None
+
+
+async def test_cancel_during_route_write_restores_both_tables(tmp_path, monkeypatch, driver_calls):
+    """阻塞清空路由的 SQLite 写线程，在它提交前取消重新开始。"""
+    async with _controller(tmp_path) as orch:
+        session = await _start_worker(orch, monkeypatch)
+        loop = asyncio.get_running_loop()
+        writing = asyncio.Event()
+        release = threading.Event()
+
+        def hold_route_write():
+            """让事件循环在 UPDATE 开始后、写线程返回前取消任务。"""
+            loop.call_soon_threadsafe(writing.set)
+            assert release.wait(5)
+
+        conn = orch.run_store._connect()
+        conn.create_function("hold_route_write", 0, hold_route_write)
+        conn.execute("""
+            CREATE TEMP TRIGGER pause_route_write AFTER UPDATE OF native_session_id ON run_sessions
+            WHEN OLD.native_session_id = 'ses-old' AND NEW.native_session_id IS NULL
+            BEGIN SELECT hold_route_write(); END
+        """)
+        restart = asyncio.create_task(orch.restart_session(session.id))
+        try:
+            await asyncio.wait_for(writing.wait(), 5)
+            restart.cancel()
+            await asyncio.sleep(0)
+            restart.cancel()  # 回滚等待写线程时的再次取消也不能中断补偿。
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(restart, 5)
+
+        _assert_binding(orch, session, "opencode", "ses-old")
+        assert orch.resolve_cli_session_id("ses-old") == session.id
+        assert await orch.run_store.find_session_by_native_id("ses-old") == session.id
+        await orch.restart_session(session.id)
+        assert await orch.wait_session_done(session.id, wait_timeout=5)
+        _assert_binding(orch, session, "claude_sdk", "claude-new")
+        assert await orch._resolve_hook_session("ses-old") is None
+
+
+async def test_restart_saves_reset_state_before_reviewer(tmp_path, monkeypatch, driver_calls):
+    """在新一轮查询前中断，首份新绑定和内存都应已清除旧终态。"""
+    async with _controller(tmp_path) as orch:
+        session = await _start_worker(orch, monkeypatch)
+        session.result = "success"
+        session.current_iteration = 7
+        session.active_seconds = 30.0
+        session.retry_count = 2
+        session.last_error = "old error"
+        session.final_loop_status = LoopStatus.COMPLETED
+        monkeypatch.setattr(
+            orch, "_ensure_session_reviewer", AsyncMock(side_effect=RuntimeError("reviewer failed"))
+        )
+        with pytest.raises(RuntimeError, match="reviewer failed"):
+            await orch.restart_session(session.id)
+
+        assert driver_calls == [(OpenCodeDriver, None)]
+        _assert_binding(orch, session, "claude_sdk", None)
+        assert await orch._resolve_hook_session("ses-old") is None
+        row = orch.event_router.get_session_sync(session.id)
+        assert row is not None
+        assert row["state"] == session.state.value == "idle"
+        assert row["loop_status"] == session.loop_status == "yes"
+        assert row["current_iteration"] == session.current_iteration == 0
+        assert row["retry_count"] == session.retry_count == 0
+        assert json.loads(row["config_json"])["active_seconds"] == session.active_seconds == 0
+        for field in ("stop_reason", "result", "last_error", "final_loop_status"):
+            assert row[field] is None and getattr(session, field) is None
 
 
 async def test_delayed_start_does_not_replace_new_binding(tmp_path, monkeypatch, driver_calls):

@@ -241,16 +241,17 @@ async def _apply_staged_session_config(
             update={"runtime": session.config.runtime, "codex_subscription_home": home}
         )
         await pool.save_binding(
-            session, driver_id, None if fresh else session.native_session_id, config=config
+            session,
+            driver_id,
+            None if fresh else session.native_session_id,
+            config=config,
+            fresh=fresh,
         )
     if staged.snapshots_changed:
         session.config.provider_index = staged.config.provider_index
         session.config.model = staged.config.model
         session.config.reviewer = staged.config.reviewer
     session.config.codex_subscription_home = home
-    if fresh:
-        session.reset()
-        session.driver_id = driver_id
     if prepare is not None:
         await prepare()
 

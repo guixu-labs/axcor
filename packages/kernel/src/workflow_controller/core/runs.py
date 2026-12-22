@@ -402,7 +402,7 @@ class RunStore:
     def _claim_native_id_locked(
         conn: sqlite3.Connection,
         session_id: str,
-        native_session_id: str | None,
+        native_session_id: str,
     ) -> None:
         """最新绑定唯一持有人（换绑面）：清同 id 旧持有行并绑到本行。
 
@@ -564,9 +564,17 @@ class RunStore:
         """成员标签补记：归属行由激活钩子先落，context 由执行面补写。"""
         await asyncio.to_thread(self._set_session_context_locked, run_id, session_id, context)
 
-    async def set_session_native_id(self, session_id: str, native_session_id: str | None) -> None:
+    async def set_session_native_id(self, session_id: str, native_session_id: str) -> None:
         """native 会话 id 记账（最新绑定唯一持有人：先清同 id 旧持有行）。"""
         await asyncio.to_thread(self._set_session_native_id_locked, session_id, native_session_id)
+
+    async def replace_native_route(
+        self, session_id: str, *, expected: str | None, replacement: str | None
+    ) -> bool:
+        """按原值释放或恢复路由，不覆盖其他会话在此期间取得的绑定。"""
+        return await asyncio.to_thread(
+            self._replace_native_route_locked, session_id, expected, replacement
+        )
 
     async def find_session_by_native_id(self, native_session_id: str) -> str | None:
         """native id → Workflow Controller session（hook 路由的权威源查询）。"""
@@ -1026,7 +1034,7 @@ class RunStore:
                 (context, run_id, session_id),
             )
 
-    def _set_session_native_id_locked(self, session_id: str, native_session_id: str | None) -> None:
+    def _set_session_native_id_locked(self, session_id: str, native_session_id: str) -> None:
         """同步面：native id 记账（最新绑定唯一持有人）。"""
         with self._lock, self._connect() as conn:
             row = conn.execute(
@@ -1036,6 +1044,19 @@ class RunStore:
             if row is None:
                 return
             self._claim_native_id_locked(conn, session_id, native_session_id)
+
+    def _replace_native_route_locked(
+        self, session_id: str, expected: str | None, replacement: str | None
+    ) -> bool:
+        """在同一条 UPDATE 中检查当前绑定和目标 ID 的归属。"""
+        with self._lock, self._connect() as conn:
+            cursor = conn.execute(
+                "UPDATE run_sessions SET native_session_id = ?"
+                " WHERE session_id = ? AND native_session_id IS ?"
+                " AND NOT EXISTS (SELECT 1 FROM run_sessions WHERE native_session_id = ?)",
+                (replacement, session_id, expected, replacement),
+            )
+            return cursor.rowcount == 1
 
     def _find_session_by_native_id_locked(self, native_session_id: str) -> str | None:
         with self._lock, self._connect() as conn:

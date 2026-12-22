@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 from typing import TYPE_CHECKING, Any
 
@@ -24,6 +25,15 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _background_tasks: set[asyncio.Task[Any]] = set()
+
+
+async def finish_rollback(coro: Coroutine[Any, Any, None]) -> None:
+    """等待回滚完成，即使调用方再次收到取消，也不让重试越过后台写入。"""
+    task = asyncio.create_task(coro)
+    while not task.done():
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.shield(task)
+    task.result()
 
 
 def spawn(coro: Coroutine[Any, Any, Any], *, name: str | None = None) -> asyncio.Task[Any]:
