@@ -28,7 +28,7 @@ from aiohttp import web
 from workflow_controller.plugin.sdk import IterationGateResult, Plugin, StopHookResult
 from workflow_controller.plugins.breather.context import ContextTracker
 from workflow_controller.plugins.breather.group_handoff import GroupHandoff
-from workflow_controller.plugins.breather.handoff import HandoffGenerator
+from workflow_controller.plugins.breather.handoff import HandoffGenerator, handoff_runtime
 from workflow_controller.session.events import EventType, outcome_kind_for_reason
 from workflow_controller.session.session import SessionState
 from workflow_controller.support.tasks import spawn
@@ -1203,13 +1203,20 @@ class BreatherPlugin(Plugin):
             )
             return
 
-        # let the runtime write the session row before renaming it
+        # 等待原生记录写入。期间若会话已重新开始，不向新会话写入旧标题。
+        native_id = session.native_session_id
+        driver_id = getattr(session, "bound_driver_id", None)
         await asyncio.sleep(1.0)
+        if (
+            session.native_session_id != native_id
+            or getattr(session, "bound_driver_id", None) != driver_id
+        ):
+            return
 
         runtime = getattr(getattr(session, "config", None), "runtime", None)
         try:
-            driver = self._services.create_driver(runtime)
-            renamed = driver.update_session_title(session.native_session_id, expected_name)
+            driver = self._services.create_driver(runtime, driver_id=driver_id)
+            renamed = driver.update_session_title(native_id, expected_name)
         except Exception:
             logger.warning("update_session_title failed for %s", session.id, exc_info=True)
             return
@@ -1440,10 +1447,7 @@ class BreatherPlugin(Plugin):
             reviewer=(
                 session.config.reviewer.model_copy(deep=True) if session.config.reviewer else None
             ),
-            # 显式继承 worker 的 runtime，与 worker-h2（build_new_session_config）
-            # 对齐。否则 runtime 回落全局 _config_runtime——worker 用 per-session
-            # 覆盖且与全局不同时，handoff agent 会跑在跟 worker 不同的 runtime 上。
-            runtime=session.config.runtime,
+            runtime=handoff_runtime(session),
             cli_wrapper=session.config.cli_wrapper,
             loop=LoopConfig(max_iterations=1, evaluator="always_complete"),
         )
