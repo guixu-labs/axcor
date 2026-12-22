@@ -28,32 +28,51 @@ import sys
 from workflow_controller import driver
 from workflow_controller.driver import Driver, create_driver
 
-def loaded_agents():
-    names = ("claude", "codex", "dsh", "opencode")
-    return {name for name in names if f"workflow_controller.driver.{name}" in sys.modules}
-
+agents = ("claude", "codex", "dsh", "opencode")
 assert set(driver.__all__) <= set(dir(driver))
-assert not loaded_agents(), loaded_agents()
-class_name, agent = sys.argv[1:]
-getattr(driver, class_name)
-assert loaded_agents() == {agent}, loaded_agents()
+assert not any(f"{driver.__name__}.{name}" in sys.modules for name in agents)
+class_name, module = sys.argv[1:]
+if class_name:
+    if class_name == "DshDriver":
+        from workflow_controller.driver import dsh as entry
+    else:
+        entry = driver
+    cls = getattr(entry, class_name)
+    package = sys.modules[f"{driver.__name__}.{module.split('.')[0]}"]
+    assert vars(entry)[class_name] is vars(package)[class_name] is cls
+    assert cls.__module__ == f"{driver.__name__}.{module}"
+else:
+    from workflow_controller.driver import claude, codex, dsh, opencode
+    from workflow_controller.driver.claude.anthropic_http import AnthropicHttpClient
+    from workflow_controller.driver.codex.hooks import run_codex_hook
+    from workflow_controller.driver.opencode.gate import PerQueryGate
+
+    for package in (claude, codex, dsh, opencode):
+        assert set(package.__all__) <= set(dir(package))
+
+loaded = {name for name in sys.modules if name.startswith(driver.__name__ + ".")
+          and name.endswith((".cli", ".sdk"))}
+expected = {f"{driver.__name__}.{module}"} if module else set()
+assert loaded == expected, loaded
 """
 
 
 @pytest.mark.parametrize(
-    ("class_name", "agent"),
+    ("class_name", "module"),
     [
-        ("ClaudeCLIDriver", "claude"),
-        ("ClaudeSDKDriver", "claude"),
-        ("CodexCLIDriver", "codex"),
-        ("OpenCodeDriver", "opencode"),
+        pytest.param("", "", id="helpers-only"),
+        ("ClaudeCLIDriver", "claude.cli"),
+        ("ClaudeSDKDriver", "claude.sdk"),
+        ("CodexCLIDriver", "codex.cli"),
+        ("OpenCodeDriver", "opencode.cli"),
+        ("DshDriver", "dsh.cli"),
     ],
 )
-def test_driver_import_isolation(class_name: str, agent: str) -> None:
-    """每个类在新进程中首次访问，确保只加载对应的 Agent 子包。"""
+def test_driver_import_isolation(class_name: str, module: str) -> None:
+    """在新进程中检查辅助模块不加载执行代码，具体类只加载自身实现。"""
     paths = subprocess_python_paths(Path(__file__).resolve().parent)
     result = subprocess.run(
-        [sys.executable, "-c", _IMPORT_PROBE, class_name, agent],
+        [sys.executable, "-c", _IMPORT_PROBE, class_name, module],
         env={**os.environ, "PYTHONPATH": os.pathsep.join(paths)},
         capture_output=True,
         text=True,
@@ -74,6 +93,7 @@ def test_public_driver_exports_keep_their_identity() -> None:
         claude,
         codex,
         create_driver,
+        dsh,
         factory,
         opencode,
         protocol,
@@ -93,5 +113,7 @@ def test_public_driver_exports_keep_their_identity() -> None:
     assert ClaudeSDKDriver is claude.ClaudeSDKDriver
     assert CodexCLIDriver is codex.CodexCLIDriver
     assert OpenCodeDriver is opencode.OpenCodeDriver
-    with pytest.raises(AttributeError):
-        getattr(driver, "UnknownDriver")
+    for package in (driver, claude, codex, dsh, opencode):
+        with pytest.raises(AttributeError) as exc:
+            getattr(package, "UnknownDriver")
+        assert str(exc.value) == f"module {package.__name__!r} has no attribute 'UnknownDriver'"

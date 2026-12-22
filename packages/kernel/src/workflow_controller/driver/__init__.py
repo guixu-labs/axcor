@@ -26,24 +26,32 @@ if TYPE_CHECKING:
 
 
 def __getattr__(name: str) -> type[Driver]:
-    """按需加载公开的具体驱动类。"""
-    if name in {"ClaudeCLIDriver", "ClaudeSDKDriver"}:
-        from workflow_controller.driver.claude import ClaudeCLIDriver, ClaudeSDKDriver
+    """首次访问具体驱动类时加载并缓存它。"""
+    cls: type[Driver]
+    if name == "ClaudeCLIDriver":
+        from workflow_controller.driver.claude import ClaudeCLIDriver
 
-        return ClaudeCLIDriver if name == "ClaudeCLIDriver" else ClaudeSDKDriver
-    if name == "CodexCLIDriver":
+        cls = ClaudeCLIDriver
+    elif name == "ClaudeSDKDriver":
+        from workflow_controller.driver.claude import ClaudeSDKDriver
+
+        cls = ClaudeSDKDriver
+    elif name == "CodexCLIDriver":
         from workflow_controller.driver.codex import CodexCLIDriver
 
-        return CodexCLIDriver
-    if name == "OpenCodeDriver":
+        cls = CodexCLIDriver
+    elif name == "OpenCodeDriver":
         from workflow_controller.driver.opencode import OpenCodeDriver
 
-        return OpenCodeDriver
-    raise AttributeError(name)
+        cls = OpenCodeDriver
+    else:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    globals()[name] = cls
+    return cls
 
 
 def __dir__() -> list[str]:
-    """列出尚未加载的公开驱动类，供交互式补全使用。"""
+    """列出所有公开名称，不触发驱动加载。"""
     return sorted(set(globals()) | set(__all__))
 
 

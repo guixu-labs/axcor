@@ -697,7 +697,9 @@ Provider 校验通过 `Driver.query_for_worker_probe()` 启动 worker 探测。`
 
 > **CLI workspace 信任预置**：Claude Code headless（`claude -p`）在从未被交互式信任过的 workspace 里会忽略 `.claude/settings.json` 的 `permissions.allow` 条目与项目级 MCP 服务（"this workspace has not been trusted"），导致 allowedTools、hooks（reviewer 的 stop hook 通道）与 MCP 全部失效。worker 目录由用户显式选定，Claude CLI 驱动在 spawn 前把解析后的 cwd 以 `projects[<cwd>].hasTrustDialogAccepted: true` 预写入 `~/.claude.json`（等价于代用户接受一次信任弹窗），settings.json / hooks / MCP 立即生效；仅显式传入 cwd 时预写，cwd 为 None 或空串（auth 探活、feedback 评估等未选定 workspace 的调用）时跳过——若回退守护进程自身 cwd，Claude Code 的信任判定沿父目录继承，等效把该目录整棵子树静默写入用户全局信任配置。provider worker 探测通过 `create_driver(runtime, for_provider_probe=True)` 创建专用驱动实例。工厂仅为 Claude CLI 探测实例关闭信任预写，无论探测使用显式 cwd 还是内部 scratch 临时目录，均跳过该写入。预写策略在驱动构造时确定，Claude CLI 直接继承 `CLIDriverBase.query()`，探测和普通查询共用驱动接口。写入幂等且 best-effort：已有信任标记直接跳过；文件缺失则创建最小结构；JSON 损坏或读写失败只告警、不阻断会话启动；原子替换（同目录临时文件 + `os.replace`，保留原文件 mode）避免半写；并发会话写同一文件的最坏情况是某个标记丢失，由该会话下一轮 query 自愈重写。HOME 取子进程生效环境（env 可覆盖），`CLAUDE_CONFIG_DIR` 存在时配置文件改落该目录；相对的 `CLAUDE_CONFIG_DIR` 按解析后的 workspace cwd 拼接（子进程以该 cwd 运行、按同基准解析相对路径），预写才落在子进程实际读取的位置。该修复仅覆盖 claude_cli runtime，其他 runtime 无此文件语义。
 
-导入 `workflow_controller.driver`、`Driver` 或 `create_driver` 时不会加载具体驱动。`dir(driver)` 仍列出全部公开名称。访问具体驱动类时，包入口才加载对应的 Agent 子包。例如，`from workflow_controller.driver import CodexCLIDriver` 与从 `workflow_controller.driver.codex` 导入得到同一个类。Claude CLI 和 SDK 仍由同一个子包加载。工厂选择规则保持不变。
+Driver 公共入口和四个 Agent 子包都在首次访问驱动类时加载并缓存该类。`dir(driver)` 仍列出全部公开名称。导入 `Driver`、`create_driver` 或任意 Agent 子包不会加载执行实现。Claude CLI 与 SDK 可以分别加载。
+
+例如，`python -m workflow_controller codex-hook Stop` 从 `driver.codex.hooks` 取得转发函数，无需加载 Codex CLI。Reviewer 从 `driver.claude.anthropic_http` 导入 HTTP 客户端也不会加载 Claude CLI 或 SDK。访问 `driver.CodexCLIDriver` 和 `driver.codex.CodexCLIDriver` 得到同一个类。
 
 运行时通过 `driver/factory.py` 的 `create_driver(runtime=...)` 选择（支持 `claude_sdk` 及其别名 `claude_code`、`claude_cli`、`opencode`、`codex_cli` 和 `dsh`）。`WORKFLOW_CONTROLLER_DRIVER` env 可在启动时覆盖。`driver/` 之外的代码不直接 import `claude_agent_sdk` / spawn `claude` / spawn `opencode` / spawn `codex`。
 
@@ -705,7 +707,7 @@ Provider 校验通过 `Driver.query_for_worker_probe()` 启动 worker 探测。`
 
 > **Claude CLI 的 AUQ 可见性**：Claude Code 2.1.259 起，print 模式只有在声明 permission prompt surface 时才把 `AskUserQuestion` 加入工具面。`claude_cli` 在带 PreToolUse hook 的查询上追加 `--permission-prompt-tool stdio`；实际决策仍走项目 `.claude/settings.json` 的 HTTP PreToolUse hook，Axcor 不实现 stdio permission host。该旗标只解决 AUQ 工具可见性，未配置 hook 的评估/探测查询不追加。
 
-> **`query` 的 `hooks: DriverHooks`（`driver/hooks.py`）是 in-process 通道**：SDK/opencode 驱动经它把 tool-use / stop 拦截路由给 reviewer；CLI 驱动（`claude_cli` / `codex_cli`）忽略它（claude_cli 走 HTTP hook server，codex_cli 当前无同步 hook/approval 回调入口，权限由 `--sandbox` 表达：`bypassPermissions` → `danger-full-access`，`acceptEdits` → `workspace-write`，`default` / `read-only` / `plan` → `read-only`；`codex exec` 强制 `approval_policy: never`，审批门禁动作 fail-closed，不依赖 `--approve-for-me`）。两条通道最终都汇入 `orchestrator._decide_pre_tool_use` / `_decide_stop`。`DriverHooks.get_overlays()`（**单一**回调，返回 `{"subagent_hints": {type: [hint,...]}, "instructions": [...]}`）是 prompt overlay 的拉取通道——仅 opencode driver 消费（bake 进 system prompt / `instructions` config），SDK/CLI 拿到空 dict。旧 `get_subagent_hints` / `get_session_instructions` 退化为 deprecated 转发属性（`__post_init__` 双向 shim：构造时只给了 `get_overlays` 则自动转发两个旧的；只给了旧的则合成 `get_overlays`），保旧调用方/测试不改。reviewer 侧的 4 个控制事件拦截器提取到 `core/reviewer.py:ReviewerInterceptor`（priority=0），orchestrator 经 `ReviewerHost` 协议供其读取 live reviewer / mode / loop 状态（`restart_reviewer` / `set_reviewer_mode` 无需重新注册）。
+> **驱动回调**　`DriverHooks` 将会话回调和服务地址交给驱动。Claude SDK 直接调用工具与停止回调，Claude CLI 经 HTTP Hook Server 转发。Codex 由 command hook 转发停止和子代理事件，工具权限仍由沙箱控制。OpenCode 和 Codex 通过 `on_gate_question` 等待提问答复。OpenCode 还会从 `get_overlays()` 读取本次查询的子代理提示和指令。
 
 > **自动回复转人工**：自动模式的会话在轮次结束后遇到尚未回答的问题时，循环引擎临时将该会话的有效回复模式切为手动。收到回复后，下一轮以自动模式处理回复。暂停或中断等待时解除临时切换。会话快照向 Web 提供当前有效模式和等待标记，已保存的模式配置保持原值。
 
@@ -721,13 +723,12 @@ Provider 校验通过 `Driver.query_for_worker_probe()` 启动 worker 探测。`
 
 ```
 Core (Orchestrator)
-        │
-   Driver Layer
-        │
-   ┌────┬────┬────┐
-   ▼    ▼    ▼    ▼
-ClaudeSDKDriver  ClaudeCLIDriver  OpenCodeDriver  CodexCLIDriver
-(in-process SDK) (subprocess CLI) (subprocess CLI) (subprocess CLI)
+└── Driver
+    ├── ClaudeSDKDriver  (in-process SDK)
+    ├── ClaudeCLIDriver  (subprocess CLI)
+    ├── OpenCodeDriver   (subprocess CLI)
+    ├── CodexCLIDriver   (subprocess CLI)
+    └── DshDriver        (subprocess CLI)
 ```
 
 `cli_wrapper` 是 CLI runtime 的可选透明命令前缀，当前只支持 `cpx`；空值表示直接执行原生命令。配置从项目配置进入会话快照，可被启动请求、workflow run 选项和重放覆盖覆盖；handoff 接续会话继承原会话取值。Claude CLI 生成 `cpx claude ...`，OpenCode 生成 `cpx opencode ...`，Codex CLI 生成 `cpx codex ...`。SDK 不接受该配置；Provider 匹配与 driver 事件语义仍按原生 runtime 判定。
@@ -746,7 +747,7 @@ CLI 子进程启动失败时按实际执行的第一个命令报错；配置了 
 
 > **交接检查与未知用量**：breather 在 subagent 全部返回、worker Stop hook（reviewer 之前）与 iteration 边界读取最新读数——`context_usage` 事件优先，`step_finish` 与历史 `result` 兼容读 `usage`；输入占用为 input、cache creation、cache read 三项之和，窗口依次取配置 `context_window`、事件 `modelUsage` 最大有效 `contextWindow`、200000。缺失或非法读数不是零（明确上报的全零输入仍是有效读数）：无有效读数时检查结果为未知（`percentage=null`），自动检查跳过本次判断、手动交接返回 `reason=context_usage_unknown`，不得声称低于阈值；强制交接不依赖用量。有快照即免 fork；无快照才回退探测——按原会话 runtime / cli_wrapper / cwd 起 `--resume` fork 查询，通过 `Session.prepare_model_and_env()` 沿用会话的模型和环境准备规则，以便 fork 使用同一个 provider，限时 15 秒并保证 driver 清理，探测失败或无有效结果同样返回未知。Stop hook 只读已记录快照，不启动探测子进程。
 
-> **opencode 的「问/拦截」窗口**：opencode 无 AskUserQuestion、且事件是 worker 跑完后才到（post-completion，无法中途 deny 工具）。Workflow Controller 经 driver 每次 query 拉起的**进程内 per-query MCP gate**（`driver/opencode/gate.py`，暴露 `workflow_controller_ask` 工具）当触发点——worker 调它即拦截，决策作 tool 返回值回流同 run；经 `DriverHooks.on_gate_question` 汇入与 SDK/CLI 同一套 `_resolve_gate_question`（auto→reviewer / manual→人工队列）。其余控制面（看 / 完成 / 暂停-继续）三 runtime 一致。
+> **OpenCode 与 Codex 的提问工具**。当宿主提供 `DriverHooks.on_gate_question` 时，两个驱动都通过 `driver/runtime_gate.py` 的 `PerQueryGate` 为本轮查询提供 MCP 工具 `workflow_controller_ask`。Worker 调用工具后等待 `_resolve_gate_question` 返回答复。自动模式由 Reviewer 答复，手动模式等待人工输入。`driver/opencode/gate.py` 负责 OpenCode 配置并保留原有导入路径。
 
 > **hook 事件的 native id 路由**：HookServer 收到的是 CLI/SDK 侧的原生 session id，
 > 解析顺序为内存映射 dict → `run_sessions.native_session_id` 列（权威源）→ 池内

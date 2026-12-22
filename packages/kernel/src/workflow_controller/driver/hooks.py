@@ -19,8 +19,8 @@ Each driver runtime exposes tool-use / stop interception differently:
                   lifecycle callbacks come from the transcript poller.
   - claude_sdk  : claude_agent_sdk's in-process Python hook callbacks
                   (ClaudeAgentOptions.hooks).
-  - opencode    : (future) its own mechanism.
-  - codex_cli   : command hook 回流 Stop / Subagent 事件。
+  - opencode    : MCP questions and file-change callbacks.
+  - codex_cli   : MCP questions and command hooks for Stop / Subagent events.
 
 The orchestrator supplies a single ``DriverHooks`` bundle with callbacks keyed
 by the *Workflow Controller* session id. Each driver is responsible for translating its
@@ -47,8 +47,8 @@ HookHandler = Callable[[str, dict[str, Any]], Awaitable[dict[str, Any] | None]]
 SubagentHandler = Callable[[str, dict[str, Any]], Awaitable[None]]
 ToolNotificationHandler = Callable[[str, dict[str, Any]], Awaitable[None]]
 
-# (workflow_controller_session_id, tool_input) -> answer string. opencode gate entry: the
-# worker called the gate MCP tool (AskUserQuestion-equivalent); the orchestrator
+# (workflow_controller_session_id, tool_input) -> answer string.
+# When an OpenCode or Codex worker calls the gate MCP tool, the orchestrator
 # resolves an answer (auto: reviewer; manual: human via the manual queue) and
 # the driver returns it as the tool result. ``tool_input`` is the raw AUQ-shaped
 # dict ``{"questions": [...]}``; the orchestrator parses it. Driver-layer
@@ -102,9 +102,8 @@ class DriverHooks:
     on_subagent_progress: SubagentHandler | None = None
     on_subagent_stop: SubagentHandler | None = None
     subagent_progress_bridge: SubagentProgressBridge | None = None
-    # opencode only (cc has native AskUserQuestion). When set, the opencode
-    # driver starts a per-query in-process MCP gate server (see opencode.gate)
-    # so the worker can call the gate tool; None → no gate (graceful).
+    # OpenCode and Codex start a runtime_gate.PerQueryGate for each query
+    # when this callback is present.
     on_gate_question: GateQuestionHandler | None = None
     # Overlay seam (opencode-only; SDK/CLI get empty). See OverlaysGetter.
     get_overlays: OverlaysGetter | None = None

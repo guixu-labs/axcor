@@ -14,7 +14,7 @@
 
 """CLI 子进程驱动共用底座：统一 query 入口、进程生命周期与 stdout/stderr 泵。
 
-四个运行时驱动（claude_cli / claude_sdk / codex_cli / opencode）的 ``query``
+五个运行时驱动（claude_cli / claude_sdk / codex_cli / opencode / dsh）的 ``query``
 关键字参数面完全一致，签名只在 ``Driver`` 协议与本底类各存一份；子类实现
 ``_query_events(prompt, opts)``，经 ``QueryOptions`` 解包拿到各参数。
 """
