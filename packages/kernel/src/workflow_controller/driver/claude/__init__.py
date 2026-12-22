@@ -12,7 +12,33 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from workflow_controller.driver.claude.cli import ClaudeCLIDriver
-from workflow_controller.driver.claude.sdk import ClaudeSDKDriver
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from workflow_controller.driver.claude.cli import ClaudeCLIDriver
+    from workflow_controller.driver.claude.sdk import ClaudeSDKDriver
+
+
+def __getattr__(name: str) -> type:
+    """首次访问具体驱动类时加载并缓存它。"""
+    cls: type
+    if name == "ClaudeCLIDriver":
+        from workflow_controller.driver.claude.cli import ClaudeCLIDriver
+
+        cls = ClaudeCLIDriver
+    elif name == "ClaudeSDKDriver":
+        from workflow_controller.driver.claude.sdk import ClaudeSDKDriver
+
+        cls = ClaudeSDKDriver
+    else:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    globals()[name] = cls
+    return cls
+
+
+def __dir__() -> list[str]:
+    """列出所有公开名称，不触发驱动加载。"""
+    return sorted(set(globals()) | set(__all__))
+
 
 __all__ = ["ClaudeCLIDriver", "ClaudeSDKDriver"]

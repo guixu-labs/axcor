@@ -33,7 +33,6 @@ from workflow_controller.config.reviewer import resolve_reviewer_thinking
 from workflow_controller.config.settings import AppConfig, SessionConfig, SessionReviewerConfig
 from workflow_controller.core.runs import RunKind, RunNotFoundError
 from workflow_controller.driver.claude.anthropic_http import AnthropicHttpClient
-from workflow_controller.driver.opencode.cli import _resolve_opencode_db_path
 from workflow_controller.session.events import Event, EventType, outcome_kind_for_reason
 from workflow_controller.transcript.sources import (
     claude_config_dirs,
@@ -105,6 +104,13 @@ def _first_user_message_text(entry: dict[str, Any]) -> str:
             b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text"
         )
     return str(content)
+
+
+def _resolve_opencode_db_path() -> Path | None:
+    """仅查询 OpenCode 数据库时才加载 CLI 的路径探测逻辑。"""
+    from workflow_controller.driver.opencode.cli import _resolve_opencode_db_path as resolve
+
+    return resolve()
 
 
 def _get_opencode_session_model(native_session_id: str) -> str | None:
