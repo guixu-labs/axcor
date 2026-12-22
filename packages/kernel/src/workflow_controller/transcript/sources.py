@@ -367,7 +367,7 @@ def resolve_roster_source(
     *,
     scan_user_homes: bool = False,
 ) -> TranscriptSource | None:
-    """按会话记录行定位：config_json 的 runtime/cwd/env_overrides，缺省回落全局。"""
+    """按实际驱动定位原生记录，旧会话沿用请求的 runtime 或全局默认值。"""
     try:
         cfg = json.loads(roster_row.get("config_json") or "{}")
     except (TypeError, ValueError):
@@ -376,7 +376,7 @@ def resolve_roster_source(
         cfg = {}
     return resolve_transcript_source(
         roster_row.get("native_session_id"),
-        runtime=str(cfg.get("runtime") or default_runtime),
+        runtime=str(cfg.get("driver_id") or cfg.get("runtime") or default_runtime),
         cwd=str(cfg.get("cwd") or "."),
         env=cfg.get("env_overrides") or None,
         scan_user_homes=scan_user_homes,

@@ -19,11 +19,25 @@ import logging
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from collections.abc import Coroutine
+    from collections.abc import Awaitable, Coroutine
 
 logger = logging.getLogger(__name__)
 
 _background_tasks: set[asyncio.Task[Any]] = set()
+
+
+async def finish_before_cancel(write: Awaitable[None]) -> None:
+    """等待登记或回滚完成再传递取消，优先报告写入失败。"""
+    task = asyncio.ensure_future(write)
+    cancelled = None
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError as exc:
+            cancelled = exc
+    task.result()
+    if cancelled is not None:
+        raise cancelled
 
 
 def spawn(coro: Coroutine[Any, Any, Any], *, name: str | None = None) -> asyncio.Task[Any]:

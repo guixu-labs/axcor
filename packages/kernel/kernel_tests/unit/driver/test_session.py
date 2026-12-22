@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 
 import pytest
 
@@ -923,3 +924,50 @@ def test_from_cli_message_rate_limit_event_missing_info_returns_empty_dict() -> 
     assert ev.event_type == EventType.RATE_LIMIT
     assert ev.data["limit_signal"]["kind"] == "unknown"
     assert ev.data["raw"] == {}
+
+
+@pytest.mark.parametrize(
+    ("requested", "stored", "native_id", "expected"),
+    [
+        ("claude_cli", "opencode", "ses-native", "opencode"),
+        (None, "claude_cli", "cc-native", "claude_cli"),
+        ("claude_code", None, "sdk-native", "claude_sdk"),
+        ("claude_cli", None, None, "dsh"),
+        (None, "opencode", None, "opencode"),
+    ],
+)
+async def test_restored_driver_selection(monkeypatch, requested, stored, native_id, expected):
+    """恢复已绑定、旧格式及无原生 ID 记录，核对创建驱动实际收到的 ID。"""
+    from workflow_controller.session.manager import SessionPool
+
+    session = Session(config=SessionConfig(name="worker", runtime=requested))
+    session.native_session_id = native_id
+    session.driver_id = stored
+    row = SessionPool._roster_fields(session)
+    if stored is None:
+        config = json.loads(row["config_json"])
+        del config["driver_id"]
+        row["config_json"] = json.dumps(config)
+    monkeypatch.setenv("WORKFLOW_CONTROLLER_DRIVER", "dsh")
+    pool = SessionPool()
+    assert pool._restore_session_from_entry(row)
+    restored = pool.get(session.id)
+    assert restored is not None
+    assert restored.config.runtime == requested
+    assert restored.driver_id == (expected if native_id or stored else None)
+    await restored.resume()
+    driver = restored._create_driver_for_query(1)
+    assert driver.driver_id == expected
+    assert driver._resume == native_id
+
+
+@pytest.mark.parametrize("fresh", [False, True])
+async def test_save_binding_rejects_direct_native_id_replacement(fresh):
+    """禁止跳过旧路由释放，也不能在重新开始时静默丢弃传入的 ID。"""
+    from workflow_controller.session.manager import SessionPool
+
+    session = Session()
+    session.native_session_id = "original"
+    with pytest.raises(ValueError, match="native session ID"):
+        await SessionPool().save_binding(session, "claude_sdk", "other", fresh=fresh)
+    assert session.native_session_id == "original"

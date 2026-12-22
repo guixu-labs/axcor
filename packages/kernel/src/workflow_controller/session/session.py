@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from workflow_controller.config.settings import SessionConfig
+from workflow_controller.driver.factory import canonical_driver_id, resolve_driver_id
 from workflow_controller.session.events import Event, EventType, outcome_kind_for_reason
 
 if TYPE_CHECKING:
@@ -77,7 +78,11 @@ class Session:
         # 终态结局发射器：SO 在激活时安装；未安装（未激活/测试替身）时 no-op
         self._outcome_emitter: Callable[[Session, str], Awaitable[None]] | None = None
         self.config: SessionConfig = config or SessionConfig(name=name, role=role)
+        self.driver_id: str | None = None
         self.native_session_id: str | None = None
+        self.binding_lock = asyncio.Lock()
+        # 重新开始后到首个新 ID 到达前，旧 ID 仍可能随迟到的启动事件返回。
+        self.retired_native_session_id: str | None = None
         self.created_at: datetime = datetime.now(tz=UTC)
         self.last_activity: datetime = datetime.now(tz=UTC)
 
@@ -135,14 +140,14 @@ class Session:
 
         # Set by stop() to distinguish user-initiated stop from auth-switch
         # restart (LoopEngine treats them differently). Defaults to "user_stop".
-        self.last_stop_reason: str = "user_stop"
+        self.last_stop_reason: str | None = "user_stop"
 
         # ── New design fields (redesign.md §1.4) ──
         self.loop_status: str = "yes"
         self.stop_reason: str | None = None
         self.loop_hold: str | None = None
         self.birth_handoff_doc: str | None = None
-        self.result: str = "fail"
+        self.result: str | None = "fail"
 
         # Per-plugin metadata (e.g. agent_traceback's birth_traceback: origin
         # session/checkpoint for fork tracking). Generic dict — plugins own
@@ -213,6 +218,15 @@ class Session:
         return self._driver
 
     @property
+    def bound_driver_id(self) -> str | None:
+        """已绑定的驱动。旧会话和预置的原生 ID 沿用来源运行时。"""
+        if self.driver_id is not None:
+            return self.driver_id
+        if self.native_session_id and self.config.runtime:
+            return canonical_driver_id(self.config.runtime)
+        return None
+
+    @property
     def resume_next(self) -> bool:
         """下次 query 是否续用既有 sdk 会话（--session 恢复上下文）。"""
         return self._resume_next
@@ -264,7 +278,12 @@ class Session:
         self._provider_change_callback = callback
 
     async def prepare_execution(
-        self, driver: Driver, binding: SubscriptionBinding | None, config: SessionConfig
+        self,
+        driver: Driver,
+        binding: SubscriptionBinding | None,
+        config: SessionConfig,
+        *,
+        hooks: DriverHooks | None = None,
     ) -> None:
         """Prepare the same project and effective provider environment used by queries."""
         _, env = self.prepare_model_and_env(driver, config=config)
@@ -272,7 +291,7 @@ class Session:
             Path(config.cwd) if config.cwd else None,
             provider_binding=binding,
             env=env,
-            hooks=self._driver_hooks,
+            hooks=hooks if hooks is not None else self._driver_hooks,
         )
 
     async def query(self, prompt: str, iteration: int = 1) -> AsyncIterator[Event]:
@@ -429,20 +448,22 @@ class Session:
             await self.pause_event.wait()
             self.state = SessionState.RUNNING
 
-    def reset(self) -> None:
-        self.state = SessionState.IDLE
-        self.pause_requested = False
-        self.pause_event.set()
-        self._stop_requested = False
+    def reset(self, *, driver_id: str | None = None) -> None:
+        """重新开始时清除旧执行的进度和结局，保留会话本身的身份。"""
+        self.driver_id = driver_id
         self.native_session_id = None
+        self._resume_next = False
+        self._resume_reprompt = False
+        self.current_iteration = 0
+        self.final_loop_status = None
+        self.last_error = None
         self.retry_scheduled_at = None
         self.retry_count = 0
-        self.loop_status = "yes"
-        self.stop_reason = None
         self.loop_hold = None
         self.pending_stage_review = None
         self.last_worker_text = ""
         self.stages_complete = False
+        self._reset_execution_segment(state=SessionState.IDLE)
 
     # ── loop / orchestrator 的公有访问口（受保护运行态经方法读写）──
 
@@ -510,32 +531,38 @@ class Session:
             raise ValueError("Codex session belongs to a different authentication configuration")
         return binding
 
-    def _reset_execution_segment(self) -> None:
+    def _reset_execution_segment(self, *, state: SessionState = SessionState.RUNNING) -> None:
         """按新执行段重置控制标志与状态：超时预算从零计，不沿用上一段耗时。"""
         self.pause_requested = False
         self.pause_event.set()
         self._stop_requested = False
         self.last_stop_reason = None
-        self.state = SessionState.RUNNING
         self.loop_status = "yes"
         self.stop_reason = None
         self.result = None
         self.active_seconds = 0.0
         self._active_since = None
+        self.state = state
 
     def _create_driver_for_query(self, iteration: int) -> Driver:
         from workflow_controller.driver.factory import create_driver
 
-        # iteration 2+ 默认续同一 claude session（保留上下文，让 loop 多轮无缝 +
+        # iteration 2+ 默认续同一原生会话（保留上下文，让 loop 多轮无缝 +
         # handoff 有累积前提）；iteration 1 冷启动；_resume_next（用户点 Resume）强制续。
         should_resume = self._resume_next or (iteration > 1 and self.native_session_id is not None)
         resume_id = self.native_session_id if should_resume else None
-        return create_driver(
-            getattr(self.config, "runtime", None),
+        driver_id = self.bound_driver_id
+        driver = create_driver(
+            driver_id or self.config.runtime,
+            driver_id=driver_id,
             cli_wrapper=getattr(self.config, "cli_wrapper", ""),
             permission_mode=getattr(self.config, "permission_mode", "bypassPermissions"),
             resume=resume_id,
         )
+        if self.driver_id is None:
+            # 直接调用 Session.query() 时没有编排器预先登记驱动。
+            self.driver_id = getattr(type(driver), "driver_id", None)
+        return driver
 
     async def _process_query_event(self, event: Event, driver_error: str) -> str:
         self.last_activity = datetime.now(tz=UTC)
@@ -567,12 +594,10 @@ class Session:
         """auth_rotator 解析可用 provider 并同步 config（必要时通知回调）。"""
         if self._auth_rotator is None or self.config.provider_index is None:
             return
-        from workflow_controller.driver.factory import resolve_runtime
-
-        runtime = resolve_runtime(getattr(self.config, "runtime", None))
+        runtime = resolve_driver_id(self.config.runtime, driver_id=self.bound_driver_id)
         provider_index = self._auth_rotator.resolve_available_provider(
             self.config.provider_index,
-            runtime=getattr(self.config, "runtime", None),
+            runtime=runtime,
             recorded_home=self.config.codex_subscription_home,
         )
         if provider_index is None:

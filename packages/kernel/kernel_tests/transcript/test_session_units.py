@@ -370,6 +370,8 @@ def test_resolve_roster_source_runtime_matrix(tmp_path: Path, monkeypatch) -> No
     # per-session runtime 缺省回落全局默认
     opencode = resolve_roster_source(row, default_runtime="opencode")
     assert (opencode.kind, opencode.framework) == ("opencode-db", "opencode")
+    bound = {"runtime": "claude_code", "driver_id": "opencode", "cwd": "/w/x"}
+    assert resolve_roster_source(row | {"config_json": json.dumps(bound)}) == opencode
     claude = resolve_roster_source(
         row | {"config_json": json.dumps({"runtime": "claude_code", "cwd": "/w/x"})},
         default_runtime="opencode",

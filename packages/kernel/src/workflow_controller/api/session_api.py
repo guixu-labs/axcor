@@ -33,7 +33,9 @@ from workflow_controller.config.reviewer import resolve_reviewer_thinking
 from workflow_controller.config.settings import AppConfig, SessionConfig, SessionReviewerConfig
 from workflow_controller.core.runs import RunKind, RunNotFoundError
 from workflow_controller.driver.claude.anthropic_http import AnthropicHttpClient
+from workflow_controller.driver.factory import canonical_driver_id, resolve_driver_id
 from workflow_controller.session.events import Event, EventType, outcome_kind_for_reason
+from workflow_controller.session.manager import stored_driver_id
 from workflow_controller.transcript.sources import (
     claude_config_dirs,
     resolve_claude_session_path,
@@ -68,6 +70,16 @@ class ReviewerStartOverrides:
 
 if TYPE_CHECKING:
     from workflow_controller.core.orchestrator import Orchestrator
+    from workflow_controller.session.session import Session
+
+
+def _stored_session_config(row: dict[str, Any]) -> dict[str, Any]:
+    """读取离池会话的配置，按恢复执行时的规则解析驱动绑定。"""
+    config = json.loads(row.get("config_json") or "{}")
+    if not isinstance(config, dict):
+        raise ValueError("Invalid stored session configuration")
+    config["driver_id"] = stored_driver_id(config, row.get("native_session_id"))
+    return config
 
 
 def _path_mtime(path: Path) -> float:
@@ -627,17 +639,18 @@ class SessionAPI:
         return info
 
     def effective_runtime(self, session_id: str) -> str:
-        """Per-session effective runtime：session.config.runtime 为空时继承
-        全局默认（与 orchestrator / create_driver 共用 resolve_runtime 规则，
-        保证 Web 路由与 driver 创建侧的 runtime 判定一致）。
-        """
-        from workflow_controller.driver.factory import resolve_runtime
-
+        """优先使用已绑定的驱动，查询历史会话不改变内存池。"""
         session = self._orch.pool.get(session_id)
         if session is None:
-            return resolve_runtime(self._orch.config.runtime)
-        session_runtime = getattr(getattr(session, "config", None), "runtime", None)
-        return resolve_runtime(session_runtime or self._orch.config.runtime)
+            row = self._orch.event_router.get_session_sync(session_id)
+            try:
+                config = _stored_session_config(row) if row is not None else {}
+            except (TypeError, ValueError):
+                config = {}
+            requested, bound = config.get("runtime"), config.get("driver_id")
+        else:
+            requested, bound = session.config.runtime, session.bound_driver_id
+        return resolve_driver_id(requested or self._orch.config.runtime, driver_id=bound)
 
     def transcript_context(self, session_id: str) -> dict[str, Any] | None:
         """读取内存或持久会话的转录定位字段，不恢复池驻留。"""
@@ -647,14 +660,13 @@ class SessionAPI:
             if row is None:
                 return None
             native_session_id = row["native_session_id"]
-            config = json.loads(row["config_json"] or "{}")
-            if not isinstance(config, dict):
-                raise ValueError("Invalid stored session configuration")
+            config = _stored_session_config(row)
             name = config.get("name") or row["name"]
         else:
             native_session_id = session.native_session_id
             cfg = session.config
             config = {
+                "driver_id": session.bound_driver_id,
                 "runtime": cfg.runtime,
                 "cwd": cfg.cwd,
                 "env_overrides": cfg.env_overrides,
@@ -665,7 +677,7 @@ class SessionAPI:
         return {
             "native_session_id": native_session_id,
             "name": name or session_id,
-            "runtime": config.get("runtime") or "",
+            "runtime": config.get("driver_id") or config.get("runtime") or "",
             "cwd": config.get("cwd") or "",
             "env_overrides": config.get("env_overrides"),
             "cli_wrapper": config.get("cli_wrapper") or "",
@@ -947,7 +959,6 @@ class SessionAPI:
         title, directory, model, parts = _read_opencode_import_rows(db_path, opencode_session_id)
 
         # Create Workflow Controller session
-        provider_index, reviewer = self._default_runtime_snapshot()
         config = SessionConfig(
             name=title,
             role="worker",
@@ -955,10 +966,9 @@ class SessionAPI:
             model=model,
             initial_prompt="",
             runtime="opencode",
-            provider_index=provider_index,
-            reviewer=reviewer,
         )
-        oid = await self._create_import_session(config, opencode_session_id)
+        session = await self._create_import_session(config, opencode_session_id)
+        oid = session.id
 
         # Import events with original timestamps
         event_objs = _opencode_import_events(parts, oid, title, opencode_session_id)
@@ -969,13 +979,7 @@ class SessionAPI:
         # to populate "当前上下文" and "累计用量" cards
         await self._import_opencode_usage(db_path, opencode_session_id, oid, event_objs)
 
-        from datetime import UTC
-        from datetime import datetime as _dt
-
-        now = _dt.now(tz=UTC).isoformat()
-        await self._store_imported_session(
-            oid, title=title, config=config, native_session_id=opencode_session_id, now=now
-        )
+        await self._store_imported_session(session)
 
         logger.info("Imported %s → %s (events=%d)", opencode_session_id[:12], oid, len(event_objs))
         return oid
@@ -1045,7 +1049,6 @@ class SessionAPI:
         title, cwd, model_name = _claude_session_meta(lines)
 
         # Create Workflow Controller session
-        provider_index, reviewer = self._default_runtime_snapshot()
         config = SessionConfig(
             name=title,
             role="worker",
@@ -1053,10 +1056,9 @@ class SessionAPI:
             initial_prompt="",
             runtime="claude_code",
             model=model_name,
-            provider_index=provider_index,
-            reviewer=reviewer,
         )
-        oid = await self._create_import_session(config, claude_session_id)
+        session = await self._create_import_session(config, claude_session_id)
+        oid = session.id
 
         # Build events
         event_objs = _claude_import_events(lines, oid, title)
@@ -1064,14 +1066,7 @@ class SessionAPI:
         if event_objs:
             await self._orch.event_router.store_many(event_objs)
 
-        # Persist session
-        from datetime import UTC
-        from datetime import datetime as _dt
-
-        now = _dt.now(tz=UTC).isoformat()
-        await self._store_imported_session(
-            oid, title=title, config=config, native_session_id=claude_session_id, now=now
-        )
+        await self._store_imported_session(session)
 
         return oid
 
@@ -1259,15 +1254,13 @@ class SessionAPI:
 
     def _default_runtime_snapshot(
         self,
-        runtime: str | None = None,
+        driver_id: str,
     ) -> tuple[int | None, SessionReviewerConfig]:
-        from workflow_controller.driver.factory import resolve_runtime
-
+        """按本次新建或原生导入选定的驱动查询供应商。"""
         rotator = getattr(self._orch, "auth_rotator", None)
-        resolved_runtime = resolve_runtime(runtime or self._orch.config.runtime)
         provider_index = (
-            rotator.get_default_provider_index(resolved_runtime)
-            if rotator is not None and resolved_runtime != "codex_cli"
+            rotator.get_default_provider_index(driver_id)
+            if rotator is not None and driver_id != "codex_cli"
             else None
         )
         reviewer_provider_index = (
@@ -1357,7 +1350,9 @@ class SessionAPI:
         effective_cli_wrapper = src.cli_wrapper if cli_wrapper is None else cli_wrapper
         if effective_cli_wrapper not in ("", "cpx"):
             raise ValueError(f"Unsupported CLI wrapper: {effective_cli_wrapper!r}")
-        default_provider_index, default_reviewer = self._default_runtime_snapshot(effective_runtime)
+        default_provider_index, default_reviewer = self._default_runtime_snapshot(
+            resolve_driver_id(effective_runtime)
+        )
         reviewer_snapshot = self._start_reviewer_snapshot(
             project_dir, src, reviewer, default_reviewer, task_goal
         )
@@ -1381,43 +1376,30 @@ class SessionAPI:
             task_goal=task_goal,
         )
 
-    async def _store_imported_session(
-        self,
-        oid: str,
-        *,
-        title: str,
-        config: Any,
-        native_session_id: str,
-        now: str,
-    ) -> None:
-        """导入会话的会话记录落库（opencode/Claude 两条导入路径共用）。"""
-        import json as _json
+    async def _store_imported_session(self, session: Session) -> None:
+        """让导入与执行共用同一套驱动及原生会话 ID 写入规则。"""
+        from datetime import UTC, datetime
 
-        await self._orch.event_router.store_session(
-            oid,
-            name=title,
-            role="worker",
-            state="idle",
-            loop_status="no",
-            stop_reason="imported",
-            loop_hold=None,
-            config_json=_json.dumps(config.model_dump(), default=str),
-            native_session_id=native_session_id,
-            created_at=now,
-            last_activity=now,
-            current_iteration=0,
-            birth_handoff_doc=None,
-            result="success",
-            last_error=None,
-        )
+        session.created_at = session.last_activity = datetime.now(tz=UTC)
+        session.result = "success"
+        if not await self._orch.pool.persist(session):
+            session.result = "fail"
+            raise RuntimeError("Failed to persist imported session")
 
-    async def _create_import_session(self, config: SessionConfig, native_session_id: str) -> str:
-        """按导入语义创建 session（idle/imported 终态，不接 loop），返回其 id。"""
+    async def _create_import_session(
+        self, config: SessionConfig, native_session_id: str
+    ) -> Session:
+        """按原生来源绑定驱动，忽略为新建会话设置的环境覆盖。"""
+        if not config.runtime:
+            raise ValueError("Missing runtime for imported session")
+        driver_id = canonical_driver_id(config.runtime)
+        config.provider_index, config.reviewer = self._default_runtime_snapshot(driver_id)
         session = await self._orch.pool.create(config)
+        session.driver_id = driver_id
         session.native_session_id = native_session_id
         session.loop_status = "no"
         session.stop_reason = "imported"
-        return session.id
+        return session
 
     async def _import_opencode_usage(
         self,

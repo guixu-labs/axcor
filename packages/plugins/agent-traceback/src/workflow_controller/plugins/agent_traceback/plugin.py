@@ -47,6 +47,7 @@ from workflow_controller.plugins.agent_traceback.snapshot_engine import (
     SnapshotResult,
 )
 from workflow_controller.session.events import Event, EventType
+from workflow_controller.session.manager import stored_driver_id
 
 if TYPE_CHECKING:
     from workflow_controller.plugin.base import PluginConfig
@@ -293,7 +294,7 @@ class AgentTracebackPlugin(Plugin):
             config = session.config
             native_session_id = session.native_session_id or ""
             cwd = config.cwd
-            runtime = config.runtime
+            runtime = session.bound_driver_id or config.runtime
             config_dir = (config.env_overrides or {}).get("CLAUDE_CONFIG_DIR")
         else:
             row = await self._services.load_roster_session(session_id)
@@ -305,7 +306,7 @@ class AgentTracebackPlugin(Plugin):
                 config = {}
             native_session_id = row.get("native_session_id") or ""
             cwd = config.get("cwd") or ""
-            runtime = config.get("runtime")
+            runtime = stored_driver_id(config, native_session_id) or config.get("runtime")
             config_dir = (config.get("env_overrides") or {}).get("CLAUDE_CONFIG_DIR")
         return await asyncio.to_thread(
             detect_replay_runtime,

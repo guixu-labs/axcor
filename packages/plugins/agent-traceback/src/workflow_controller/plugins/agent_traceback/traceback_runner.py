@@ -79,6 +79,7 @@ from workflow_controller.plugins.agent_traceback.snapshot_engine import (
     DEFAULT_SNAPSHOT_TIMEOUT_SECONDS,
     remove_all_remotes,
 )
+from workflow_controller.session.manager import stored_driver_id
 from workflow_controller.transcript.opencode_store import opencode_db_path
 
 logger = logging.getLogger(__name__)
@@ -758,7 +759,7 @@ class TracebackRunner:
         if origin is not None:
             cwd = getattr(origin.config, "cwd", "") or str(self._work_dir)
             native_session_id = origin.native_session_id
-            origin_runtime = getattr(origin.config, "runtime", None)
+            origin_runtime = origin.bound_driver_id or origin.config.runtime
             # deep copy origin config 作为基底（完整继承 loop/system_prompt/stages/criteria/
             # model/permission_mode/allowed_tools/max_turns/max_budget_usd/skills_path/
             # agents_path/extra_dirs/hooks/handoff/continuation_prompt_path 等）
@@ -774,7 +775,10 @@ class TracebackRunner:
                 cfg_dict = {}
             cwd = cfg_dict.get("cwd", "") or str(self._work_dir)
             native_session_id = sess_row.get("native_session_id")
-            origin_runtime = cfg_dict.get("runtime")
+            origin_runtime = stored_driver_id(cfg_dict, native_session_id) or cfg_dict.get(
+                "runtime"
+            )
+            cfg_dict.pop("driver_id", None)
             # 从持久化 config 反序列化 base_config（完整继承 origin 配置）
             try:
                 base_config = SessionConfig(**cfg_dict)

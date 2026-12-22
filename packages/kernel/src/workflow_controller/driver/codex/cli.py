@@ -471,6 +471,7 @@ class _CodexProviderEnvBuilder(ProviderEnvBuilder):
 class CodexCLIDriver(CLIDriverBase):
     """Runs Codex via the `codex exec` CLI (subprocess)."""
 
+    driver_id = "codex_cli"
     provider_env_builder = _CodexProviderEnvBuilder()
     continues_turn_on_stop_block = True
     _supports_subscription_binding = True
