@@ -697,6 +697,12 @@ Provider 校验通过 `Driver.query_for_worker_probe()` 启动 worker 探测。`
 
 > **CLI workspace 信任预置**：Claude Code headless（`claude -p`）在从未被交互式信任过的 workspace 里会忽略 `.claude/settings.json` 的 `permissions.allow` 条目与项目级 MCP 服务（"this workspace has not been trusted"），导致 allowedTools、hooks（reviewer 的 stop hook 通道）与 MCP 全部失效。worker 目录由用户显式选定，Claude CLI 驱动在 spawn 前把解析后的 cwd 以 `projects[<cwd>].hasTrustDialogAccepted: true` 预写入 `~/.claude.json`（等价于代用户接受一次信任弹窗），settings.json / hooks / MCP 立即生效；仅显式传入 cwd 时预写，cwd 为 None 或空串（auth 探活、feedback 评估等未选定 workspace 的调用）时跳过——若回退守护进程自身 cwd，Claude Code 的信任判定沿父目录继承，等效把该目录整棵子树静默写入用户全局信任配置。provider worker 探测通过 `create_driver(runtime, for_provider_probe=True)` 创建专用驱动实例。工厂仅为 Claude CLI 探测实例关闭信任预写，无论探测使用显式 cwd 还是内部 scratch 临时目录，均跳过该写入。预写策略在驱动构造时确定，Claude CLI 直接继承 `CLIDriverBase.query()`，探测和普通查询共用驱动接口。写入幂等且 best-effort：已有信任标记直接跳过；文件缺失则创建最小结构；JSON 损坏或读写失败只告警、不阻断会话启动；原子替换（同目录临时文件 + `os.replace`，保留原文件 mode）避免半写；并发会话写同一文件的最坏情况是某个标记丢失，由该会话下一轮 query 自愈重写。HOME 取子进程生效环境（env 可覆盖），`CLAUDE_CONFIG_DIR` 存在时配置文件改落该目录；相对的 `CLAUDE_CONFIG_DIR` 按解析后的 workspace cwd 拼接（子进程以该 cwd 运行、按同基准解析相对路径），预写才落在子进程实际读取的位置。该修复仅覆盖 claude_cli runtime，其他 runtime 无此文件语义。
 
+导入 `driver`、`Driver` 或 `create_driver` 不加载各 Agent 子包。直接访问 `driver.codex` 等属性时才导入对应子包，首次访问驱动类时再加载并缓存该类。Claude CLI 与 SDK 可以分别加载。`dir(driver)` 列出子包和公开导出，不触发加载。`inspect.getmembers(driver)` 会逐个读取属性，因此会加载列出的驱动类。
+
+例如，`python -m workflow_controller codex-hook Stop` 从 `driver.codex.hooks` 取得转发函数，无需加载 Codex CLI。Reviewer 从 `driver.claude.anthropic_http` 导入 HTTP 客户端也不会加载 Claude CLI 或 SDK。访问 `driver.CodexCLIDriver` 和 `driver.codex.CodexCLIDriver` 得到同一个类。
+
+导入 `SessionAPI` 时不加载 OpenCode CLI。需要查询 OpenCode 数据库时才导入原有的路径解析函数，沿用原有的探测顺序和缓存。
+
 运行时通过 `driver/factory.py` 的 `create_driver(runtime=...)` 选择（支持 `claude_sdk` 及其别名 `claude_code`、`claude_cli`、`opencode`、`codex_cli` 和 `dsh`）。`WORKFLOW_CONTROLLER_DRIVER` env 可在启动时覆盖。`driver/` 之外的代码不直接 import `claude_agent_sdk` / spawn `claude` / spawn `opencode` / spawn `codex`。
 
 > **`resolve_runtime` / `runtime_resolver` 的引用点由架构门禁固定**（`tests/architecture/test_resolve_runtime_call_sites.py`）：生产代码对它们的引用限定在批准清单（工厂、配置查询与回放入口），现有执行层引用按基线只减不增；执行行为请通过 Driver 接口。
