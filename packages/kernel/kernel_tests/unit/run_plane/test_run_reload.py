@@ -287,7 +287,7 @@ async def test_reload_api_rejects_invalid_rollback_operation_id(tmp_path: Path) 
 
 
 async def test_reload_api_strips_rollback_operation_id_whitespace(tmp_path: Path) -> None:
-    """SDK 传入带首尾空白的回执 ID：API 层归一后再转发，与 HTTP 路由口径一致。"""
+    """SDK 传入带首尾空白的回执 ID：API 层归一后再转发，与 HTTP 路由约定一致。"""
     from workflow_controller.api.run_api import RunAPI
 
     harness = ReloadHarness(tmp_path, ReloadFactory())

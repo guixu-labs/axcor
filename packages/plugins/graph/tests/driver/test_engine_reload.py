@@ -173,9 +173,7 @@ def test_reload_accepts_older_receipt_after_sequential_rollbacks(tmp_path: Path)
     _pause(driver)
     program = _translate(tmp_path, "wf-new.yaml", [_bash("b", "echo other")])  # 删除 a
 
-    result = driver.handle_op(
-        "reload_definition", _payload(program, rollback_operation_id="rb-1")
-    )
+    result = driver.handle_op("reload_definition", _payload(program, rollback_operation_id="rb-1"))
 
     assert result["removed_nodes"] == ["a"]
     assert "a" not in driver.dag.all_ids()
@@ -202,11 +200,11 @@ def test_reload_rejected_during_resume_pending(tmp_path: Path) -> None:
 
 
 def test_gen_high_water_survives_driver_snapshot_roundtrip(tmp_path: Path) -> None:
-    """回滚代高水位经驱动快照持久化：删光当前代节点后重建，代次仍不回退。"""
+    """回滚代历史峰值经驱动快照持久化：删光当前代节点后重建，代次仍不回退。"""
     driver = build_driver(tmp_path, [_bash("a", "echo old")])
-    driver.state.reset_rollback("a", 1)  # a: gen 0 -> 1，归档 a#0，高水位推进到 1
+    driver.state.reset_rollback("a", 1)  # a: gen 0 -> 1，归档 a#0，历史峰值推进到 1
     driver.state.apply_reloaded_definition(removed=["a"], added=[], gen=1, subgraphs={})
-    assert driver.state.max_gen() == 1  # 活跃节点清空，只剩高水位记 1
+    assert driver.state.max_gen() == 1  # 活跃节点清空，只剩历史峰值记 1
 
     blob = driver.snapshot()
     assert blob["state"]["gen_high_water"] == 1
