@@ -375,9 +375,9 @@ def _compute_provider_fingerprint(
     driver_id: str | None = None,
 ) -> str:
     """Compute the capability cache fingerprint for a provider lazily reading default_url."""
-    from workflow_controller.driver.factory import resolve_runtime
+    from workflow_controller.driver.factory import resolve_driver_id
 
-    runtime = driver_id or resolve_runtime(provider.runtime, default=default_runtime)
+    runtime = resolve_driver_id(provider.runtime or default_runtime, driver_id=driver_id)
     base_url = provider.base_url or ("" if runtime == "codex_cli" else get_default_url())
     model_catalog_path = provider.model_catalog_path or "" if runtime == "codex_cli" else ""
     parts = [

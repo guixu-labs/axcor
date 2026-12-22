@@ -2603,6 +2603,32 @@ async def test_stale_codex_probe_does_not_write_catalog_to_replacement(tmp_path,
     assert _rotator(tmp_path).get_provider(0).provider_type == AuthProviderType.CHATGPT_SUBSCRIPTION
 
 
+@pytest.mark.parametrize(
+    ("configured", "override"),
+    [("claude_code", None), ("claude_sdk", "claude_code")],
+)
+async def test_claude_alias_reuses_provider_validation(tmp_path, monkeypatch, configured, override):
+    """别名来自配置或环境时，保存、激活和重新校验都复用同一次探测。"""
+    calls = _counting_probe_env(monkeypatch)
+    if override:
+        monkeypatch.setenv("WORKFLOW_CONTROLLER_DRIVER", override)
+    else:
+        monkeypatch.delenv("WORKFLOW_CONTROLLER_DRIVER", raising=False)
+    rotator = _rotator(tmp_path)
+    await rotator.set_keys_validated([{"key": "sk", "model": "m", "runtime": configured}])
+    saved = await rotator.validate_provider(0)
+    await rotator.ensure_provider_capability(0, "worker", runtime="claude_sdk")
+    await rotator.ensure_provider_capability(0, "reviewer", runtime="claude_code")
+    bound = await rotator.validate_provider(0, driver_id="claude_sdk")
+    checked = await rotator.validate_provider(0)
+    assert calls == {"worker": 1, "reviewer": 4}
+    assert saved["fingerprint"] == bound["fingerprint"] == checked["fingerprint"]
+    assert checked["worker"]["capability"] == "worker/claude_sdk"
+    assert rotator.get_provider(0).runtime == configured
+    with pytest.raises(ValueError, match="is bound to"):
+        await rotator.ensure_provider_capability(0, "reviewer", runtime="opencode")
+
+
 async def test_bound_provider_probe_uses_session_driver_after_override(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

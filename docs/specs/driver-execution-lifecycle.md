@@ -20,6 +20,8 @@
 4. `SessionAPI.effective_runtime()` 优先读取内存或持久化的绑定。读取历史、导出或查询已移出内存的会话不会启动执行。恢复时仍逐次检查权限与已记录的认证目录。
 5. Breather 更新已有会话标题时，用绑定的驱动操作原生 ID。普通交接、整组交接和接续 Worker 都是新会话，继承父会话的实际运行时和供应商索引，不复用父会话的原生 ID。尚未绑定的父会话沿用配置中的运行时。
 
+供应商探测和缓存指纹都使用工厂解析后的驱动键。来自配置、环境覆盖或已保存绑定的 `claude_code` 与 `claude_sdk` 共用验证结果，切换到其他驱动则需要独立验证。`ensure_provider_capability()` 收到 `runtime` 时，对 Worker 和 Reviewer 都检查供应商是否匹配。使用独立供应商的 Reviewer 不传入 Worker 的运行时。
+
 ## 职责与状态
 
 - `Orchestrator.start_session_with_config()`、`play_session()`、`resume_session()`、`continue_session()` 和 `restart_session()` 均经 `_activate_session()` 进入 Session 执行准备。Orchestrator 暂存 Worker/Reviewer 配置，选定供应商绑定后准备受管 hooks。Session 将拟生效的目录、供应商配置、执行环境和 hook 回调交给 `Driver.prepare_execution()`。Driver 成功返回就绪或抛出错误。

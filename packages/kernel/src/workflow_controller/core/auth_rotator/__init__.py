@@ -86,7 +86,7 @@ from workflow_controller.core.auth_rotator.probing import (
     _validation_cache_fresh,
     _validation_payload,
 )
-from workflow_controller.driver.factory import canonical_driver_id
+from workflow_controller.driver.factory import canonical_driver_id, resolve_driver_id
 from workflow_controller.driver.protocol import SubscriptionBinding
 from workflow_controller.driver.provider_env_builder import (
     ProviderSettings,
@@ -649,10 +649,8 @@ class AuthRotator:
         provider_type: str | None = None,
     ) -> dict[str, Any]:
         """Validate the two execution paths used by workers and reviewers."""
-        from workflow_controller.driver.factory import resolve_runtime
-
         # 仅新候选按环境选择驱动。恢复会话时的驱动已选定，协议探测、缓存和实际请求都沿用它。
-        effective_runtime = driver_id or resolve_runtime(runtime, default=self._runtime)
+        effective_runtime = resolve_driver_id(runtime or self._runtime, driver_id=driver_id)
         provider = _candidate_provider(
             key,
             model,
@@ -753,13 +751,13 @@ class AuthRotator:
         cwd: str | None = None,
         provider_binding: SubscriptionBinding | None = None,
     ) -> None:
+        """校验供应商能力。传入 runtime 时，Worker 和 Reviewer 均须匹配该驱动。"""
         provider = self.get_provider(provider_index)
         if (
             capability != "worker"
             and provider.provider_type == AuthProviderType.CHATGPT_SUBSCRIPTION
         ):
             raise ValueError("chatgpt_subscription supports Codex workers only")
-        # Worker 的 runtime 已在激活时选定，后续缓存与探测都须使用同一驱动。
         driver_id = canonical_driver_id(runtime) if runtime else None
         if driver_id and canonical_driver_id(provider.runtime or self._runtime) != driver_id:
             raise ValueError(
@@ -1245,15 +1243,12 @@ class AuthRotator:
     def _build_api_env(
         self, out: dict[str, str], provider: AuthProvider, *, driver_id: str | None = None
     ) -> dict[str, str]:
-        from workflow_controller.driver.factory import (
-            get_provider_env_builder,
-            resolve_runtime,
-        )
+        from workflow_controller.driver.factory import get_provider_env_builder
 
         settings = self._snapshot_provider_settings(provider)
         if not settings.key and not settings.is_subscription:
             return out
-        runtime = driver_id or resolve_runtime(provider.runtime, default=self._runtime)
+        runtime = resolve_driver_id(provider.runtime or self._runtime, driver_id=driver_id)
         return get_provider_env_builder(runtime).apply_provider_settings(out, settings)
 
     def _persist_provider_catalog_path(
