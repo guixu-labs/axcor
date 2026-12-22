@@ -223,6 +223,39 @@ async def test_native_registration_failure_stops_loop(tmp_path, monkeypatch, dri
         assert await orch.run_store.find_session_by_native_id("ses-old") == session.id
 
 
+async def test_registration_failure_waits_for_driver_cleanup(tmp_path, monkeypatch):
+    """等待驱动流异步收尾，清理报错也不能覆盖登记错误或再发结局。"""
+    async with _controller(tmp_path) as orch:
+        session = await orch.pool.create(
+            SessionConfig(name="worker", runtime="opencode", cwd=str(tmp_path))
+        )
+        closed = asyncio.Event()
+
+        async def stream():
+            """在首个事件被拒绝后模拟异步清理失败。"""
+            try:
+                yield Event.create(
+                    session.id, 1, EventType.ITERATION_START, {"session_id": "native"}
+                )
+            finally:
+                await asyncio.sleep(0)
+                closed.set()
+                raise OSError("cleanup failed")
+
+        monkeypatch.setattr(OpenCodeDriver, "query", Mock(return_value=stream()))
+        monkeypatch.setattr(
+            orch.run_store, "set_session_native_id", AsyncMock(side_effect=OSError("route failed"))
+        )
+        await orch.play_session(session.id)
+        assert await orch.wait_session_done(session.id, wait_timeout=5)
+        assert closed.is_set() and session.driver is None
+        assert session.last_error and "route failed" in session.last_error
+        events = await orch.event_router.get_events(session.id)
+        assert [e.data["kind"] for e in events if e.event_type == EventType.SESSION_OUTCOME] == [
+            "failed"
+        ]
+
+
 @pytest.mark.parametrize(
     ("step", "error"),
     [

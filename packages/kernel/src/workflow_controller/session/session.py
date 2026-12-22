@@ -29,6 +29,7 @@ from uuid import uuid4
 from workflow_controller.config.settings import SessionConfig
 from workflow_controller.driver.factory import canonical_driver_id, resolve_driver_id
 from workflow_controller.session.events import Event, EventType, outcome_kind_for_reason
+from workflow_controller.support.tasks import finish_before_cancel, spawn
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Coroutine
@@ -39,6 +40,15 @@ if TYPE_CHECKING:
     from workflow_controller.driver.protocol import Driver, SubscriptionBinding
 
 logger = logging.getLogger(__name__)
+
+_DRIVER_CLOSE_TIMEOUT_S = 2.0
+
+
+async def _close_driver_stream(stream: AsyncIterator[Event]) -> None:
+    """普通异步迭代器可以不提供 aclose。"""
+    close = getattr(stream, "aclose", None)
+    if close is not None:
+        await close()
 
 
 class SessionState(Enum):
@@ -300,6 +310,7 @@ class Session:
         self.state = SessionState.RUNNING
         self.last_activity = datetime.now(tz=UTC)
         self.current_prompt = prompt
+        stream = None
 
         try:
             driver_id = resolve_driver_id(self.config.runtime, driver_id=self.bound_driver_id)
@@ -311,7 +322,7 @@ class Session:
             self._resume_next = False
             self._driver = driver
             driver_error = ""
-            async for event in driver.query(
+            stream = driver.query(
                 prompt,
                 iteration=iteration,
                 session_id=self.id,
@@ -324,9 +335,23 @@ class Session:
                 system_prompt=self.config.system_prompt,
                 agent_name=getattr(self.config, "agent_name", "") or "",
                 **({"provider_binding": binding} if binding is not None else {}),
-            ):
+            )
+            async for event in stream:
                 driver_error = await self._process_query_event(event, driver_error)
                 yield event
+        except GeneratorExit:
+            # 外层在 yield 处关闭查询。由 spawn 记录清理异常，避免覆盖原错误或取消。
+            if stream is not None:
+                cleanup = spawn(_close_driver_stream(stream), name=f"close-driver-{self.id}")
+                try:
+                    await finish_before_cancel(
+                        asyncio.wait({cleanup}, timeout=_DRIVER_CLOSE_TIMEOUT_S)
+                    )
+                finally:
+                    if not cleanup.done():
+                        cleanup.cancel()
+                        logger.warning("Driver stream cleanup timed out for session %s", self.id)
+            raise
         except Exception as e:
             async for error_event in self._emit_query_error(e, iteration):
                 yield error_event

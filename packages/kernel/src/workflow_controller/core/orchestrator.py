@@ -1211,7 +1211,7 @@ class Orchestrator:
         self._plugin_registry.load(self, self._hook_server)
         try:
             await self._hook_server.start()
-            self._refresh_runtime_hooks(self.config.runtime, Path(self.config.project_dir))
+            self._refresh_runtime_hooks(None, Path(self.config.project_dir))
         except (Exception, asyncio.CancelledError) as exc:
             hook_server = self._hook_server
             host = hook_server.host
@@ -1241,13 +1241,15 @@ class Orchestrator:
         self._plugin_registry.unload_all()
         await self.bus.stop()
 
-    def _refresh_runtime_hooks(
-        self, runtime: str | None, project_dir: Path, *, driver_id: str | None = None
-    ) -> Driver:
-        """让具体 driver 准备自己的本地 hook 配置。"""
+    def _refresh_runtime_hooks(self, driver_id: str | None, project_dir: Path) -> Driver:
+        """启动时按全局配置和环境选择，激活会话时沿用已经校验的驱动。"""
         from workflow_controller.driver.factory import create_driver
 
-        driver = create_driver(runtime or self.config.runtime, driver_id=driver_id)
+        driver = (
+            create_driver(self.config.runtime)
+            if driver_id is None
+            else create_driver(driver_id=driver_id)
+        )
         driver.refresh_hooks(
             project_dir,
             hook_server_active=self.hook_server_active,
@@ -1386,7 +1388,7 @@ class Orchestrator:
             config, original_native_id, driver_id=driver_id, fresh=fresh
         )
         config.codex_subscription_home = str(binding.home) if binding is not None else None
-        driver = self._refresh_runtime_hooks(config.runtime, Path(config.cwd), driver_id=driver_id)
+        driver = self._refresh_runtime_hooks(driver_id, Path(config.cwd))
         return _StagedActivation(
             config=config,
             original_config=original_config,
