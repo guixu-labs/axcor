@@ -79,6 +79,7 @@ class ClaudeCLIExitError(RuntimeError):
 class ClaudeCLIDriver(CLIDriverBase):
     """Runs Claude via the `claude` CLI binary (subprocess)."""
 
+    driver_id = "claude_cli"
     evaluation_default_model = "claude-sonnet-4-6"
     continues_turn_on_stop_block = True
 

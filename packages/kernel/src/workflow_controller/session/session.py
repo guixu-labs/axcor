@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from workflow_controller.config.settings import SessionConfig
+from workflow_controller.driver.factory import canonical_driver_id, resolve_driver_id
 from workflow_controller.session.events import Event, EventType, outcome_kind_for_reason
 
 if TYPE_CHECKING:
@@ -77,6 +78,7 @@ class Session:
         # 终态结局发射器：SO 在激活时安装；未安装（未激活/测试替身）时 no-op
         self._outcome_emitter: Callable[[Session, str], Awaitable[None]] | None = None
         self.config: SessionConfig = config or SessionConfig(name=name, role=role)
+        self.driver_id: str | None = None
         self.native_session_id: str | None = None
         self.created_at: datetime = datetime.now(tz=UTC)
         self.last_activity: datetime = datetime.now(tz=UTC)
@@ -213,6 +215,15 @@ class Session:
         return self._driver
 
     @property
+    def bound_driver_id(self) -> str | None:
+        """已绑定的驱动。旧会话和预置的原生 ID 沿用来源运行时。"""
+        if self.driver_id is not None:
+            return self.driver_id
+        if self.native_session_id and self.config.runtime:
+            return canonical_driver_id(self.config.runtime)
+        return None
+
+    @property
     def resume_next(self) -> bool:
         """下次 query 是否续用既有 sdk 会话（--session 恢复上下文）。"""
         return self._resume_next
@@ -264,7 +275,12 @@ class Session:
         self._provider_change_callback = callback
 
     async def prepare_execution(
-        self, driver: Driver, binding: SubscriptionBinding | None, config: SessionConfig
+        self,
+        driver: Driver,
+        binding: SubscriptionBinding | None,
+        config: SessionConfig,
+        *,
+        hooks: DriverHooks | None = None,
     ) -> None:
         """Prepare the same project and effective provider environment used by queries."""
         _, env = self.prepare_model_and_env(driver, config=config)
@@ -272,7 +288,7 @@ class Session:
             Path(config.cwd) if config.cwd else None,
             provider_binding=binding,
             env=env,
-            hooks=self._driver_hooks,
+            hooks=hooks if hooks is not None else self._driver_hooks,
         )
 
     async def query(self, prompt: str, iteration: int = 1) -> AsyncIterator[Event]:
@@ -434,6 +450,7 @@ class Session:
         self.pause_requested = False
         self.pause_event.set()
         self._stop_requested = False
+        self.driver_id = None
         self.native_session_id = None
         self.retry_scheduled_at = None
         self.retry_count = 0
@@ -526,16 +543,22 @@ class Session:
     def _create_driver_for_query(self, iteration: int) -> Driver:
         from workflow_controller.driver.factory import create_driver
 
-        # iteration 2+ 默认续同一 claude session（保留上下文，让 loop 多轮无缝 +
+        # iteration 2+ 默认续同一原生会话（保留上下文，让 loop 多轮无缝 +
         # handoff 有累积前提）；iteration 1 冷启动；_resume_next（用户点 Resume）强制续。
         should_resume = self._resume_next or (iteration > 1 and self.native_session_id is not None)
         resume_id = self.native_session_id if should_resume else None
-        return create_driver(
-            getattr(self.config, "runtime", None),
+        driver_id = self.bound_driver_id
+        driver = create_driver(
+            driver_id or self.config.runtime,
+            driver_id=driver_id,
             cli_wrapper=getattr(self.config, "cli_wrapper", ""),
             permission_mode=getattr(self.config, "permission_mode", "bypassPermissions"),
             resume=resume_id,
         )
+        if self.driver_id is None:
+            # 直接调用 Session.query() 时没有编排器预先登记驱动。
+            self.driver_id = getattr(type(driver), "driver_id", None)
+        return driver
 
     async def _process_query_event(self, event: Event, driver_error: str) -> str:
         self.last_activity = datetime.now(tz=UTC)
@@ -567,12 +590,10 @@ class Session:
         """auth_rotator 解析可用 provider 并同步 config（必要时通知回调）。"""
         if self._auth_rotator is None or self.config.provider_index is None:
             return
-        from workflow_controller.driver.factory import resolve_runtime
-
-        runtime = resolve_runtime(getattr(self.config, "runtime", None))
+        runtime = resolve_driver_id(self.config.runtime, driver_id=self.bound_driver_id)
         provider_index = self._auth_rotator.resolve_available_provider(
             self.config.provider_index,
-            runtime=getattr(self.config, "runtime", None),
+            runtime=runtime,
             recorded_home=self.config.codex_subscription_home,
         )
         if provider_index is None:

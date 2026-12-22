@@ -758,7 +758,7 @@ class TracebackRunner:
         if origin is not None:
             cwd = getattr(origin.config, "cwd", "") or str(self._work_dir)
             native_session_id = origin.native_session_id
-            origin_runtime = getattr(origin.config, "runtime", None)
+            origin_runtime = getattr(origin, "driver_id", None) or origin.config.runtime
             # deep copy origin config 作为基底（完整继承 loop/system_prompt/stages/criteria/
             # model/permission_mode/allowed_tools/max_turns/max_budget_usd/skills_path/
             # agents_path/extra_dirs/hooks/handoff/continuation_prompt_path 等）
@@ -774,7 +774,7 @@ class TracebackRunner:
                 cfg_dict = {}
             cwd = cfg_dict.get("cwd", "") or str(self._work_dir)
             native_session_id = sess_row.get("native_session_id")
-            origin_runtime = cfg_dict.get("runtime")
+            origin_runtime = cfg_dict.pop("driver_id", None) or cfg_dict.get("runtime")
             # 从持久化 config 反序列化 base_config（完整继承 origin 配置）
             try:
                 base_config = SessionConfig(**cfg_dict)

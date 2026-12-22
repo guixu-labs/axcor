@@ -293,7 +293,7 @@ class AgentTracebackPlugin(Plugin):
             config = session.config
             native_session_id = session.native_session_id or ""
             cwd = config.cwd
-            runtime = config.runtime
+            runtime = getattr(session, "driver_id", None) or config.runtime
             config_dir = (config.env_overrides or {}).get("CLAUDE_CONFIG_DIR")
         else:
             row = await self._services.load_roster_session(session_id)
@@ -305,7 +305,7 @@ class AgentTracebackPlugin(Plugin):
                 config = {}
             native_session_id = row.get("native_session_id") or ""
             cwd = config.get("cwd") or ""
-            runtime = config.get("runtime")
+            runtime = config.get("driver_id") or config.get("runtime")
             config_dir = (config.get("env_overrides") or {}).get("CLAUDE_CONFIG_DIR")
         return await asyncio.to_thread(
             detect_replay_runtime,

@@ -138,7 +138,7 @@ class SessionRunAffiliationService:
             run_id=aff.run_id, role=aff.role, context=context
         )
 
-    async def set_native_session_id(self, session_id: str, native_session_id: str) -> None:
+    async def set_native_session_id(self, session_id: str, native_session_id: str | None) -> None:
         """native 会话 id 记账（hook 路由权威源）；无归属静默跳过。"""
         if session_id not in self._cache:
             return

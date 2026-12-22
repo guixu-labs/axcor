@@ -402,7 +402,7 @@ class RunStore:
     def _claim_native_id_locked(
         conn: sqlite3.Connection,
         session_id: str,
-        native_session_id: str,
+        native_session_id: str | None,
     ) -> None:
         """最新绑定唯一持有人（换绑面）：清同 id 旧持有行并绑到本行。
 
@@ -564,7 +564,7 @@ class RunStore:
         """成员标签补记：归属行由激活钩子先落，context 由执行面补写。"""
         await asyncio.to_thread(self._set_session_context_locked, run_id, session_id, context)
 
-    async def set_session_native_id(self, session_id: str, native_session_id: str) -> None:
+    async def set_session_native_id(self, session_id: str, native_session_id: str | None) -> None:
         """native 会话 id 记账（最新绑定唯一持有人：先清同 id 旧持有行）。"""
         await asyncio.to_thread(self._set_session_native_id_locked, session_id, native_session_id)
 
@@ -1026,7 +1026,7 @@ class RunStore:
                 (context, run_id, session_id),
             )
 
-    def _set_session_native_id_locked(self, session_id: str, native_session_id: str) -> None:
+    def _set_session_native_id_locked(self, session_id: str, native_session_id: str | None) -> None:
         """同步面：native id 记账（最新绑定唯一持有人）。"""
         with self._lock, self._connect() as conn:
             row = conn.execute(

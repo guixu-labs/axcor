@@ -533,6 +533,21 @@ async def _prepare_nested_replay(orch, fork1, fork1_cwd: Path, f1_sid: str) -> C
 
 
 class TestTracebackRunner:
+    async def test_replay_uses_bound_source_driver(self, orch, tmp_path):
+        """内存和历史记录中的回放来源都使用原生会话对应的驱动。"""
+        origin = await _origin_session(orch, tmp_path)
+        origin.config.runtime = "claude_cli"
+        origin.driver_id = "opencode"
+        assert await orch.pool.persist(origin)
+        plugin = _get_plugin(orch)
+        runner = TracebackRunner(plugin)
+        for discard in (False, True):
+            if discard:
+                assert orch.pool.discard(origin.id)
+            assert await plugin.replay_runtime(origin.id) == "opencode"
+            context = await runner._resolve_origin_context(origin.id)
+            assert context is not None and context[3] == "opencode"
+
     async def test_run_seeds_and_resumes(self, orch, tmp_path, monkeypatch):
         # The orchestrator's _activate_session is mocked, so no real opencode is
         # spawned — this tests the seed+resume wiring end to end.

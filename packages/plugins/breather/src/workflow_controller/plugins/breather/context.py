@@ -140,7 +140,7 @@ class ContextTracker:
         window_hint: int | None = None
         # 订阅或 codex 运行时一律走 Codex 兼容探测入口（read-only sandbox，
         # 不带 max_turns，Codex 可正常收尾）；其余运行时保留原 max_turns=1 探测。
-        if binding is not None or config.runtime == "codex_cli":
+        if binding is not None or self.session.bound_driver_id == "codex_cli":
             events = driver.query_for_worker_probe(
                 "hi", model=model, cwd=config.cwd, env=driver_env, provider_binding=binding
             )
@@ -173,6 +173,7 @@ class ContextTracker:
             binding = self.session.resolve_query_binding()
             driver = self.driver_factory(
                 config.runtime,
+                driver_id=self.session.bound_driver_id,
                 permission_mode="bypassPermissions",
                 cli_wrapper=config.cli_wrapper,
                 resume=self.session.native_session_id,

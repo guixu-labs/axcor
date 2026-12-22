@@ -186,7 +186,11 @@ def _monitor_targets(
     agents = dict(plugin.services.in_flight_subagents(session_id))
     if not agents:
         return None
-    runtime = session.config.runtime or plugin.services.default_runtime()
+    runtime = (
+        getattr(session, "driver_id", None)
+        or session.config.runtime
+        or plugin.services.default_runtime()
+    )
     if runtime not in {"opencode", "claude_sdk", "claude_cli", "claude_code"}:
         return None
     env = {**os.environ, **session.config.env_overrides}

@@ -10,6 +10,15 @@
 | `Driver.query(...)` | 每轮执行前只读检查当前必需条件。条件缺失、禁用或失效时发出查询错误，本轮不得启动执行。 |
 | `Driver.prepare_and_query(...)` | 直接调用且允许首次准备时使用。参数名称、类型和默认值与 `query()` 一致。首次执行复用同一准备逻辑，再进入与 `query()` 相同的检查、执行和清理路径。此 Driver 对同一执行上下文的后续调用只复查。 |
 
+## 会话恢复时的驱动选择
+
+会话请求的 `runtime` 和实际执行的 `driver_id` 分开保存。例如，请求 `claude_code` 时若 `WORKFLOW_CONTROLLER_DRIVER=opencode`，首次执行会产生 OpenCode 原生会话。进程重启后即使移除环境变量，`resume_session()` 也必须把这个原生 ID 交还 OpenCode。
+
+1. 新会话或显式重新开始时，工厂按环境、请求和默认配置选择驱动。已有绑定时 `create_driver(driver_id=...)` 直接使用该键。`claude_code` 是 `claude_sdk` 的别名。供应商检查、Hook、执行准备和逐轮查询共用同一选择。
+2. `Orchestrator._activate_session()` 在准备副本上校验。准备失败或取消保留旧身份，重试重新校验。显式重新开始成功后清除旧原生 ID。新绑定写入失败时不能启动新一轮。处理驱动的启动事件时登记原生 ID，延迟到达的旧通知不得覆盖新绑定。
+3. `SessionPool` 把实际驱动键写入会话行的 `config_json`，与 `native_session_id` 一起读回。导入原生会话时按来源驱动绑定。旧行有原生 ID 但缺失驱动键时沿用已记录的 runtime，缺少选择依据时按原规则解析。
+4. `SessionAPI.effective_runtime()` 优先读取内存或持久化的绑定。读取历史、导出或查询已移出内存的会话不会启动执行。恢复时仍逐次检查权限与已记录的认证目录。
+
 ## 职责与状态
 
 - `Orchestrator.start_session_with_config()`、`play_session()`、`resume_session()`、`continue_session()` 和 `restart_session()` 均经 `_activate_session()` 进入 Session 执行准备。Orchestrator 暂存 Worker/Reviewer 配置，选定供应商绑定后准备受管 hooks。Session 将拟生效的目录、供应商配置、执行环境和 hook 回调交给 `Driver.prepare_execution()`。Driver 成功返回就绪或抛出错误。

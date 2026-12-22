@@ -36,6 +36,7 @@ from workflow_controller.core.runs import RunKind
 from workflow_controller.session.events import Event
 from workflow_controller.session.manager import SessionPool
 from workflow_controller.session.session import Session, SessionState
+from workflow_controller.store.event_router import EventStoreRouter
 
 
 async def test_stop_all_waits_for_direct_session_stop_and_rejects_workflow_member(monkeypatch):
@@ -463,6 +464,65 @@ def test_list_sessions_reads_recent_events_for_nonterminal_members(monkeypatch):
     assert all(
         call.args[1] == 10 for call in orch.event_router.get_recent_events_sync.call_args_list
     )
+
+
+@pytest.mark.parametrize(
+    "stored, native_id, expected",
+    [
+        ({"driver_id": "codex_cli", "runtime": "claude_code"}, "origin", "codex_cli"),
+        ({"driver_id": "claude_code"}, None, "claude_sdk"),
+        ({"runtime": "claude_code"}, "origin", "claude_sdk"),
+        ({"runtime": "claude_code"}, None, "opencode"),
+    ],
+)
+def test_effective_runtime_reads_discarded_binding_without_restoring(
+    monkeypatch, stored, native_id, expected
+):
+    """已绑定的历史会话沿用原驱动，只有未绑定的会话才接受环境覆盖。"""
+    monkeypatch.setenv("WORKFLOW_CONTROLLER_DRIVER", "opencode")
+    orch = MagicMock(pool=SessionPool(), config=AppConfig(runtime="dsh"))
+    orch.event_router.get_session_sync.return_value = {
+        "name": "worker",
+        "config_json": json.dumps(stored),
+        "native_session_id": native_id,
+    }
+    api = SessionAPI(orch)
+    assert api.effective_runtime("discarded") == expected
+    if native_id:
+        context = api.transcript_context("discarded")
+        assert context is not None and context["runtime"] == expected
+    assert orch.pool.get("discarded") is None
+
+
+async def test_import_binds_claude_even_when_default_driver_is_overridden(tmp_path, monkeypatch):
+    """导入按原生来源选择供应商并保存驱动，移出内存后仍可定位原文件。"""
+    monkeypatch.setenv("WORKFLOW_CONTROLLER_DRIVER", "opencode")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
+    path = tmp_path / "projects" / "-work" / "original.jsonl"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"type": "user", "message": {"content": "hello"}}) + "\n")
+    pool = SessionPool()
+    router = EventStoreRouter(tmp_path)
+    pool.set_event_router(router)
+    orch = MagicMock(pool=pool, event_router=router, config=AppConfig(runtime="codex_cli"))
+    orch.auth_rotator.get_default_provider_index.return_value = None
+    api = SessionAPI(orch)
+    sid = await api.import_claude_session("original", directory="/work")
+    orch.auth_rotator.get_default_provider_index.assert_any_call("claude_sdk")
+    assert api.effective_runtime(sid) == "claude_sdk"
+    session = pool.get(sid)
+    assert session is not None and session.driver_id == "claude_sdk"
+    assert pool.discard(sid)
+    row = router.get_session_sync(sid)
+    assert row is not None
+    stored = json.loads(row["config_json"])
+    assert (stored["runtime"], stored["driver_id"]) == ("claude_code", "claude_sdk")
+    assert row["native_session_id"] == "original"
+    assert row["result"] == "success"
+    assert (row["state"], row["loop_status"], row["stop_reason"]) == ("idle", "no", "imported")
+    assert row["created_at"] == row["last_activity"]
+    assert api.locate_transcript_source(sid)["filePath"] == str(path)
+    assert pool.get(sid) is None
 
 
 def test_get_session_restores_discarded_history_without_deleting_ledger(monkeypatch):
