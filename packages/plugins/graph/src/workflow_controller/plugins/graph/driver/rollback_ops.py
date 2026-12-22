@@ -654,7 +654,12 @@ class GraphRollbackController:
         return _operation_view(record)
 
     def reload_receipt(self, operation_id: str) -> dict[str, Any]:
-        """换装使用本 Run 当前回滚代的回执，等待其他回滚落账后再受理。"""
+        """换装使用本 Run 的回滚回执，等待其他回滚落账后再受理。
+
+        不要求回执是「当前代」：顺序回滚（分多次请求回滚不同节点）是正常操作，
+        旧回执仍可作为其 reset 节点的删点凭据；只要求该回滚成功、且所有回滚操作
+        均已终态。
+        """
         try:
             receipt = self.operation_status(operation_id)
         except LookupError as e:
@@ -666,8 +671,6 @@ class GraphRollbackController:
         state = self._host.state
         if any(op["phase"] not in _TERMINAL_PHASES for op in state.operations().values()):
             raise ValueError("还有回滚操作未完成，请等待后再重载定义")
-        if receipt["new_gen"] != state.max_gen():
-            raise ValueError(f"回滚操作不属于当前回滚代：{operation_id}")
         return receipt
 
     def claimed_nodes(self) -> set[str]:

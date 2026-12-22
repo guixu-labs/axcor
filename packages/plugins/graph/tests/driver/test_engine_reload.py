@@ -144,6 +144,43 @@ def test_reload_rejects_removed_existing_node(tmp_path: Path) -> None:
     assert driver.state.status("a") == "passed"
 
 
+def test_reload_removes_untouched_node_without_receipt(tmp_path: Path) -> None:
+    """从未执行的节点（pending/零尝试/无作用域）无需回执即可删除。"""
+    driver = build_driver(tmp_path, [_bash("a", "echo old"), _bash("z", "echo never-run")])
+    driver.state.set_node_status("a", "passed")
+    _pause(driver)
+    program = _translate(tmp_path, "wf-new.yaml", [_bash("a", "echo old")])  # 删除从未执行的 z
+
+    result = driver.handle_op("reload_definition", _payload(program))
+
+    assert result["removed_nodes"] == ["z"]
+    assert "z" not in driver.dag.all_ids()
+
+
+def test_reload_accepts_older_receipt_after_sequential_rollbacks(tmp_path: Path) -> None:
+    """顺序回滚不同节点后，旧回执仍可作删点凭据：不再要求回执是「当前代」。"""
+    driver = build_driver(tmp_path, [_bash("a", "echo old"), _bash("b", "echo other")])
+    driver.state.set_node_status("a", "passed")
+    driver.state.set_node_status("b", "passed")
+    driver.state.reset_rollback("a", 1)  # 第一次回滚：a → 第 1 代
+    driver.state.reset_rollback("b", 2)  # 第二次回滚：b → 第 2 代（max_gen=2）
+    driver.state.upsert_operation(
+        {"operation_id": "rb-1", "client_op_id": "co-1", "phase": "succeeded", "new_gen": 1}
+    )
+    driver.state.upsert_operation(
+        {"operation_id": "rb-2", "client_op_id": "co-2", "phase": "succeeded", "new_gen": 2}
+    )
+    _pause(driver)
+    program = _translate(tmp_path, "wf-new.yaml", [_bash("b", "echo other")])  # 删除 a
+
+    result = driver.handle_op(
+        "reload_definition", _payload(program, rollback_operation_id="rb-1")
+    )
+
+    assert result["removed_nodes"] == ["a"]
+    assert "a" not in driver.dag.all_ids()
+
+
 def test_reload_rejected_while_running(tmp_path: Path) -> None:
     """运行中（未暂停）换装被拒。"""
     driver = build_driver(tmp_path, [_bash("a", "echo old")])

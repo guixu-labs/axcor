@@ -1932,13 +1932,13 @@ class GraphDriver:
             and not info.get("workspace_scope_id")
             and node_id not in self._nodes
         }
-        generation = receipt["new_gen"] if receipt else self._state.max_gen()
+        # 零状态可丢的主图节点（pending/零尝试/无作用域）无需回执即可删除：
+        # 它们从未执行、无副作用；已执行过的节点仍需先回滚（回滚后才变 untouched）。
+        generation = self._state.max_gen()
         removable = frozenset(
             node_id
-            for node_id in (receipt["reset"] if receipt else ())
-            if node_id in untouched
-            and live[node_id]["gen"] == generation
-            and not live[node_id].get("subgraph_node_ids")
+            for node_id in untouched
+            if not live[node_id].get("subgraph_node_ids")
         )
 
         new_ids, new_workspace_config = activity.validate_reload_definition(
