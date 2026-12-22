@@ -959,7 +959,7 @@ class Orchestrator:
         return True
 
     async def play_session(self, session_id: str) -> None:
-        session = self.pool.get(session_id)
+        session = self.pool.get(session_id, for_execution=True)
         if session:
             await self._activate_session(
                 session,
@@ -967,7 +967,7 @@ class Orchestrator:
             )
 
     async def resume_session(self, session_id: str) -> None:
-        session = self.pool.get(session_id)
+        session = self.pool.get(session_id, for_execution=True)
         if session:
             await self._activate_session(
                 session,
@@ -979,7 +979,7 @@ class Orchestrator:
 
         续跑预算归零重计——挂死段已白烧的时长不挤占续跑段额度；可附续跑提示。
         """
-        session = self.pool.get(session_id)
+        session = self.pool.get(session_id, for_execution=True)
         if session is None:
             raise ValueError(f"session {session_id} 不在池内，无法续跑")
         await self.stop_session(session_id)
@@ -997,7 +997,7 @@ class Orchestrator:
 
     async def restart_session(self, session_id: str) -> None:
         """停止、重置并仅重新激活目标 session。"""
-        session = self.pool.get(session_id)
+        session = self.pool.get(session_id, for_execution=True)
         if session is None:
             raise ValueError(f"session {session_id} 不在池内，无法重启")
         self._restarting_sessions.add(session_id)

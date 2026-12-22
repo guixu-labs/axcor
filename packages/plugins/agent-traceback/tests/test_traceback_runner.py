@@ -560,6 +560,22 @@ class TestTracebackRunner:
             context = await runner._resolve_origin_context(origin.id)
             assert context is not None and context[3] == expected
 
+    async def test_damaged_binding_rejects_replay(self, orch, tmp_path):
+        """预填和实际回放都不能退回请求值或按 ID 猜测来源。"""
+        origin = await _origin_session(orch, tmp_path)
+        origin.config.runtime = "claude_code"
+        row = orch.pool._roster_fields(origin)
+        row["config_json"] = json.dumps({**origin.config.model_dump(), "driver_id": 7})
+        await orch.event_router.store_session(origin.id, **row)
+        cp = _checkpoint_for(origin, git_ref="snapshot")
+        await _store_checkpoint(orch, cp)
+        assert orch.pool.discard(origin.id)
+        plugin = _get_plugin(orch)
+        assert await plugin.replay_runtime(origin.id) == ""
+        result = await plugin.run_traceback(origin.id, cp.checkpoint_id, runtime="opencode")
+        assert result["ok"] is False and "driver_id" in result["error"]
+        assert orch.pool.get(origin.id) is None
+
     async def test_run_seeds_and_resumes(self, orch, tmp_path, monkeypatch):
         # The orchestrator's _activate_session is mocked, so no real opencode is
         # spawned — this tests the seed+resume wiring end to end.

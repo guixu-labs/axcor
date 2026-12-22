@@ -32,7 +32,7 @@ import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from workflow_controller.core.runs import RunKind, RunNotFoundError
+from workflow_controller.core.runs import RunNotFoundError
 from workflow_controller.support.tasks import finish_before_cancel
 
 if TYPE_CHECKING:
@@ -254,7 +254,7 @@ class SessionRunAffiliationService:
         恢复之前排序调用——归属缓存须先于一切 session 活动就绪。
         """
         sessions = pool.list_sessions()
-        if not sessions:
+        if not sessions and not pool.invalid_bindings:
             return
         await self.rebuild()
         for session in sessions:
@@ -270,10 +270,10 @@ class SessionRunAffiliationService:
         # 语义回收：隐式归属才 discard，显式 run 的成员行是调用方的记录
         roster = {s.id for s in sessions}
         for row in await self._run_store.list_run_affiliations():
-            if row.session_id not in roster and (
-                (await self._run_store.get(row.run_id)).kind == RunKind.IMPLICIT
+            if row.session_id not in roster and await self._run_store.discard_affiliation(
+                row.session_id, only_if_orphan=True
             ):
-                await self.discard(row.session_id)
+                self.evict(row.session_id)
 
     async def _backfill(self, pool: SessionPool, session: Session) -> None:
         """按三段规则幂等补铸：config.run_id 可用 → attach；否则铸隐式。"""

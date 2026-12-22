@@ -523,13 +523,16 @@ class RunStore:
         session_id: str,
         *,
         delete_roster: bool = False,
+        only_if_orphan: bool = False,
     ) -> str | None:
         """回滚清理：删归属行；隐式 run 归零成员时连 run 行一起删（单事务）。
 
-        delete_roster=True 时 sessions 表行同事务删除（删除/回滚路径的正向反向
-        账面原子对称）。无归属行则幂等 no-op。
+        delete_roster=True 时在同一事务中删除 sessions 表中的会话记录。
+        only_if_orphan 仅清理 sessions 表中没有对应记录的隐式归属。
         """
-        return await asyncio.to_thread(self._discard_affiliation_locked, session_id, delete_roster)
+        return await asyncio.to_thread(
+            self._discard_affiliation_locked, session_id, delete_roster, only_if_orphan
+        )
 
     async def list_session_ids(self, run_id: str) -> list[str]:
         """run 名下成员 session id（按 attached_at 序；全行读走 list_run_sessions）。"""
@@ -1252,16 +1255,22 @@ class RunStore:
         self,
         session_id: str,
         delete_roster: bool,
+        only_if_orphan: bool,
     ) -> str | None:
         """同步面：删归属行；隐式 run 归零成员时连删 run 行（+ 可选 sessions 表行）单事务。"""
         run_id: str | None = None
         with self._lock, self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
-                row = conn.execute(
-                    "SELECT run_id FROM run_sessions WHERE session_id = ?",
-                    (session_id,),
-                ).fetchone()
+                # 配置损坏也会导致会话未入池。删除前在同一事务内确认会话记录不存在且仍属隐式 Run。
+                sql = "SELECT run_id FROM run_sessions WHERE session_id = ?"
+                if only_if_orphan:
+                    sql += (
+                        " AND NOT EXISTS (SELECT 1 FROM sessions WHERE id = run_sessions.session_id)"
+                        " AND EXISTS (SELECT 1 FROM runs WHERE run_id = run_sessions.run_id"
+                        " AND kind = 'implicit')"
+                    )
+                row = conn.execute(sql, (session_id,)).fetchone()
                 if row is not None:
                     run_id = row["run_id"]
                     conn.execute(
@@ -1269,7 +1278,7 @@ class RunStore:
                         (session_id,),
                     )
                     _delete_run_if_implicit_and_empty(conn, run_id)
-                if delete_roster:
+                if delete_roster and not only_if_orphan:
                     conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
                 conn.execute("COMMIT")
             except BaseException:

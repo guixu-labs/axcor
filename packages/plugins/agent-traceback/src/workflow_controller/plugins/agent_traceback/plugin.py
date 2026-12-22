@@ -47,7 +47,7 @@ from workflow_controller.plugins.agent_traceback.snapshot_engine import (
     SnapshotResult,
 )
 from workflow_controller.session.events import Event, EventType
-from workflow_controller.session.manager import stored_driver_id
+from workflow_controller.session.manager import InvalidDriverBindingError, stored_driver_id
 
 if TYPE_CHECKING:
     from workflow_controller.plugin.base import PluginConfig
@@ -306,7 +306,10 @@ class AgentTracebackPlugin(Plugin):
                 config = {}
             native_session_id = row.get("native_session_id") or ""
             cwd = config.get("cwd") or ""
-            runtime = stored_driver_id(config, native_session_id) or config.get("runtime")
+            try:
+                runtime = stored_driver_id(config, native_session_id) or config.get("runtime")
+            except InvalidDriverBindingError:
+                return ""
             config_dir = (config.get("env_overrides") or {}).get("CLAUDE_CONFIG_DIR")
         return await asyncio.to_thread(
             detect_replay_runtime,

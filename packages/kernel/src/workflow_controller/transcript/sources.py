@@ -374,9 +374,13 @@ def resolve_roster_source(
         cfg = {}
     if not isinstance(cfg, dict):
         cfg = {}
+    # 只有旧记录缺少驱动键时才回退。显式坏值不能用于猜测转录来源。
+    runtime = cfg.get("driver_id", cfg.get("runtime") or default_runtime)
+    if not isinstance(runtime, str) or not runtime.strip():
+        return None
     return resolve_transcript_source(
         roster_row.get("native_session_id"),
-        runtime=str(cfg.get("driver_id") or cfg.get("runtime") or default_runtime),
+        runtime=runtime,
         cwd=str(cfg.get("cwd") or "."),
         env=cfg.get("env_overrides") or None,
         scan_user_homes=scan_user_homes,

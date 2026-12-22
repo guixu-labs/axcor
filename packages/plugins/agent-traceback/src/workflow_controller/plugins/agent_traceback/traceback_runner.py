@@ -79,7 +79,7 @@ from workflow_controller.plugins.agent_traceback.snapshot_engine import (
     DEFAULT_SNAPSHOT_TIMEOUT_SECONDS,
     remove_all_remotes,
 )
-from workflow_controller.session.manager import stored_driver_id
+from workflow_controller.session.manager import InvalidDriverBindingError, stored_driver_id
 from workflow_controller.transcript.opencode_store import opencode_db_path
 
 logger = logging.getLogger(__name__)
@@ -713,7 +713,10 @@ class TracebackRunner:
         if reason is not None:
             return {"ok": False, "error": reason}
         # 2. 解析 origin session（取 cwd + native_session_id + 完整 SessionConfig）
-        ctx = await self._resolve_origin_context(origin_session_id)
+        try:
+            ctx = await self._resolve_origin_context(origin_session_id)
+        except InvalidDriverBindingError as exc:
+            return {"ok": False, "error": str(exc)}
         if ctx is None:
             return {"ok": False, "error": "origin session not found"}
         origin, cwd, native_session_id, origin_runtime, base_config = ctx

@@ -16,12 +16,16 @@
 
 import asyncio
 import json
+import sqlite3
 import threading
 from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, Mock
 
+import httpx
 import pytest
 
+from workflow_controller.api.core_api import boot
+from workflow_controller.api.http.app import create_app
 from workflow_controller.config.settings import AppConfig, LoopConfig, SessionConfig
 from workflow_controller.core.loop import LoopStatus
 from workflow_controller.core.orchestrator import Orchestrator
@@ -149,6 +153,98 @@ async def test_resume_after_controller_restart(tmp_path, monkeypatch, driver_cal
         assert driver_calls == [(OpenCodeDriver, None), (OpenCodeDriver, "ses-old")]
         prepare.assert_awaited_once()
         _assert_binding(second, restored, "opencode", "ses-old")
+
+
+@pytest.mark.parametrize("invalid", [7, None])
+async def test_damaged_binding_is_read_only_after_restart(
+    tmp_path, monkeypatch, driver_calls, caplog, invalid
+):
+    """混合库中的坏绑定保留会话记录、路由和事件，不能将 OpenCode ID 回交 Claude。"""
+    async with _controller(tmp_path) as first:
+        bad = await _start_worker(first, monkeypatch)
+        legacy = await first.pool.create(SessionConfig(name="legacy", runtime="opencode"))
+
+    db = tmp_path / ".workflow-controller" / "events.db"
+    with sqlite3.connect(db) as conn:
+        conn.execute(
+            "UPDATE sessions SET config_json=json_set(config_json, '$.driver_id', ?) WHERE id=?",
+            (invalid, bad.id),
+        )
+        conn.execute(
+            "UPDATE sessions SET config_json=json_remove(config_json, '$.driver_id'), "
+            "native_session_id='ses-legacy' WHERE id=?",
+            (legacy.id,),
+        )
+
+    def snapshot():
+        """用独立连接核实关机后仍保存原记录。"""
+        with sqlite3.connect(db) as conn:
+            return (
+                conn.execute("SELECT * FROM sessions WHERE id=?", (bad.id,)).fetchone(),
+                conn.execute("SELECT * FROM events WHERE session_id=?", (bad.id,)).fetchall(),
+                # boot 会正常重算隐式 Run 的运行状态，只比较持久身份。
+                conn.execute(
+                    "SELECT run_id,kind,labels,created_at FROM runs WHERE run_id=?", (bad.run_id,)
+                ).fetchone(),
+                conn.execute(
+                    "SELECT run_id,native_session_id FROM run_sessions WHERE session_id=?",
+                    (bad.id,),
+                ).fetchone(),
+            )
+
+    before = snapshot()
+    assert all(before) and before[-1] == (bad.run_id, "ses-old")
+    orch, api = await boot(first.config, tmp_path / "config.yaml", settings_dir=tmp_path)
+    try:
+        assert snapshot() == before
+        assert orch.affiliation.resolve(bad.id).run_id == bad.run_id
+        assert orch.pool.get(bad.id) is None
+        assert orch.pool.get(legacy.id).bound_driver_id == "opencode"
+        assert api.session.locate_transcript_source(bad.id)["ok"] is False
+        for action in (
+            orch.resume_session,
+            orch.continue_session,
+            orch.play_session,
+            orch.restart_session,
+        ):
+            with pytest.raises(ValueError, match="driver_id"):
+                await action(bad.id)
+
+        app = create_app()
+        app.state.api = api
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            rows = {r["id"]: r for r in (await client.get("/api/v1/sessions")).json()}
+            assert rows[legacy.id]["error"] is None
+            path = f"/api/v1/sessions/{bad.id}"
+            info = (await client.get(path)).json()
+            assert info == rows[bad.id] and "driver_id" in info["error"]
+            assert info["native_session_id"] == "ses-old" and info["run_id"] == bad.run_id
+            notify = Mock()
+            monkeypatch.setattr(api.run._coord, "_notify_session_control_applied", notify)
+            for prefix, status, field in (
+                ("/api/v1", 400, "text"),
+                (f"/api/v1/runs/{bad.run_id}", 409, "prompt"),
+            ):
+                url = f"{prefix}/sessions/{bad.id}"
+                for action in ("resume", "send", "inject"):
+                    body = {} if action == "resume" else {field: "hi"}
+                    response = await client.post(f"{url}/{action}", json=body)
+                    assert response.status_code == status
+                    assert "driver_id" in response.json()["detail"]
+            notify.assert_not_called()
+            assert snapshot() == before
+        with pytest.raises(ValueError, match="driver_id"):
+            await orch.inject_feedback(bad.id, "feedback")
+        await api.session.inject_prompt(legacy.id, "manual")
+        assert await orch.pool.get(legacy.id).poll_manual_prompt() == "manual"
+        assert sum(bad.id in r.message and "driver_id" in r.message for r in caplog.records) == 1
+        assert not any(r.exc_info and bad.id in r.message for r in caplog.records)
+        assert driver_calls == [(OpenCodeDriver, None)]
+    finally:
+        await orch.shutdown()
+    assert snapshot() == before
 
 
 @pytest.mark.parametrize("failure", ["roster", "route", "route_cancel"])

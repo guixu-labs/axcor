@@ -35,7 +35,7 @@ from workflow_controller.core.runs import RunKind, RunNotFoundError
 from workflow_controller.driver.claude.anthropic_http import AnthropicHttpClient
 from workflow_controller.driver.factory import canonical_driver_id, resolve_driver_id
 from workflow_controller.session.events import Event, EventType, outcome_kind_for_reason
-from workflow_controller.session.manager import stored_driver_id
+from workflow_controller.session.manager import InvalidDriverBindingError, stored_driver_id
 from workflow_controller.transcript.sources import (
     claude_config_dirs,
     resolve_claude_session_path,
@@ -335,6 +335,31 @@ class SessionInfo:
     context_window: int | None = None
 
     @classmethod
+    def from_invalid_binding(cls, row: dict[str, Any]) -> SessionInfo:
+        """只投影已保存的历史，不用来源不明的原生 ID 查询驱动。"""
+        config = json.loads(row["config_json"])
+        loop = config.get("loop")
+        return cls(
+            id=row["id"],
+            name=row["name"],
+            role=row["role"],
+            state="idle" if row["state"] == "running" else row["state"],
+            loop_status="no",
+            stop_reason=row["stop_reason"],
+            loop_hold=row["loop_hold"],
+            current_iteration=row["current_iteration"],
+            max_iterations=loop.get("max_iterations", 0) if isinstance(loop, dict) else 0,
+            progress=0,
+            elapsed_seconds=config.get("active_seconds", 0),
+            created_at_iso=row["created_at"],
+            error=str(InvalidDriverBindingError()),
+            native_session_id=row["native_session_id"],
+            project_dir=config.get("cwd", ""),
+            run_id=config.get("run_id"),
+            result=row["result"],
+        )
+
+    @classmethod
     def from_session(
         cls,
         session: object,
@@ -614,6 +639,10 @@ class SessionAPI:
             info.name = self._resolve_session_name(s.id)
             self._populate_chain(info, s.id)
             result.append(info)
+        result.extend(
+            SessionInfo.from_invalid_binding(row)
+            for row in self._orch.pool.invalid_bindings.values()
+        )
         return result
 
     def running_loop_sessions(self) -> list[dict[str, str]]:
@@ -624,7 +653,11 @@ class SessionAPI:
         s = self._orch.pool.get(session_id)
         restored = False
         if s is None:
-            s = self._orch.pool.restore_from_store(session_id)
+            try:
+                s = self._orch.pool.restore_from_store(session_id)
+            except InvalidDriverBindingError:
+                row = self._orch.pool.invalid_bindings.get(session_id)
+                return SessionInfo.from_invalid_binding(row) if row else None
             if s is None:
                 return None
             restored = True

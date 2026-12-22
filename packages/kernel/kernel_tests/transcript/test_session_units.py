@@ -383,6 +383,16 @@ def test_resolve_roster_source_runtime_matrix(tmp_path: Path, monkeypatch) -> No
     assert resolve_transcript_source(None, runtime="opencode") is None
 
 
+@pytest.mark.parametrize("invalid", [None, "", "  ", 7, False])
+def test_damaged_binding_has_no_export_source(invalid) -> None:
+    """不能按请求或默认驱动给损坏的绑定寻找转录。"""
+    row = {
+        "native_session_id": "ses_original",
+        "config_json": json.dumps({"driver_id": invalid, "runtime": "claude_code"}),
+    }
+    assert resolve_roster_source(row, default_runtime="opencode") is None
+
+
 def test_codex_source_uses_newest_main_rollout(tmp_path: Path) -> None:
     sessions = tmp_path / ".codex" / "sessions" / "2026" / "11" / "05"
     sessions.mkdir(parents=True)
