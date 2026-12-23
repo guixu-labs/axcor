@@ -533,6 +533,49 @@ async def _prepare_nested_replay(orch, fork1, fork1_cwd: Path, f1_sid: str) -> C
 
 
 class TestTracebackRunner:
+    @pytest.mark.parametrize(
+        "requested, driver_id, expected",
+        [("claude_cli", "opencode", "opencode"), ("claude_code", None, "claude_sdk")],
+    )
+    async def test_replay_uses_bound_source_driver(
+        self, orch, tmp_path, requested, driver_id, expected
+    ):
+        """内存和历史记录中的回放来源都使用原生会话对应的驱动。"""
+        origin = await _origin_session(orch, tmp_path)
+        origin.config.runtime = requested
+        origin.driver_id = driver_id
+        if driver_id is None:
+            # 旧行没有 driver_id，正常 persist 会自动补齐它。
+            row = orch.pool._roster_fields(origin)
+            row["config_json"] = origin.config.model_dump_json()
+            await orch.event_router.store_session(origin.id, **row)
+        else:
+            assert await orch.pool.persist(origin)
+        plugin = _get_plugin(orch)
+        runner = TracebackRunner(plugin)
+        for discard in (False, True):
+            if discard:
+                assert orch.pool.discard(origin.id)
+            assert await plugin.replay_runtime(origin.id) == expected
+            context = await runner._resolve_origin_context(origin.id)
+            assert context is not None and context[3] == expected
+
+    async def test_damaged_binding_rejects_replay(self, orch, tmp_path):
+        """预填和实际回放都不能退回请求值或按 ID 猜测来源。"""
+        origin = await _origin_session(orch, tmp_path)
+        origin.config.runtime = "claude_code"
+        row = orch.pool._roster_fields(origin)
+        row["config_json"] = json.dumps({**origin.config.model_dump(), "driver_id": 7})
+        await orch.event_router.store_session(origin.id, **row)
+        cp = _checkpoint_for(origin, git_ref="snapshot")
+        await _store_checkpoint(orch, cp)
+        assert orch.pool.discard(origin.id)
+        plugin = _get_plugin(orch)
+        assert await plugin.replay_runtime(origin.id) == ""
+        result = await plugin.run_traceback(origin.id, cp.checkpoint_id, runtime="opencode")
+        assert result["ok"] is False and "driver_id" in result["error"]
+        assert orch.pool.get(origin.id) is None
+
     async def test_run_seeds_and_resumes(self, orch, tmp_path, monkeypatch):
         # The orchestrator's _activate_session is mocked, so no real opencode is
         # spawned — this tests the seed+resume wiring end to end.

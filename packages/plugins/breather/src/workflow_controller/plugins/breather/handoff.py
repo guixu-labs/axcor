@@ -43,6 +43,12 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+
+def handoff_runtime(session: Session) -> str | None:
+    """交接会话复制供应商索引时也要沿用对应的驱动。"""
+    return getattr(session, "bound_driver_id", None) or session.config.runtime
+
+
 # Keep this as a single line: embedded newlines in a `-p` value passed to
 # claude.CMD truncate cmd.exe's `%*` forwarding, dropping every flag after
 # the prompt (including `--output-format stream-json`). See
@@ -585,7 +591,7 @@ class HandoffGenerator:
             reviewer=old.reviewer.model_copy(deep=True) if old.reviewer else None,
             loop=old.loop,
             system_prompt=old.system_prompt,
-            runtime=old.runtime,
+            runtime=handoff_runtime(session),
             cli_wrapper=old.cli_wrapper,
             hooks=dict(old.hooks),
             criteria=dict(old.criteria),

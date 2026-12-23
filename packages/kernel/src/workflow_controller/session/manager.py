@@ -18,30 +18,65 @@ import asyncio
 import contextlib
 import json
 import logging
+from copy import copy
 from typing import TYPE_CHECKING, Any
 
+from workflow_controller.driver.factory import canonical_driver_id
 from workflow_controller.session.session import Session, SessionState
+from workflow_controller.support.tasks import finish_before_cancel
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Mapping
 
     from workflow_controller.config.settings import SessionConfig
 
 logger = logging.getLogger(__name__)
 
 
+class InvalidDriverBindingError(ValueError):
+    """已保存的驱动标识损坏，不能按旧记录推测来源。"""
+
+    def __init__(self) -> None:
+        super().__init__("Invalid session driver_id")
+
+
+def stored_driver_id(config: Mapping[str, Any], native_session_id: str | None) -> str | None:
+    """读取已保存的驱动，旧记录仅在有原生 ID 时沿用显式运行时。"""
+    if "driver_id" in config:
+        driver_id = config["driver_id"]
+        if driver_id is None and not native_session_id:
+            return None  # 首次激活前尚未选择驱动。
+    elif native_session_id and config.get("runtime"):
+        driver_id = config["runtime"]
+    else:
+        return None
+    if not isinstance(driver_id, str) or not driver_id.strip():
+        raise InvalidDriverBindingError()
+    return canonical_driver_id(driver_id)
+
+
 class SessionPool:
     def __init__(self) -> None:
         self._sessions: dict[str, Session] = {}
+        # 坏行只作历史展示，不构造可执行的 Session，避免停机持久化覆盖原始身份。
+        self._invalid_bindings: dict[str, dict[str, Any]] = {}
         self._configs: dict[str, SessionConfig] = {}
         self._event_router: Any = None  # EventStoreRouter, set via set_event_router()
         # session 创建入口回调（run 归属铸造）：一切创建路径（含 import/重建旁路）都过这里
-        self._affiliation_hook: Callable[[Session, SessionConfig], Awaitable[None]] | None = None
+        self._affiliation_hook: Callable[[Session, SessionConfig, dict], Awaitable[bool]] | None = (
+            None
+        )
+        self._release_native_route: Callable[[str, str], Awaitable[None]] | None = None
 
     @staticmethod
     def _roster_fields(session: Session) -> dict[str, Any]:
         """sessions 表行字段（键为 sessions 表列名）。"""
         fls = session.final_loop_status.value if session.final_loop_status else None
+        config = session.config.model_dump()
+        config["active_seconds"] = session.active_seconds
+        # 旧记录没有来源线索时保留缺字段，不能将未知绑定写成显式坏值。
+        if session.bound_driver_id is not None:
+            config["driver_id"] = session.bound_driver_id
         return {
             "id": session.id,
             "name": session.name,
@@ -50,11 +85,7 @@ class SessionPool:
             "loop_status": session.loop_status,
             "stop_reason": session.stop_reason,
             "loop_hold": session.loop_hold,
-            # config_json 附带运行时长记账（非 SessionConfig 字段，恢复时读出）
-            "config_json": json.dumps(
-                {**session.config.model_dump(), "active_seconds": session.active_seconds},
-                default=str,
-            ),
+            "config_json": json.dumps(config, default=str),
             "native_session_id": session.native_session_id,
             "created_at": session.created_at.isoformat(),
             "last_activity": session.last_activity.isoformat(),
@@ -80,16 +111,102 @@ class SessionPool:
     def set_affiliation_hook(
         self,
         hook: Callable[[Session, SessionConfig, dict], Awaitable[bool]] | None,
+        *,
+        release_native_route: Callable[[str, str], Awaitable[None]] | None = None,
     ) -> None:
         """挂 session 创建入口回调：隐式创建与 sessions 表写入单事务落账并回写 config.run_id。
 
         回调返回 True 表示 sessions 表行已随创建同事务写入（pool 不再单独写）。
         """
         self._affiliation_hook = hook
+        self._release_native_route = release_native_route
 
     async def persist(self, session: Session) -> bool:
         """公开回写面：外部调用点（orchestrator 恢复链等）落 sessions 表投影，返回是否写入成功。"""
-        return await self._persist_session(session)
+        # 取锁后再生成整行快照，取消时也要等 SQLite 写完才能换绑。
+        async with session.binding_lock:
+            return await finish_before_cancel(self._persist_session(session))
+
+    async def register_native_id(
+        self,
+        session: Session,
+        native_id: str,
+        register_route: Callable[[str, str], Awaitable[None]],
+    ) -> None:
+        """同一会话的身份检查、首次保存和路由登记不能与重置交错。"""
+        async with session.binding_lock:
+            if session.native_session_id != native_id:
+                if session.native_session_id or session.retired_native_session_id == native_id:
+                    logger.debug("Ignoring stale native session ID for session %s", session.id)
+                    return
+                pending = copy(session)
+                pending.native_session_id = native_id
+                await self._commit_binding(session, pending)
+                logger.info(
+                    "Captured native_session_id %s for session %s", native_id[:12], session.id[:12]
+                )
+            await finish_before_cancel(register_route(session.id, native_id))
+
+    async def save_binding(
+        self,
+        session: Session,
+        driver_id: str | None,
+        native_session_id: str | None,
+        *,
+        config: SessionConfig | None = None,
+        fresh: bool = False,
+    ) -> None:
+        """重新开始必须清空原生 ID。换绑须先释放旧路由，再由启动事件登记。"""
+        async with session.binding_lock:
+            if fresh and native_session_id is not None:
+                raise ValueError("Fresh sessions cannot retain a native session ID")
+            if native_session_id and session.native_session_id not in (None, native_session_id):
+                raise ValueError("Clear the previous native session ID before rebinding")
+            pending = copy(session)
+            pending.config = config if config is not None else session.config
+            if fresh:
+                # 预览重置后的完整记录，不唤醒原会话或发送状态事件。
+                pending.pause_event = asyncio.Event()
+                pending.set_state_change_hook(None)
+                pending.reset(driver_id=driver_id)
+            else:
+                pending.driver_id = driver_id
+                pending.native_session_id = native_session_id
+            await self._commit_binding(session, pending, fresh=fresh)
+
+    async def _commit_binding(
+        self, session: Session, pending: Session, *, fresh: bool = False
+    ) -> None:
+        """持有会话锁时保存副本，写入与路由清理成功后再更新原会话。"""
+        # 取消调用方不会停止 SQLite 写线程。等它写完再恢复旧行，以免迟到的写入覆盖重试。
+        write = asyncio.create_task(self._persist_session(pending))
+        try:
+            saved = await asyncio.shield(write)
+            if (
+                saved
+                and session.native_session_id
+                and not pending.native_session_id
+                and self._release_native_route
+            ):
+                await self._release_native_route(session.id, session.native_session_id)
+        except (Exception, asyncio.CancelledError):
+
+            async def restore() -> None:
+                """清理路由失败或写入被取消时，先等后台写完再恢复原有身份。"""
+                if await write and not await self._persist_session(session):
+                    raise RuntimeError(f"Failed to restore driver binding for session {session.id}")
+
+            await finish_before_cancel(restore())
+            raise
+        if not saved:
+            raise RuntimeError(f"Failed to persist driver binding for session {session.id}")
+        if session.native_session_id and not pending.native_session_id:
+            session.retired_native_session_id = session.native_session_id
+        if fresh:
+            session.reset(driver_id=pending.driver_id)
+        else:
+            session.driver_id = pending.driver_id
+            session.native_session_id = pending.native_session_id
 
     async def create(
         self,
@@ -120,10 +237,17 @@ class SessionPool:
             except Exception:
                 logger.exception("run 归属铸造失败（session=%s）", session.id)
         if not roster_persisted:
-            await self._persist_session(session)
+            await self.persist(session)
         return session
 
-    def get(self, session_id: str) -> Session | None:
+    @property
+    def invalid_bindings(self) -> Mapping[str, dict[str, Any]]:
+        """恢复时隔离的原始记录，供只读列表和详情投影。"""
+        return self._invalid_bindings.copy()
+
+    def get(self, session_id: str, *, for_execution: bool = False) -> Session | None:
+        if for_execution and session_id in self._invalid_bindings:
+            raise InvalidDriverBindingError()
         return self._sessions.get(session_id)
 
     def get_config(self, name: str) -> SessionConfig | None:
@@ -148,34 +272,34 @@ class SessionPool:
         session = self._sessions.get(session_id)
         if session:
             await session.stop()
-            await self._persist_session(session)
+            await self.persist(session)
 
     async def pause(self, session_id: str) -> None:
         session = self._sessions.get(session_id)
         if session:
             await session.pause()
-            await self._persist_session(session)
+            await self.persist(session)
 
     async def play(self, session_id: str) -> None:
-        session = self._sessions.get(session_id)
+        session = self.get(session_id, for_execution=True)
         if session:
             await session.play()
-            await self._persist_session(session)
+            await self.persist(session)
 
     async def resume(self, session_id: str) -> None:
-        session = self._sessions.get(session_id)
+        session = self.get(session_id, for_execution=True)
         if session:
             await session.resume()
-            await self._persist_session(session)
+            await self.persist(session)
 
     async def inject_prompt(self, session_id: str, prompt: str) -> None:
-        session = self._sessions.get(session_id)
+        session = self.get(session_id, for_execution=True)
         if session:
             await session.inject_prompt(prompt)
 
     async def inject_feedback(self, session_id: str, feedback: str) -> None:
         """向指定 session 注入程序化反馈。"""
-        session = self._sessions.get(session_id)
+        session = self.get(session_id, for_execution=True)
         if session:
             await session.inject_feedback(feedback)
 
@@ -187,6 +311,7 @@ class SessionPool:
 
     def remove(self, session_id: str) -> bool:
         """Remove a session from the pool (does not stop running processes)."""
+        self._invalid_bindings.pop(session_id, None)
         if session_id in self._sessions:
             del self._sessions[session_id]
             # Also delete from database if event_router is set
@@ -200,6 +325,7 @@ class SessionPool:
 
     def discard(self, session_id: str) -> bool:
         """只从内存移除 session，不改持久记录或 Run 归属。"""
+        self._invalid_bindings.pop(session_id, None)
         if session_id in self._sessions:
             del self._sessions[session_id]
             return True
@@ -211,14 +337,15 @@ class SessionPool:
         与 boot 批量恢复不同，这里保留持久化的终态：DiscardSession 清理
         出池的多为已结束成员，详情读应显示 completed/failed 而非 idle。
         """
-        session = self._sessions.get(session_id)
+        session = self.get(session_id, for_execution=True)
         if session is not None or self._event_router is None:
             return session
         entry = self._event_router.get_session_sync(session_id)
-        if entry is None or not self._restore_session_from_entry(
-            entry,
-            preserve_terminal_state=True,
-        ):
+        if entry is None:
+            return None
+        if not self._restore_session_from_entry(entry, preserve_terminal_state=True):
+            if session_id in self._invalid_bindings:
+                raise InvalidDriverBindingError()
             return None
         return self._sessions.get(session_id)
 
@@ -291,9 +418,14 @@ class SessionPool:
             session = _ghost_session_from_entry(
                 entry, preserve_terminal_state=preserve_terminal_state
             )
+            self._invalid_bindings.pop(sid, None)
             self._sessions[sid] = session
             self._configs[session.config.name] = session.config
             return True
+        except InvalidDriverBindingError as exc:
+            self._invalid_bindings[sid] = entry
+            logger.warning("Session %s is read-only: %s", sid, exc)
+            return False
         except Exception:
             logger.exception("Failed to restore ghost session %s", sid)
             return False
@@ -350,10 +482,12 @@ def _ghost_session_from_entry(
     cfg_raw = entry.get("config_json") or entry.get("config")
     if isinstance(cfg_raw, str):
         cfg_raw = json.loads(cfg_raw)
-    # 运行时长记账随 config_json 存取（非 SessionConfig 字段）
-    active_seconds = 0.0
-    if isinstance(cfg_raw, dict):
-        active_seconds = float(cfg_raw.pop("active_seconds", 0) or 0)
+    if not isinstance(cfg_raw, dict):
+        raise ValueError("Invalid session configuration")
+    cfg_raw = cfg_raw.copy()
+    driver_id = stored_driver_id(cfg_raw, entry.get("native_session_id"))
+    cfg_raw.pop("driver_id", None)
+    active_seconds = float(cfg_raw.pop("active_seconds", 0) or 0)
     config = SessionConfig(**cfg_raw)
     session = Session(
         session_id=entry["id"],
@@ -374,6 +508,7 @@ def _ghost_session_from_entry(
     else:
         session.state = SessionState.IDLE
     _apply_entry_fields(session, entry, active_seconds)
+    session.driver_id = driver_id
     return session
 
 

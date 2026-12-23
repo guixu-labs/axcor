@@ -618,8 +618,9 @@ class SingleLoopEngine:
         session.start_active()  # 运行段起算（超时预算按实际运行计）
         event_count = 0
         cancelled = False
+        query = session.query(prompt, iteration=iteration)
         try:
-            async for event in session.query(prompt, iteration=iteration):
+            async for event in query:
                 event_count += 1
                 # Check auth_switch mid-iteration
                 if self._auth_switch_requested.is_set():
@@ -633,6 +634,12 @@ class SingleLoopEngine:
                 }:
                     break
                 await self.bus.emit(event)
+                if (
+                    event.event_type == EventType.ITERATION_START
+                    and session.state is SessionState.FAILED
+                ):
+                    # 登记失败已发射结局，不再进入门禁、评估或下一轮。
+                    return None
         except asyncio.CancelledError:
             cancelled = True
             raise
@@ -644,6 +651,8 @@ class SingleLoopEngine:
             # 后由恢复分支重发初始 prompt。正常完成的零事件轮（驱动空产出）
             # prompt 已进 sdk 会话，置位会让恢复轮重发造成任务指令重复。
             session.set_resume_reprompt(cancelled and iteration == 1 and event_count == 0)
+            # 若在 emit 中取消，查询生成器仍停在 yield，须在允许重试前释放驱动。
+            await query.aclose()
 
         logger.info(
             "SingleLoopEngine._run_iteration: session.query() returned for %s (events=%d)",

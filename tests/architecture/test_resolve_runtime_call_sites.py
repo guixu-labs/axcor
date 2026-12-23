@@ -26,7 +26,7 @@ from tests.architecture.layout import (
     source_roots,
 )
 
-_RESOLVER_NAMES = {"resolve_runtime", "runtime_resolver"}
+_RESOLVER_NAMES = {"resolve_runtime", "resolve_driver_id", "runtime_resolver"}
 _PACKAGE = "src/workflow_controller/"
 _REPLAY = "plugins/agent_traceback/traceback_runner.py"
 
@@ -37,7 +37,8 @@ _REPLAY = "plugins/agent_traceback/traceback_runner.py"
 # 不区分被引用者，对本不变量是保守正确的。
 _ALLOWED = {
     ("driver/factory.py", "create_driver"): 1,
-    ("api/session_api.py", "SessionAPI.effective_runtime"): 2,
+    ("driver/factory.py", "resolve_driver_id"): 1,
+    ("api/session_api.py", "SessionAPI.effective_runtime"): 1,
     ("plugin/context.py", "PluginServices.resolve_runtime"): 2,
     ("plugin/registry.py", "_driver_factories"): 1,
     ("plugin/registry.py", "_driver_factories.resolve_runtime"): 1,
@@ -46,14 +47,13 @@ _ALLOWED = {
 
 # 迁移时删除对应条目，现有引用次数只减不增。
 _EXISTING = {
-    ("api/session_api.py", "SessionAPI._default_runtime_snapshot"): 1,
+    ("api/session_api.py", "SessionAPI._build_start_config"): 1,
     ("core/auth_rotator/__init__.py", "AuthRotator.validate_candidate"): 1,
     ("core/auth_rotator/__init__.py", "AuthRotator._build_api_env"): 1,
     ("core/auth_rotator/probing.py", "_compute_provider_fingerprint"): 1,
     ("core/orchestrator.py", "Orchestrator.make_driver_hooks"): 1,
     ("core/orchestrator.py", "Orchestrator._ensure_session_snapshots"): 1,
-    ("core/orchestrator.py", "Orchestrator._validate_session_provider_bindings"): 1,
-    ("session/session.py", "Session._apply_resolved_provider"): 1,
+    ("session/session.py", "Session.query"): 1,
 }
 
 

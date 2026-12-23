@@ -330,7 +330,12 @@ async def delete_session(
 @router.post("/sessions/{session_id}/inject")
 @_session_op
 async def inject_prompt(session_id: str, body: dict[str, Any], request: Request) -> dict[str, Any]:
-    await get_core_api(request).session.inject_prompt(session_id, body["text"])
+    try:
+        await get_core_api(request).session.inject_prompt(session_id, body["text"])
+    except WorkflowSessionOperationError:
+        raise
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"ok": True}
 
 

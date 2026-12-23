@@ -27,10 +27,12 @@ from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from workflow_controller.config.settings import SessionConfig
+from workflow_controller.driver.factory import canonical_driver_id, resolve_driver_id
 from workflow_controller.session.events import Event, EventType, outcome_kind_for_reason
+from workflow_controller.support.tasks import finish_before_cancel, spawn
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
+    from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Coroutine
 
     from workflow_controller.core.auth_rotator import AuthRotator
     from workflow_controller.core.loop import LoopStatus
@@ -38,6 +40,15 @@ if TYPE_CHECKING:
     from workflow_controller.driver.protocol import Driver, SubscriptionBinding
 
 logger = logging.getLogger(__name__)
+
+_DRIVER_CLOSE_TIMEOUT_S = 2.0
+
+
+async def _close_driver_stream(stream: AsyncIterator[Event]) -> None:
+    """普通异步迭代器可以不提供 aclose。"""
+    close = getattr(stream, "aclose", None)
+    if close is not None:
+        await close()
 
 
 class SessionState(Enum):
@@ -77,7 +88,11 @@ class Session:
         # 终态结局发射器：SO 在激活时安装；未安装（未激活/测试替身）时 no-op
         self._outcome_emitter: Callable[[Session, str], Awaitable[None]] | None = None
         self.config: SessionConfig = config or SessionConfig(name=name, role=role)
+        self.driver_id: str | None = None
         self.native_session_id: str | None = None
+        self.binding_lock = asyncio.Lock()
+        # 重新开始后到首个新 ID 到达前，旧 ID 仍可能随迟到的启动事件返回。
+        self.retired_native_session_id: str | None = None
         self.created_at: datetime = datetime.now(tz=UTC)
         self.last_activity: datetime = datetime.now(tz=UTC)
 
@@ -135,14 +150,14 @@ class Session:
 
         # Set by stop() to distinguish user-initiated stop from auth-switch
         # restart (LoopEngine treats them differently). Defaults to "user_stop".
-        self.last_stop_reason: str = "user_stop"
+        self.last_stop_reason: str | None = "user_stop"
 
         # ── New design fields (redesign.md §1.4) ──
         self.loop_status: str = "yes"
         self.stop_reason: str | None = None
         self.loop_hold: str | None = None
         self.birth_handoff_doc: str | None = None
-        self.result: str = "fail"
+        self.result: str | None = "fail"
 
         # Per-plugin metadata (e.g. agent_traceback's birth_traceback: origin
         # session/checkpoint for fork tracking). Generic dict — plugins own
@@ -213,6 +228,15 @@ class Session:
         return self._driver
 
     @property
+    def bound_driver_id(self) -> str | None:
+        """已绑定的驱动。旧会话和预置的原生 ID 沿用来源运行时。"""
+        if self.driver_id is not None:
+            return self.driver_id
+        if self.native_session_id and self.config.runtime:
+            return canonical_driver_id(self.config.runtime)
+        return None
+
+    @property
     def resume_next(self) -> bool:
         """下次 query 是否续用既有 sdk 会话（--session 恢复上下文）。"""
         return self._resume_next
@@ -264,7 +288,12 @@ class Session:
         self._provider_change_callback = callback
 
     async def prepare_execution(
-        self, driver: Driver, binding: SubscriptionBinding | None, config: SessionConfig
+        self,
+        driver: Driver,
+        binding: SubscriptionBinding | None,
+        config: SessionConfig,
+        *,
+        hooks: DriverHooks | None = None,
     ) -> None:
         """Prepare the same project and effective provider environment used by queries."""
         _, env = self.prepare_model_and_env(driver, config=config)
@@ -272,25 +301,28 @@ class Session:
             Path(config.cwd) if config.cwd else None,
             provider_binding=binding,
             env=env,
-            hooks=self._driver_hooks,
+            hooks=hooks if hooks is not None else self._driver_hooks,
         )
 
-    async def query(self, prompt: str, iteration: int = 1) -> AsyncIterator[Event]:
+    async def query(self, prompt: str, iteration: int = 1) -> AsyncGenerator[Event, None]:
         if self.pause_requested:
             return
         self.state = SessionState.RUNNING
         self.last_activity = datetime.now(tz=UTC)
         self.current_prompt = prompt
+        stream = None
 
         try:
-            await self._apply_resolved_provider()
+            driver_id = resolve_driver_id(self.config.runtime, driver_id=self.bound_driver_id)
+            await self._apply_resolved_provider(driver_id)
             binding = self.resolve_query_binding()
-            driver = self._create_driver_for_query(iteration)
+            driver = self._create_driver_for_query(iteration, driver_id)
+            self.driver_id = driver_id
             model, driver_env = self.prepare_model_and_env(driver)
             self._resume_next = False
             self._driver = driver
             driver_error = ""
-            async for event in driver.query(
+            stream = driver.query(
                 prompt,
                 iteration=iteration,
                 session_id=self.id,
@@ -303,9 +335,23 @@ class Session:
                 system_prompt=self.config.system_prompt,
                 agent_name=getattr(self.config, "agent_name", "") or "",
                 **({"provider_binding": binding} if binding is not None else {}),
-            ):
+            )
+            async for event in stream:
                 driver_error = await self._process_query_event(event, driver_error)
                 yield event
+        except GeneratorExit:
+            # 外层在 yield 处关闭查询。由 spawn 记录清理异常，避免覆盖原错误或取消。
+            if stream is not None:
+                cleanup = spawn(_close_driver_stream(stream), name=f"close-driver-{self.id}")
+                try:
+                    await finish_before_cancel(
+                        asyncio.wait({cleanup}, timeout=_DRIVER_CLOSE_TIMEOUT_S)
+                    )
+                finally:
+                    if not cleanup.done():
+                        cleanup.cancel()
+                        logger.warning("Driver stream cleanup timed out for session %s", self.id)
+            raise
         except Exception as e:
             async for error_event in self._emit_query_error(e, iteration):
                 yield error_event
@@ -429,20 +475,22 @@ class Session:
             await self.pause_event.wait()
             self.state = SessionState.RUNNING
 
-    def reset(self) -> None:
-        self.state = SessionState.IDLE
-        self.pause_requested = False
-        self.pause_event.set()
-        self._stop_requested = False
+    def reset(self, *, driver_id: str | None = None) -> None:
+        """重新开始时清除旧执行的进度和结局，保留会话本身的身份。"""
+        self.driver_id = driver_id
         self.native_session_id = None
+        self._resume_next = False
+        self._resume_reprompt = False
+        self.current_iteration = 0
+        self.final_loop_status = None
+        self.last_error = None
         self.retry_scheduled_at = None
         self.retry_count = 0
-        self.loop_status = "yes"
-        self.stop_reason = None
         self.loop_hold = None
         self.pending_stage_review = None
         self.last_worker_text = ""
         self.stages_complete = False
+        self._reset_execution_segment(state=SessionState.IDLE)
 
     # ── loop / orchestrator 的公有访问口（受保护运行态经方法读写）──
 
@@ -510,28 +558,29 @@ class Session:
             raise ValueError("Codex session belongs to a different authentication configuration")
         return binding
 
-    def _reset_execution_segment(self) -> None:
+    def _reset_execution_segment(self, *, state: SessionState = SessionState.RUNNING) -> None:
         """按新执行段重置控制标志与状态：超时预算从零计，不沿用上一段耗时。"""
         self.pause_requested = False
         self.pause_event.set()
         self._stop_requested = False
         self.last_stop_reason = None
-        self.state = SessionState.RUNNING
         self.loop_status = "yes"
         self.stop_reason = None
         self.result = None
         self.active_seconds = 0.0
         self._active_since = None
+        self.state = state
 
-    def _create_driver_for_query(self, iteration: int) -> Driver:
+    def _create_driver_for_query(self, iteration: int, driver_id: str) -> Driver:
         from workflow_controller.driver.factory import create_driver
 
-        # iteration 2+ 默认续同一 claude session（保留上下文，让 loop 多轮无缝 +
+        # iteration 2+ 默认续同一原生会话（保留上下文，让 loop 多轮无缝 +
         # handoff 有累积前提）；iteration 1 冷启动；_resume_next（用户点 Resume）强制续。
         should_resume = self._resume_next or (iteration > 1 and self.native_session_id is not None)
         resume_id = self.native_session_id if should_resume else None
         return create_driver(
-            getattr(self.config, "runtime", None),
+            driver_id,
+            driver_id=driver_id,
             cli_wrapper=getattr(self.config, "cli_wrapper", ""),
             permission_mode=getattr(self.config, "permission_mode", "bypassPermissions"),
             resume=resume_id,
@@ -563,16 +612,13 @@ class Session:
             await self.emit_outcome("failed")
         return driver_error
 
-    async def _apply_resolved_provider(self) -> None:
+    async def _apply_resolved_provider(self, runtime: str) -> None:
         """auth_rotator 解析可用 provider 并同步 config（必要时通知回调）。"""
         if self._auth_rotator is None or self.config.provider_index is None:
             return
-        from workflow_controller.driver.factory import resolve_runtime
-
-        runtime = resolve_runtime(getattr(self.config, "runtime", None))
         provider_index = self._auth_rotator.resolve_available_provider(
             self.config.provider_index,
-            runtime=getattr(self.config, "runtime", None),
+            runtime=runtime,
             recorded_home=self.config.codex_subscription_home,
         )
         if provider_index is None:

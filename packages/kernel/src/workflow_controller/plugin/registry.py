@@ -65,7 +65,7 @@ def _event_query_factories(orchestrator: Any) -> dict[str, Any]:
             "last_activity": session.last_activity.isoformat(),
             "current_iteration": session.current_iteration,
             "project_dir": config.get("cwd"),
-            "runtime": config.get("runtime"),
+            "runtime": session.bound_driver_id or config.get("runtime"),
             "model": config.get("model"),
             "agent_name": config.get("agent_name"),
             "initial_prompt": config.get("initial_prompt"),

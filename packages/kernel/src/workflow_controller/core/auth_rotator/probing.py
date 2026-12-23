@@ -266,7 +266,7 @@ async def _consume_worker_probe_stream(
     from workflow_controller.driver.factory import create_driver
     from workflow_controller.session.events import EventType
 
-    driver = create_driver(runtime, for_provider_probe=True)
+    driver = create_driver(runtime, driver_id=runtime, for_provider_probe=True)
     state["driver"] = driver
     model, driver_env = driver.prepare_model_and_env(
         provider.model or "",
@@ -372,11 +372,12 @@ def _compute_provider_fingerprint(
     get_default_url: Callable[[], str],
     include_kind: bool,
     binding: SubscriptionBinding | None,
+    driver_id: str | None = None,
 ) -> str:
     """Compute the capability cache fingerprint for a provider lazily reading default_url."""
-    from workflow_controller.driver.factory import resolve_runtime
+    from workflow_controller.driver.factory import resolve_driver_id
 
-    runtime = resolve_runtime(provider.runtime, default=default_runtime)
+    runtime = resolve_driver_id(provider.runtime or default_runtime, driver_id=driver_id)
     base_url = provider.base_url or ("" if runtime == "codex_cli" else get_default_url())
     model_catalog_path = provider.model_catalog_path or "" if runtime == "codex_cli" else ""
     parts = [

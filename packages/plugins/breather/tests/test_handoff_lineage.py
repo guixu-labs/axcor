@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+from unittest.mock import AsyncMock, Mock
+
 import pytest
 
 from workflow_controller.config.settings import (
@@ -25,6 +27,8 @@ from workflow_controller.config.settings import (
     SessionConfig,
 )
 from workflow_controller.core.orchestrator import Orchestrator
+from workflow_controller.driver.opencode import OpenCodeDriver
+from workflow_controller.plugins.breather.group_handoff import _handoff_agent_config
 from workflow_controller.plugins.breather.handoff import HandoffGenerator
 
 from ._helpers import breather_plugin
@@ -76,6 +80,59 @@ async def test_handoff_sessions_join_workers_run(orch, tmp_path, monkeypatch):
         result["handoff_session_id"],
         result["new_worker_id"],
     }
+
+
+@pytest.fixture
+async def restored_worker(orch, tmp_path, monkeypatch):
+    """模拟请求 Claude、实际运行 OpenCode 的会话在移除环境覆盖后重新读库。"""
+    session = await orch.pool.create(
+        SessionConfig(name="worker", cwd=str(tmp_path), runtime="claude_code", provider_index=2)
+    )
+    await orch.pool.save_binding(session, "opencode", "ses-original")
+    monkeypatch.delenv("WORKFLOW_CONTROLLER_DRIVER", raising=False)
+    assert orch.pool.discard(session.id)
+    return orch.pool.restore_from_store(session.id)
+
+
+async def test_title_update_uses_owner_of_native_id(orch, restored_worker, monkeypatch):
+    """已有原生 ID 只能交给绑定的驱动，即使环境再次改变。"""
+    plugin = breather_plugin(orch)
+    rename = Mock(return_value=True)
+    monkeypatch.setattr(OpenCodeDriver, "update_session_title", rename)
+    monkeypatch.setattr("workflow_controller.plugins.breather.plugin.asyncio.sleep", AsyncMock())
+    monkeypatch.setenv("WORKFLOW_CONTROLLER_DRIVER", "claude_cli")
+    await plugin._update_session_title(restored_worker, "continued")
+    rename.assert_called_once_with("ses-original", "continued")
+
+
+async def test_pending_title_update_skips_restarted_session(orch, restored_worker, monkeypatch):
+    """等待原生记录时换了会话，旧标题不能写到新记录。"""
+    plugin = breather_plugin(orch)
+    rename = Mock()
+
+    async def restart(_delay):
+        """在等待期间模拟同一驱动重新开始。"""
+        restored_worker.native_session_id = "ses-new"
+
+    monkeypatch.setattr(OpenCodeDriver, "update_session_title", rename)
+    monkeypatch.setattr("workflow_controller.plugins.breather.plugin.asyncio.sleep", restart)
+    await plugin._update_session_title(restored_worker, "old title")
+    rename.assert_not_called()
+
+
+async def test_handoff_inherits_driver_and_provider_together(
+    orch, restored_worker, tmp_path, monkeypatch
+):
+    """交接 Agent、整组交接 Agent 和接续 Worker 继承同一对驱动与供应商。"""
+    _fake_activate(orch, monkeypatch)
+    plugin = breather_plugin(orch)
+    plan = plugin._plan_handoff_docs(restored_worker, str(tmp_path))
+    agent = await plugin._start_handoff_agent(restored_worker, str(tmp_path), plan)
+    group = _handoff_agent_config(restored_worker, "batch", tmp_path / "prompt.md")
+    successor = plan.gen.build_new_session_config(restored_worker, tmp_path / "handoff.md")
+    for config in (agent.config, group, successor):
+        assert (config.runtime, config.provider_index) == ("opencode", 2)
+    assert restored_worker.config.runtime == "claude_code"
 
 
 async def test_handoff_config_build_carries_run_id(tmp_path):

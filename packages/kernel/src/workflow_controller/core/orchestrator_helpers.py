@@ -48,7 +48,7 @@ from workflow_controller.session.events import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Iterable
+    from collections.abc import Callable, Iterable
 
     from workflow_controller.config.settings import (
         AppConfig,
@@ -59,6 +59,7 @@ if TYPE_CHECKING:
     from workflow_controller.core.loop import SingleLoopEngine
     from workflow_controller.core.reviewer import HookDecisionEmitter
     from workflow_controller.core.reviewer_service import ReviewerService
+    from workflow_controller.driver.hooks import DriverHooks
     from workflow_controller.driver.protocol import Driver, SubscriptionBinding
     from workflow_controller.event.event_bus import EventBus
     from workflow_controller.session.manager import SessionPool
@@ -81,8 +82,11 @@ class _StagedActivation(NamedTuple):
     config: SessionConfig
     original_config: SessionConfig
     original_native_id: str | None
+    original_driver_id: str | None
+    driver_id: str
     binding: SubscriptionBinding | None
     driver: Driver
+    hooks: DriverHooks
     snapshots_changed: bool
 
 
@@ -221,29 +225,29 @@ async def _apply_staged_session_config(
     session: Session,
     staged: _StagedActivation,
     *,
-    prepare: Callable[[], Awaitable[None]] | None,
+    pool: SessionPool,
     fresh: bool,
-) -> bool:
-    """落定本次激活的配置：回填快照、执行准备步骤、重置会话并钉定订阅家目录。
-
-    返回是否有需要持久化的变化。
-    """
-    changed = staged.snapshots_changed
-    if changed:
+) -> None:
+    """先保存准备好的身份，再更新会话的配置快照。"""
+    home = staged.config.codex_subscription_home
+    if (
+        fresh
+        or staged.snapshots_changed
+        or session.driver_id != staged.driver_id
+        or session.config.codex_subscription_home != home
+    ):
+        await pool.save_binding(
+            session,
+            staged.driver_id,
+            None if fresh else session.native_session_id,
+            config=staged.config,
+            fresh=fresh,
+        )
+    if staged.snapshots_changed:
         session.config.provider_index = staged.config.provider_index
         session.config.model = staged.config.model
         session.config.reviewer = staged.config.reviewer
-    if prepare is not None:
-        await prepare()
-    if fresh:
-        session.reset()
-    subscription_home = str(staged.binding.home) if staged.binding is not None else None
-    if fresh or session.config.codex_subscription_home != subscription_home:
-        session.config.codex_subscription_home = subscription_home
-        if subscription_home:
-            session.config.runtime = "codex_cli"
-        changed = True
-    return changed
+    session.config.codex_subscription_home = home
 
 
 async def _await_loop_task_registration(
@@ -825,7 +829,7 @@ def _build_file_change_context(
         workflow_controller_session_id=session_id,
         native_session_id=str(data.get("native_session_id") or "") or session.native_session_id,
         parent_native_session_id=str(data.get("parent_session_id") or "") or None,
-        runtime=session.config.runtime or config.runtime,
+        runtime=session.bound_driver_id or session.config.runtime or config.runtime,
         model=session.config.model,
         agent_name=str(data.get("agent_type") or "") or session.config.agent_name or None,
         tool_name=str(data.get("tool_name", "")),

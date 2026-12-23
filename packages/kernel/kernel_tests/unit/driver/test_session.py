@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import asyncio
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -23,6 +24,7 @@ from workflow_controller.driver import factory
 from workflow_controller.driver.codex import CodexCLIDriver
 from workflow_controller.driver.protocol import Driver
 from workflow_controller.driver.provider_env_builder import ProviderSettings
+from workflow_controller.session.manager import SessionPool
 from workflow_controller.session.session import Session, SessionState
 
 
@@ -923,3 +925,102 @@ def test_from_cli_message_rate_limit_event_missing_info_returns_empty_dict() -> 
     assert ev.event_type == EventType.RATE_LIMIT
     assert ev.data["limit_signal"]["kind"] == "unknown"
     assert ev.data["raw"] == {}
+
+
+@pytest.mark.parametrize(
+    ("requested", "stored", "native_id", "expected"),
+    [
+        ("claude_cli", "opencode", "ses-native", "opencode"),
+        (None, "claude_cli", "cc-native", "claude_cli"),
+        ("claude_code", None, "sdk-native", "claude_sdk"),
+        ("claude_cli", None, None, "dsh"),
+        (None, "opencode", None, "opencode"),
+    ],
+)
+async def test_restored_driver_selection(monkeypatch, requested, stored, native_id, expected):
+    """恢复已绑定、旧格式及无原生 ID 记录，核对创建驱动实际收到的 ID。"""
+    from workflow_controller.driver.cli_base import CLIDriverBase
+    from workflow_controller.session.events import Event, EventType
+
+    session = Session(config=SessionConfig(name="worker", runtime=requested))
+    session.native_session_id = native_id
+    session.driver_id = stored
+    row = SessionPool._roster_fields(session)
+    if stored is None:
+        row["config_json"] = session.config.model_dump_json()
+    monkeypatch.setenv("WORKFLOW_CONTROLLER_DRIVER", "dsh")
+    pool = SessionPool()
+    assert pool._restore_session_from_entry(row)
+    restored = pool.get(session.id)
+    assert restored is not None
+    assert restored.config.runtime == requested
+    assert restored.driver_id == (expected if native_id or stored else None)
+    await restored.resume()
+    queries = []
+
+    async def capture(driver, prompt, **kwargs):
+        """记录实际驱动与它接收的原生 ID，跳过外部调用。"""
+        queries.append((type(driver), driver._resume))
+        yield Event.create(restored.id, 1, EventType.STEP_FINISH)
+
+    monkeypatch.setattr(CLIDriverBase, "query", capture)
+    async for _ in restored.query("offline"):
+        pass
+    assert restored.driver_id == expected
+    assert queries == [(type(factory.create_driver(driver_id=expected)), native_id)]
+
+
+@pytest.mark.parametrize(
+    "fresh, native_id", [(False, "other"), (True, "other"), (True, "original")]
+)
+async def test_save_binding_rejects_direct_native_id_replacement(fresh, native_id):
+    """禁止跳过旧路由释放，也不能在重新开始时静默丢弃传入的 ID。"""
+    session = Session()
+    session.native_session_id = "original"
+    with pytest.raises(ValueError, match="native session ID"):
+        await SessionPool().save_binding(session, "claude_sdk", native_id, fresh=fresh)
+    assert session.native_session_id == "original"
+
+
+async def test_rollback_failure_surfaces_after_cancellation():
+    """取消后恢复旧记录失败时，应报告持久化错误。"""
+    pool, session, router = SessionPool(), Session(), AsyncMock()
+    session.driver_id = "opencode"
+    session.native_session_id = "ses-old"
+    router.store_session.side_effect = [None, OSError("restore failed")]
+    pool.set_event_router(router)
+    pool.set_affiliation_hook(
+        None, release_native_route=AsyncMock(side_effect=asyncio.CancelledError)
+    )
+    with pytest.raises(RuntimeError, match="Failed to restore driver binding"):
+        await pool.save_binding(session, "claude_sdk", None, fresh=True)
+    assert (session.driver_id, session.native_session_id) == ("opencode", "ses-old")
+
+
+async def test_cancelled_roster_write_finishes_before_rebinding():
+    """普通写入收到连续取消仍须等已发出的旧快照写完，才能提交新绑定。"""
+    started, proceed = asyncio.Event(), asyncio.Event()
+    writes = []
+
+    async def store(sid, **fields):
+        """保留调用时的快照，控制首次写入的完成时间。"""
+        if not started.is_set():
+            started.set()
+            await proceed.wait()
+        writes.append(fields["native_session_id"])
+
+    pool, session = SessionPool(), Session()
+    pool.set_event_router(Mock(store_session=store))
+    session.native_session_id = "old"
+    write = asyncio.create_task(pool.persist(session))
+    await asyncio.wait_for(started.wait(), 5)
+    write.cancel()
+    await asyncio.sleep(0)
+    write.cancel()
+    reset = asyncio.create_task(pool.save_binding(session, "claude_sdk", None, fresh=True))
+    await asyncio.sleep(0)
+    proceed.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(write, 5)
+    await asyncio.wait_for(reset, 5)
+    assert writes == ["old", None]

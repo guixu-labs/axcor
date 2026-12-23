@@ -10,6 +10,34 @@
 | `Driver.query(...)` | 每轮执行前只读检查当前必需条件。条件缺失、禁用或失效时发出查询错误，本轮不得启动执行。 |
 | `Driver.prepare_and_query(...)` | 直接调用且允许首次准备时使用。参数名称、类型和默认值与 `query()` 一致。首次执行复用同一准备逻辑，再进入与 `query()` 相同的检查、执行和清理路径。此 Driver 对同一执行上下文的后续调用只复查。 |
 
+## 会话恢复时的驱动选择
+
+会话请求的 `runtime` 和实际执行的 `driver_id` 分开保存。例如，请求 `claude_code` 时若 `WORKFLOW_CONTROLLER_DRIVER=opencode`，首次执行会产生 OpenCode 原生会话。进程重启后即使移除环境变量，`resume_session()` 也必须把这个原生 ID 交还 OpenCode。
+
+1. 新会话或显式重新开始时，工厂按环境、请求和默认配置选择驱动。已有绑定时 `create_driver(driver_id=...)` 直接使用该键。`claude_code` 是 `claude_sdk` 的别名。激活时 `_StagedActivation.driver_id` 保存选定的工厂键，准备副本和原配置中的 `runtime` 都保留请求值。供应商检查、Hook、执行准备和逐轮查询共用同一选择。独立调用 `Session.query()` 时，查询前选定驱动，构造成功后才记录该键。
+2. `Orchestrator._activate_session()` 在准备副本上校验。准备失败或取消保留旧身份，重试重新校验。显式重新开始成功后清除旧原生 ID。新绑定写入失败时不能启动新一轮。处理驱动的启动事件时登记原生 ID，延迟到达的旧通知不得覆盖新绑定。
+3. `SessionPool` 把实际驱动键写入会话行的 `config_json`，与 `native_session_id` 一起读回。导入原生会话时按来源驱动绑定。旧行有原生 ID 但缺失驱动键时沿用已记录的 runtime，缺少选择依据时按原规则解析。
+4. `SessionAPI.effective_runtime()` 优先读取内存或持久化的绑定。历史配置损坏时，运行时查询回落到默认选择，转录定位和执行恢复仍校验配置。读取历史、导出或查询已移出内存的会话不会启动执行。恢复时仍逐次检查权限与已记录的认证目录。文件变更记录和检查点回放同样使用规范化的驱动键。
+   - 已保存的 `driver_id` 为空白字符串、类型错误，或已有原生 ID 却显式存为 `null` 时，`SessionPool` 仅保留只读历史，列表和详情通过 `error` 提示绑定损坏。启动恢复不创建可执行会话，也不改写原记录。回收隐式 Run 及原生 ID 路由前，须确认数据库中确实没有对应会话行。
+   - 对这类记录，Session 和 Run 拒绝续跑和消息注入，不写手动消息事件。Run 导出标记转录缺失，Agent Traceback 不预填驱动，回放预检返回错误。不能按请求的 `runtime` 或环境覆盖推测原生 ID 的归属。
+5. Breather 更新已有会话标题时，用绑定的驱动操作原生 ID。普通交接、整组交接和接续 Worker 都是新会话，继承父会话的实际运行时和供应商索引，不复用父会话的原生 ID。尚未绑定的父会话沿用配置中的运行时。
+
+供应商探测和缓存指纹都使用工厂解析后的驱动键。来自配置、环境覆盖或已保存绑定的 `claude_code` 与 `claude_sdk` 共用验证结果，切换到其他驱动则需要独立验证。`ensure_provider_capability()` 收到 `runtime` 时，对 Worker 和 Reviewer 都检查供应商是否匹配。使用独立供应商的 Reviewer 不传入 Worker 的运行时。
+
+Claude CLI 的 OAuth 健康检查固定使用 Claude CLI，即使新会话配置了其他默认驱动。
+
+### 重新开始时如何保存会话和 Hook 路由
+
+`restart_session()` 完成驱动准备后，先在副本上清除旧原生 ID 和上一轮的停止原因、结果、错误、计时和迭代进度。保存到 `sessions` 的第一条新绑定记录已经是待启动状态。即使 Reviewer 随后启动失败，也能读回一致的驱动和执行状态。普通续跑保留迭代进度。
+
+`ITERATION_START` 经 `Orchestrator._register_session()` 登记原生 ID，先写 `run_sessions` 再更新内存映射。登记与清除按会话串行执行。登记途中收到取消时，等待已经开始的写入和映射更新完成后再释放会话锁，避免后台写入晚于重置。已有绑定时忽略其他 ID，重新开始期间的旧事件也不能重新占用路由。换绑必须先清除旧 ID，再由新一轮登记，`fresh=True` 不接受原生 ID。
+
+会话执行中的首次原生 ID 保存或路由登记失败时，停止本轮执行，记录错误并发出一次 `failed` 结局。存储可写时同步保存失败状态。若已保存原生 ID，重试仍使用它。提前结束查询时，Session 等待直接驱动流提供的 `aclose()`，超时则取消清理。清理异常只记日志，保留原来的失败结局或取消。
+
+普通会话写入与绑定变更共用会话锁。普通写入在锁内读取会话快照，取消时等待已提交的写操作结束，防止旧快照覆盖重新开始后的身份。
+
+清理旧 Hook 路由时，只清除 `run_sessions` 中仍指向该原生 ID 的绑定。成功后再移除内存映射。若清理期间取消，等待 SQLite 写入结束，恢复本次清除且尚未转给其他会话的路由，再恢复原会话记录。回滚成功后透传取消，回滚失败则向调用方报告恢复错误。
+
 ## 职责与状态
 
 - `Orchestrator.start_session_with_config()`、`play_session()`、`resume_session()`、`continue_session()` 和 `restart_session()` 均经 `_activate_session()` 进入 Session 执行准备。Orchestrator 暂存 Worker/Reviewer 配置，选定供应商绑定后准备受管 hooks。Session 将拟生效的目录、供应商配置、执行环境和 hook 回调交给 `Driver.prepare_execution()`。Driver 成功返回就绪或抛出错误。

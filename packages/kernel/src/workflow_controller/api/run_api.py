@@ -37,6 +37,7 @@ from workflow_controller.core.runs import (
     RunNotFoundError,
     SessionNotInRunError,
 )
+from workflow_controller.session.manager import InvalidDriverBindingError
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -315,7 +316,7 @@ class RunAPI:
             raise RunApiSessionNotFoundError(e.args[0] if e.args else session_id) from e
         except RunNotFoundError as e:
             raise RunApiNotFoundError(e.args[0] if e.args else run_id) from e
-        except MemberResumeDeniedError as e:
+        except (MemberResumeDeniedError, InvalidDriverBindingError) as e:
             raise RunApiInvalidStateError(str(e)) from e
 
     async def stop_session(self, run_id: str, session_id: str) -> None:
@@ -335,6 +336,8 @@ class RunAPI:
             raise RunApiSessionNotFoundError(e.args[0] if e.args else session_id) from e
         except RunNotFoundError as e:
             raise RunApiNotFoundError(e.args[0] if e.args else run_id) from e
+        except InvalidDriverBindingError as e:
+            raise RunApiInvalidStateError(str(e)) from e
 
     async def send_session(
         self,
@@ -355,7 +358,7 @@ class RunAPI:
             raise RunApiSessionNotFoundError(e.args[0] if e.args else session_id) from e
         except RunNotFoundError as e:
             raise RunApiNotFoundError(e.args[0] if e.args else run_id) from e
-        except MemberResumeDeniedError as e:
+        except (MemberResumeDeniedError, InvalidDriverBindingError) as e:
             raise RunApiInvalidStateError(str(e)) from e
 
     async def request_driver_op(

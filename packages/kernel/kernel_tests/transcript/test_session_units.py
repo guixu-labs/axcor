@@ -370,6 +370,8 @@ def test_resolve_roster_source_runtime_matrix(tmp_path: Path, monkeypatch) -> No
     # per-session runtime 缺省回落全局默认
     opencode = resolve_roster_source(row, default_runtime="opencode")
     assert (opencode.kind, opencode.framework) == ("opencode-db", "opencode")
+    bound = {"runtime": "claude_code", "driver_id": "opencode", "cwd": "/w/x"}
+    assert resolve_roster_source(row | {"config_json": json.dumps(bound)}) == opencode
     claude = resolve_roster_source(
         row | {"config_json": json.dumps({"runtime": "claude_code", "cwd": "/w/x"})},
         default_runtime="opencode",
@@ -379,6 +381,16 @@ def test_resolve_roster_source_runtime_matrix(tmp_path: Path, monkeypatch) -> No
     direct = resolve_transcript_source("ses_m", runtime="claude_cli", cwd="/a")
     assert direct.path.name == "ses_m.jsonl"
     assert resolve_transcript_source(None, runtime="opencode") is None
+
+
+@pytest.mark.parametrize("invalid", [None, "", "  ", 7, False])
+def test_damaged_binding_has_no_export_source(invalid) -> None:
+    """不能按请求或默认驱动给损坏的绑定寻找转录。"""
+    row = {
+        "native_session_id": "ses_original",
+        "config_json": json.dumps({"driver_id": invalid, "runtime": "claude_code"}),
+    }
+    assert resolve_roster_source(row, default_runtime="opencode") is None
 
 
 def test_codex_source_uses_newest_main_rollout(tmp_path: Path) -> None:
