@@ -48,6 +48,7 @@ from workflow_controller.plugin.run_export import (
 from workflow_controller.store.run_events_cursor import RunEventsCursor
 from workflow_controller.transcript import (
     resolve_roster_source,
+    write_dsh_session,
     write_opencode_session,
     write_opencode_subagents,
 )
@@ -251,6 +252,8 @@ class RunExportService:
             written = source.path.is_file()
             if written:
                 shutil.copyfile(source.path, jsonl_path)
+        elif source.kind == "dsh-jsonl":
+            written = write_dsh_session(source.path, jsonl_path, source.cwd)
         else:
             written = write_opencode_session(source.path, native, jsonl_path)
         if not written:
@@ -522,7 +525,9 @@ class RunExportService:
             if row.get("native_session_id"):
                 native_of[sid] = row["native_session_id"]
         native_roster = {
-            native_of[sid]: row for sid, row in request.roster.items() if sid in native_of
+            native_of[sid]: {**row, "native_session_id": native_of[sid]}
+            for sid, row in request.roster.items()
+            if sid in native_of
         }
         unresolved = _has_unresolved_sessions(contribution, native_of)
         run = request.run

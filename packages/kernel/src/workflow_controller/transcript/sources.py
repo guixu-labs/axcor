@@ -16,7 +16,7 @@
 
 claude 系 runtime 为原生 jsonl（~/.claude/projects/<cwd 编码>/
 <native_session_id>.jsonl），codex 为 workspace rollout，opencode 为
-opencode.db（定位优先级见 find_opencode_db）。
+opencode.db（定位优先级见 find_opencode_db），DSH 为工作区下的 v4 日志。
 """
 
 from __future__ import annotations
@@ -29,6 +29,8 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+
+from .dsh import resolve_dsh_path
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -43,9 +45,10 @@ _USER_HOME_ROOTS = (Path("/home"), Path("/Users"))
 class TranscriptSource:
     """定位到的转录源（framework 值供 meta.json 元数据使用）。"""
 
-    framework: str  # "claude-code" | "codex" | "opencode"
-    kind: str  # "claude-jsonl" | "codex-jsonl" | "opencode-db"
+    framework: str
+    kind: str
     path: Path
+    cwd: str = ""
 
 
 def claude_config_dirs(
@@ -326,6 +329,15 @@ def resolve_transcript_source(
         if capture is None:
             raise ValueError(f"cpx capture file not found for session {native_session_id}")
         return TranscriptSource("claude-code", "claude-jsonl", capture)
+    if runtime == "dsh":
+        if not cwd:
+            return None
+        try:
+            workspace = str(Path(cwd).expanduser().resolve())
+            path = resolve_dsh_path(native_session_id, workspace, env)
+        except (OSError, RuntimeError, ValueError, TypeError):
+            return None
+        return TranscriptSource("dsh", "dsh-jsonl", path, workspace) if path else None
     if runtime in _CLAUDE_RUNTIMES:
         if not cwd:
             raise ValueError("Session has no cwd")

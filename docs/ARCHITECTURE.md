@@ -512,7 +512,7 @@ class RunRecord:
   经驱动工厂的可选方法 `export_contribution`（SDK 协议 `plugin/run_export.py`）
   把工作流方言翻译交给 format 所有者，核心只做账面装配、会话单元生产、
   结构校验与确定性写包（同 run 并发导出经进程内 run 级锁串行，发布走备份换名——
-  任意失败点保留最近一次可用包）；会话单元格式统一 claude-jsonl——claude 直拷、
+  任意失败点保留最近一次可用包）；Claude 与 Codex 原生 JSONL 直拷，DSH v4 原样解压或直拷，
   opencode 经 `workflow_controller.transcript` 转换轨（读取面 v1/v2 双轨：按会话落表探测
   `session_v2`/`session_message`，miss 回落旧三表，多 runtime 演进见设计稿 §16）；
   产物落 run 根 `export/{run_id}-bundle/`，任意非
@@ -520,6 +520,20 @@ class RunRecord:
   503，不落 run 任何状态）。`archive_name` 只取文件名（basename），落点限定在 run 根
   `export/` 内，绝对路径与 `..` 一律压平。路由经 CoreAPI 新增的 RunAPI
   子 API 操作，不直摸 orchestrator（依赖门禁）。
+- **DSH 会话导出**。启动与恢复不探测日志。执行时 DSH 的 `sessionId` 经
+  `ITERATION_START` 进入 Orchestrator，首次绑定写 Session 和 roster，每次登记更新
+  `run_sessions`。续跑沿用原生 ID，新建重试成员独立绑定，Executor 和 Verifier
+  都按成员导出。保留 `api.run.export_run(run_id)` → `RunExportService` →
+  `resolve_roster_source`，新增转录层 `write_dsh_session` 写
+  `sessions/<sid>.native/<sid>.jsonl`，meta 标明 `dsh`，不改变 v1 schema。
+  导出按 Driver 合并环境后的 DSH_HOME、WFC_DSH_HOME 定位，缺省仅为历史日志
+  使用有效 HOME/.dsh。Driver 仍要求显式配置。Claude 跨用户扫描开关不扩大 DSH 权限。
+  仅打开 SDK 编码工作区内指定 ID 的固定文件，拒绝链接，复核 v4 头与 cwd。
+  日志头与事件均须以换行符结束，事件序号须为从 0 开始连续递增的整数，拒绝布尔值。
+  逐行保留原字节，多帧解压需读到完整帧尾。缺失、损坏或读取时变化的主日志
+  置 location=null 并列入 missing，重导时重新检查。取消及写盘失败沿用暂存清理与原子发布。
+  原生子代理只跟随父日志 `subagent/catalog` 引用并核对 origin 和 parentSession，
+  保留 descriptor，按已有 subagents/ 附属单元尽力导出，不推断图节点间的血缘。
 - **与 Graph Runner 的关系**：graph 插件的 `graph_id` 维持插件级身份不动；runs 是宿主级
   公共记账（多解释器共享同一账面，消费者按 run_id 聚合）。目标形态是 graph 并入 run
   （graph_id 降级为 run 上的 label），见下文[两层协调器章程](#两层协调器章程目标架构)。

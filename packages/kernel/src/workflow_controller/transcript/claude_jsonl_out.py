@@ -111,6 +111,12 @@ def _write_subagent_unit(conn: sqlite3.Connection, sub: sqlite3.Row, session_dir
         ),
         encoding="utf-8",
     )
+    write_subagent_meta(sub_dir, sub["id"], sub_name)
+    return True
+
+
+def write_subagent_meta(sub_dir: Path, sid: str, sub_name: str) -> None:
+    """为附属会话写入 Bundle 通用的子代理元数据。"""
     sub_meta = {
         "toolUseId": None,
         "name": sub_name,
@@ -122,15 +128,14 @@ def _write_subagent_unit(conn: sqlite3.Connection, sub: sqlite3.Row, session_dir
                 "toolUseId": None,
                 "name": sub_name,
                 "agentType": None,
-                "subagentSessionId": sub["id"],
+                "subagentSessionId": sid,
             },
         },
     }
-    (sub_dir / f"{sub['id']}.meta.json").write_text(
+    (sub_dir / f"{sid}.meta.json").write_text(
         json.dumps(sub_meta, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
-    return True
 
 
 def write_opencode_subagents(db_path: Path, session_id: str, session_dir: Path) -> int:

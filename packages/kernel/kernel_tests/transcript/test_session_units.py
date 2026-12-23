@@ -686,3 +686,51 @@ def test_dual_write_db_reads_both_schemas(tmp_path: Path) -> None:
     assert write_opencode_session(db_path, "ses_old", tmp_path / "o.jsonl") is True
     assert write_opencode_session(db_path, "ses_new", tmp_path / "n.jsonl") is True
     assert (tmp_path / "o.jsonl").read_bytes() == (tmp_path / "n.jsonl").read_bytes()
+
+
+def test_dsh_source_confined_to_explicit_workspace(tmp_path: Path, monkeypatch) -> None:
+    """扫描开关不能扩大 DSH 根，非法 ID、目录链接与文件链接均拒绝。"""
+    monkeypatch.delenv("DSH_HOME", raising=False)
+    monkeypatch.setenv("WFC_DSH_HOME", str(tmp_path))
+    root = tmp_path / "sessions" / "--a-b--"
+    session = root / "session-ok"
+    session.mkdir(parents=True)
+    log = session / "session.v4.jsonl"
+    log.touch()
+    (root / "linked").symlink_to(session, target_is_directory=True)
+    (root / "file").mkdir()
+    (root / "file" / log.name).symlink_to(log)
+    for scan in (False, True):
+        for sid in (
+            "",
+            ".",
+            "..",
+            "../session-ok",
+            "/session-ok",
+            "x\\y",
+            "x\0",
+            "*",
+            "linked",
+            "file",
+        ):
+            assert (
+                resolve_transcript_source(sid, runtime="dsh", cwd="/a/b", scan_user_homes=scan)
+                is None
+            )
+        source = resolve_transcript_source(
+            "session-ok", runtime="dsh", cwd="/a/b", scan_user_homes=scan
+        )
+        assert source and source.path == log
+        assert (
+            resolve_transcript_source(
+                "session-ok",
+                runtime="dsh",
+                cwd="/a/b",
+                env={"DSH_HOME": str(tmp_path / "empty")},
+                scan_user_homes=scan,
+            )
+            is None
+        )
+    root.rename(tmp_path / "other")
+    root.symlink_to(tmp_path / "other", target_is_directory=True)
+    assert resolve_transcript_source("session-ok", runtime="dsh", cwd="/a/b") is None

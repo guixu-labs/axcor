@@ -22,12 +22,18 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sys
 import zipfile
 from datetime import UTC
 from pathlib import Path
 from typing import Any
 
 import pytest
+
+if sys.version_info >= (3, 14):
+    from compression import zstd
+else:
+    from backports import zstd
 
 from workflow_controller.core.run_export import (
     BUNDLE_SCHEMA,
@@ -931,3 +937,176 @@ def test_tree_counts_sessions() -> None:
     assert members == 5  # workflow 成员自身也计入（s1/p1/w1/s2/s3）
     assert relations == 1
     assert sessions == 3
+
+
+def _dsh_log(sid: str, *events: tuple[str, dict], **fields: Any) -> bytes:
+    """生成脱敏 v4 日志，使用含空格和非 BMP 码点的工作目录。"""
+    records = [
+        {"type": "session", "version": 4, "id": sid, "createdAt": 1000, "cwd": "/demo 🚀", **fields}
+    ]
+    records.extend(
+        {"type": kind, "seq": i, "time": 1001 + i, "data": data}
+        for i, (kind, data) in enumerate(events)
+    )
+    return "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in records).encode()
+
+
+async def test_dsh_native_bundle_after_retry_and_resume(tmp_path: Path, monkeypatch) -> None:
+    """重试新成员和续跑同一成员均按原生 ID 导出，子代理只跟随真实父会话。"""
+    monkeypatch.setenv("WFC_DSH_HOME", str(tmp_path / "wrong"))
+    service, store, events = _make_service(tmp_path)
+    run = await store.create("", "", kind=RunKind.CONTAINER)
+    config = json.dumps(
+        {
+            "runtime": "dsh",
+            "cwd": "/demo 🚀",
+            "env_overrides": {"DSH_HOME": str(tmp_path), "API_KEY": "never-export"},
+        }
+    )
+    workspace = tmp_path / "sessions" / "--demo~0020~D83D~DE80--"
+    logs = {
+        "session-first": _dsh_log("session-first", ("turn/error", {"message": "retry"})),
+        "session-retry": _dsh_log(
+            "session-retry",
+            (
+                "user/message",
+                {"source": {"kind": "user"}, "content": [{"type": "text", "text": "检查"}]},
+            ),
+            (
+                "assistant/message",
+                {
+                    "model": "demo",
+                    "message": {
+                        "role": "assistant",
+                        "content": [
+                            {"type": "tool-call", "id": "call", "name": "check", "input": {}}
+                        ],
+                    },
+                    "usage": {"inputTokens": 12, "outputTokens": 3, "totalTokens": 15},
+                },
+            ),
+            (
+                "tool/result",
+                {"message": {"toolCallId": "call", "content": [{"type": "text", "text": "ok"}]}},
+            ),
+            (
+                "subagent/catalog",
+                {"version": 1, "childId": "child", "childCreatedAt": 1003, "mode": "one-shot"},
+            ),
+            ("subagent/catalog", {"childId": "unrelated"}),
+        ),
+        "session-verify": _dsh_log("session-verify", ("permission/preset", {"preset": "default"})),
+    }
+    for i, (sid, body) in enumerate(logs.items()):
+        member = f"member{i}"
+        await store.attach_session(
+            run.run_id, member, role="verifier" if i == 2 else "executor", native_session_id=sid
+        )
+        await _add_session_roster(events, member, sid if i != 2 else "", config_json=config)
+        (workspace / sid).mkdir(parents=True)
+        if i == 1:
+            (workspace / sid / "session.v4.jsonl.zstd").write_bytes(
+                zstd.compress(body[:30]) + zstd.compress(body[30:])
+            )
+        else:
+            (workspace / sid / "session.v4.jsonl").write_bytes(body)
+    await store.set_session_native_id("member1", "session-retry")
+    for child, parent in (("child", "session-retry"), ("unrelated", "other")):
+        (workspace / child).mkdir()
+        (workspace / child / "session.v4.jsonl").write_bytes(
+            _dsh_log(
+                child,
+                ("subagent/descriptor", {"version": 3, "mode": "one-shot", "provider": "spawn"}),
+                origin="subagent",
+                parentSession=parent,
+            )
+        )
+    for _ in range(2):
+        result = await service.export_run(run.run_id)
+        assert result["exportDataComplete"] and not result["missing_sessions"]
+        bundle = Path(result["path"])
+        validate_bundle(bundle)
+        manifest = json.loads((bundle / "workflow.json").read_bytes())
+        assert {m["id"]: m["sessionId"] for m in manifest["data"]["members"]} == {
+            f"s_member{i}": sid for i, sid in enumerate(logs)
+        }
+        for sid, body in logs.items():
+            unit = bundle / "sessions" / f"{sid}.native"
+            assert (unit / f"{sid}.jsonl").read_bytes() == body
+            assert (
+                json.loads((unit / f"{sid}.meta.json").read_bytes())["x_context_bay"]["data"][
+                    "framework"
+                ]
+                == "dsh"
+            )
+        subs = bundle / "sessions/session-retry.native/subagents"
+        assert {p.name for p in subs.iterdir()} == {"child.jsonl", "child.meta.json"}
+        assert (subs / "child.jsonl").read_bytes() == (
+            workspace / "child/session.v4.jsonl"
+        ).read_bytes()
+        assert all(b"never-export" not in p.read_bytes() for p in bundle.rglob("*") if p.is_file())
+
+
+async def test_dsh_incomplete_snapshots_and_recovery(tmp_path: Path, monkeypatch) -> None:
+    """隔离 HOME 下缺失、错配、截断及坏帧均不发布半份日志，补齐后可重导。"""
+    for key in ("DSH_HOME", "WFC_DSH_HOME"):
+        monkeypatch.delenv(key, raising=False)
+    service, store, events = _make_service(tmp_path, default_runtime="dsh")
+    run = await store.create("", "", kind=RunKind.CONTAINER)
+    await store.attach_session(run.run_id, "s")
+    await _add_session_roster(
+        events,
+        "s",
+        "native",
+        config_json=json.dumps({"cwd": "/demo 🚀", "env_overrides": {"HOME": str(tmp_path)}}),
+    )
+    folder = tmp_path / ".dsh/sessions/--demo~0020~D83D~DE80--/native"
+    folder.mkdir(parents=True)
+    event = ("sandbox/mode", {"mode": "default"})
+    body = _dsh_log("native", event)
+    pair = _dsh_log("native", event, event)
+    invalid_logs = [
+        _dsh_log("native").removesuffix(b"\n"),
+        body.removesuffix(b"\n"),
+        body.replace(b'"seq": 0', b'"seq": 1'),
+        pair.replace(b'"seq": 1', b'"seq": 2'),
+        pair.replace(b'"seq": 1', b'"seq": 0'),
+        pair.replace(b'"seq": 1', b'"seq": true'),
+    ]
+    for name, content in [
+        ("jsonl", None),
+        ("jsonl", b""),
+        ("jsonl", _dsh_log("wrong")),
+        ("jsonl", _dsh_log("native", cwd="/other")),
+        ("jsonl", body + b'{"type":'),
+        *(("jsonl", log) for log in invalid_logs),
+        *(("jsonl.zstd", zstd.compress(log)) for log in invalid_logs),
+        ("jsonl.zstd", b"invalid"),
+        ("jsonl.zstd", zstd.compress(body) + zstd.compress(b"\n")[:5]),
+    ]:
+        path = folder / f"session.v4.{name}"
+        if content is not None:
+            path.write_bytes(content)
+        result = await service.export_run(run.run_id)
+        assert not result["exportDataComplete"] and result["missing_sessions"] == ["native"]
+        bundle = Path(result["path"])
+        validate_bundle(bundle)
+        assert not list((bundle / "sessions").iterdir())
+        path.unlink(missing_ok=True)
+    path.write_bytes(zstd.compress(body))
+    assert (await service.export_run(run.run_id))["exportDataComplete"]
+
+    read = zstd.ZstdFile.readline
+
+    def append_after_header(stream):
+        """模拟 DSH 在导出期间追加一帧完整事件。"""
+        line = read(stream)
+        if b'"type": "session"' in line:
+            with path.open("ab") as writer:
+                writer.write(zstd.compress(pair[len(body) :]))
+        return line
+
+    with monkeypatch.context() as patch:
+        patch.setattr(zstd.ZstdFile, "readline", append_after_header)
+        assert (await service.export_run(run.run_id))["missing_sessions"] == ["native"]
+    assert (await service.export_run(run.run_id))["exportDataComplete"]

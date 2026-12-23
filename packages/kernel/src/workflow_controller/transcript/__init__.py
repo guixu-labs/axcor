@@ -12,16 +12,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""中性转录层：转录源定位与 claude-jsonl / opencode.db 编解码。
+"""中性转录层：转录源定位、原生会话导出与 claude-jsonl / opencode.db 编解码。
 
-只依赖标准库，供内核 run 导出与领域上传面共同消费，不反向依赖其他
-workflow_controller 包。
+供内核 run 导出与领域上传面共同消费，不反向依赖其他 workflow_controller 包。
+Python 3.14 前使用 backports.zstd 读取 DSH 多帧日志。
 """
 
 from workflow_controller.transcript.claude_jsonl_out import (
     write_opencode_session,
     write_opencode_subagents,
 )
+from workflow_controller.transcript.dsh import write_dsh_session
 from workflow_controller.transcript.opencode_store import (
     BUSY_TIMEOUT_MS,
     fetch_rows,
@@ -58,6 +59,7 @@ __all__ = [
     "parse_part",
     "resolve_roster_source",
     "resolve_transcript_source",
+    "write_dsh_session",
     "write_opencode_session",
     "write_opencode_subagents",
 ]

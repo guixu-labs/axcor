@@ -3,7 +3,7 @@ type: design
 title: "DSH Headless Runtime Driver 设计"
 status: Draft
 created: 2026-12-01
-updated: 2026-12-08
+updated: 2026-12-20
 ---
 
 # DSH Headless Runtime Driver 设计
@@ -177,3 +177,30 @@ DSH 可能在无法完整统计时省略 `step_end.usage`；此时 WFC 仍发 `S
 - 参数：system_prompt、agent_name、未知 permission mode、cli_wrapper fail-closed；max_turns 和工具 allowlist 作为兼容提示忽略。
 - Graph：agent pause → stopped，resume → running/completed，已 passed 节点不重跑。
 - 有 DSH runtime 时执行 `dsh --profile headless --json` smoke test；无模型凭据时使用本地 mock model，不伪造外部模型通过。
+
+## 9. Workflow Bundle v1 与 Insight 兼容性
+
+导出边界见 [架构说明](../ARCHITECTURE.md)。原生正文不经过 Claude 消息转换。
+DSH 与 OpenCode 共用子代理元数据写入函数，正文按各自格式写入。
+父日志中的 catalog 提供候选子 ID，子日志头确认血缘，descriptor 只作为原生事件保留。
+缺少 catalog 时不遍历工作区猜测子会话。主会话完整性按 Graph 成员计算。
+
+在 npm 发布包 `cannbot-insight@1.0.11` 的源码上复现：
+
+1. 在仓根运行 `sample=$(mktemp -d)`，再运行
+   `uv run pytest -k test_dsh_native_bundle_after_retry_and_resume --basetemp="$sample"`。
+   用 `find "$sample" -name workflow.json` 找到 Bundle。样例使用合成事件，不需要模型。
+2. 在发布包中调用 `src/lib/run/schema-validate.ts` 的
+   `validateWithBundleSchema(bundleDir, manifest)`，结果为 `ok: true`。
+3. 对 `sessions/session-retry.native` 调用 `src/lib/run/bundle-payload.ts` 的
+   `resolveSessionPayload(unitDir, "session-retry")`，返回 `claude-jsonl`。
+   `src/lib/run/import-service.ts` 把该类型交给导入流程。
+   `src/lib/ingest/adapters/registry.ts` 使用的 `dsh-detect.ts` 对
+   `session-retry.jsonl` 返回 false。强制调用 `dsh-bridge/native/source.ts`
+   的 `readSession(path, "session-retry")` 也只得到 0 条交互。
+4. 将同一正文单独复制为 `session-retry/session.v4.jsonl` 再测，
+   检测返回 true，读取到 2 条交互。此对照文件不放入 Bundle。
+
+建议消费侧在 Bundle 上下文中核对 `x_context_bay.data.framework`、目录 SID、文件名和 v4 头的 id，
+将匹配的正文分派到 dsh-native，并让 native reader 接受该路径及同单元下的
+`subagents/<childId>.jsonl`，按 parentSession 建链。保留普通目录的固定文件名规则。

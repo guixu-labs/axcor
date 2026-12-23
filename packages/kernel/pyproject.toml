@@ -31,6 +31,7 @@ classifiers = [
 dependencies = [
     "aiohttp>=3.9",
     "anyio>=4.0",
+    "backports.zstd>=1.0.0; python_version < '3.14'",
     "click>=8.0",
     "fastapi>=0.115",
     "httpx>=0.27",
