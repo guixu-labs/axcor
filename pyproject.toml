@@ -149,25 +149,28 @@ allow_indirect_imports = true
 
 [[tool.importlinter.contracts]]
 id = "transcript-neutrality"
-name = "Transcript layer must not import any workflow_controller package"
+name = "Transcript modules may only import other transcript modules within the kernel"
 type = "forbidden"
-source_modules = ["workflow_controller.transcript"]
-forbidden_modules = [
-    "workflow_controller.__main__",
-    "workflow_controller.api",
-    "workflow_controller.config",
-    "workflow_controller.core",
-    "workflow_controller.driver",
-    "workflow_controller.event",
-    "workflow_controller.headless",
-    "workflow_controller.hooks",
-    "workflow_controller.logging_config",
-    "workflow_controller.plugin",
-    "workflow_controller.plugins",
-    "workflow_controller.session",
-    "workflow_controller.store",
-    "workflow_controller.support",
-    "workflow_controller.watchdog",
+source_modules = [
+    "workflow_controller.driver._transcript_paths",
+    "workflow_controller.driver.transcript",
+    "workflow_controller.driver.transcript_types",
+    "workflow_controller.driver.*.transcript",
+    "workflow_controller.driver.claude.jsonl",
+    "workflow_controller.driver.opencode.claude_jsonl_out",
+    "workflow_controller.driver.opencode.db_reader",
+    "workflow_controller.driver.opencode.store",
+]
+# 逐模块检查，避免 Import Linter 跳过与源模块重叠的父包。
+forbidden_modules = ["workflow_controller", "workflow_controller.**"]
+as_packages = false
+ignore_imports = [
+    "workflow_controller.driver.transcript -> workflow_controller.driver.*.transcript",
+    "workflow_controller.driver.transcript -> workflow_controller.driver._transcript_paths",
+    "workflow_controller.driver.*.transcript -> workflow_controller.driver._transcript_paths",
+    "workflow_controller.driver.claude.jsonl -> workflow_controller.driver.transcript_types",
+    "workflow_controller.driver.opencode.db_reader -> workflow_controller.driver.transcript_types",
+    "workflow_controller.driver.opencode.claude_jsonl_out -> workflow_controller.driver.opencode.db_reader",
 ]
 allow_indirect_imports = true
 

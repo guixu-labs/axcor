@@ -18,8 +18,8 @@
 所在 message 的全部 part 及其之后）。``seed_prebuilt_session`` 把截断 part 流写回
 opencode.db 成新 session，新 worker ``--resume`` 它续跑（原生对话史保真）。
 
-低层只读原语（路径解析 / 只读连接 / 行查询 / part 解码）来自
-``workflow_controller.transcript.opencode_store``——opencode.db 只读访问的单一定义处。
+通过 ``workflow_controller.support.transcript`` 复用 OpenCode 驱动的路径解析、
+只读连接、行查询与 part 解码。
 """
 
 from __future__ import annotations
@@ -43,7 +43,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from workflow_controller.transcript.opencode_store import (
+from workflow_controller.support.transcript import (
     BUSY_TIMEOUT_MS,
     fetch_rows,
     normalize_part,

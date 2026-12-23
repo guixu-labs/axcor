@@ -14,7 +14,7 @@
 
 """opencode 会话 → claude-jsonl 行流写出（.native 单元的转换轨）。
 
-读入复用 opencode_db 读取轨（RawInteraction 流）；assistant 行带
+读入复用 db_reader 读取轨（RawInteraction 流）；assistant 行带
 message.id/model（provider 前缀）/usage、thinking 独立块、tool_result 带
 is_error，顶层 duration_ms/stopReason 与 cc-db-turn 元数据信封；
 system 行独立类型；无正文行不写；source 字段不写（Insight 侧生产者
@@ -29,7 +29,7 @@ import sqlite3
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
-from .opencode_db import (
+from .db_reader import (
     _subagent_name_from_title,
     _table_exists,
     _v2_session_row,
@@ -39,11 +39,11 @@ from .opencode_db import (
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from .types import RawInteraction, TokenUsage, ToolCallInfo
+    from workflow_controller.driver.transcript_types import RawInteraction, TokenUsage, ToolCallInfo
 
 logger = logging.getLogger(__name__)
 
-# content 由 _extract_content 以该前缀并入 reasoning（见 opencode_db）；
+# content 由 _extract_content 以该前缀并入 reasoning（见 db_reader）；
 # 此处拆回独立块时按同款构造剥离
 _THINKING_WRAP = "<thinking>{}</thinking>"
 

@@ -80,7 +80,7 @@ from workflow_controller.plugins.agent_traceback.snapshot_engine import (
     remove_all_remotes,
 )
 from workflow_controller.session.manager import InvalidDriverBindingError, stored_driver_id
-from workflow_controller.transcript.opencode_store import opencode_db_path
+from workflow_controller.support.transcript import opencode_db_path
 
 logger = logging.getLogger(__name__)
 

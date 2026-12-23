@@ -31,10 +31,10 @@ from workflow_controller.api.http.routes import sessions_routes
 from workflow_controller.api.http.routes.sessions_routes import cancel_handoff_session
 from workflow_controller.api.session_api import SessionAPI, WorkflowSessionOperationError
 from workflow_controller.config.settings import AppConfig, SessionConfig
+from workflow_controller.driver.claude.transcript import claude_project_key
 from workflow_controller.session.manager import SessionPool
 from workflow_controller.session.session import SessionState
 from workflow_controller.store.event_router import EventStoreRouter
-from workflow_controller.transcript.sources import claude_project_key
 
 
 async def _transcript_response(orch, session_id):
