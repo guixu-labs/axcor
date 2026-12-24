@@ -27,7 +27,7 @@ from workflow_controller.plugins.agent_traceback.l2_reader import _rewrite_paths
 from workflow_controller.plugins.agent_traceback.snapshot_engine import (
     DEFAULT_SNAPSHOT_TIMEOUT_SECONDS,
 )
-from workflow_controller.transcript.sources import claude_project_key, resolve_claude_session_path
+from workflow_controller.support.transcript import claude_project_key, resolve_claude_session_path
 
 # 检查点 created_at 在 snapshot 完成后才写入（plugin.py），比触发它的 Agent 调用
 # 时间戳晚出「快照耗时 + LLM 延迟」。匹配窗口取「实际生效的快照硬超时 + 固定余量」：

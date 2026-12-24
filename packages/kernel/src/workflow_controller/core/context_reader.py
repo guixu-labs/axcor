@@ -23,7 +23,7 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
-from workflow_controller.transcript.opencode_store import opencode_db_path
+from workflow_controller.driver.opencode.store import opencode_db_path
 
 
 def claude_main_transcript_path(

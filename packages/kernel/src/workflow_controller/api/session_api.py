@@ -33,14 +33,14 @@ from workflow_controller.config.reviewer import resolve_reviewer_thinking
 from workflow_controller.config.settings import AppConfig, SessionConfig, SessionReviewerConfig
 from workflow_controller.core.runs import RunKind, RunNotFoundError
 from workflow_controller.driver.claude.anthropic_http import AnthropicHttpClient
-from workflow_controller.driver.factory import canonical_driver_id, resolve_driver_id
-from workflow_controller.session.events import Event, EventType, outcome_kind_for_reason
-from workflow_controller.session.manager import InvalidDriverBindingError, stored_driver_id
-from workflow_controller.transcript.sources import (
+from workflow_controller.driver.claude.transcript import (
     claude_config_dirs,
     resolve_claude_session_path,
-    resolve_transcript_source,
 )
+from workflow_controller.driver.factory import canonical_driver_id, resolve_driver_id
+from workflow_controller.driver.transcript import resolve_transcript_source
+from workflow_controller.session.events import Event, EventType, outcome_kind_for_reason
+from workflow_controller.session.manager import InvalidDriverBindingError, stored_driver_id
 
 logger = logging.getLogger(__name__)
 

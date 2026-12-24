@@ -239,7 +239,7 @@ async def test_send_during_gate_question_wait_answers_gate_without_restarting_ru
 
 def test_list_claude_sessions_discovers_other_user_home(tmp_path, monkeypatch):
     monkeypatch.setattr(
-        "workflow_controller.transcript.sources._USER_HOME_ROOTS", (tmp_path / "users",)
+        "workflow_controller.driver.claude.transcript._USER_HOME_ROOTS", (tmp_path / "users",)
     )
     monkeypatch.setenv("HOME", str(tmp_path / "server"))
     monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
@@ -259,7 +259,7 @@ def test_list_claude_sessions_discovers_other_user_home(tmp_path, monkeypatch):
 def test_list_claude_sessions_skips_other_user_home_by_default(tmp_path, monkeypatch):
     """隐私默认：未开启 claude_scan_user_homes 时不扫描其他用户主目录。"""
     monkeypatch.setattr(
-        "workflow_controller.transcript.sources._USER_HOME_ROOTS", (tmp_path / "users",)
+        "workflow_controller.driver.claude.transcript._USER_HOME_ROOTS", (tmp_path / "users",)
     )
     monkeypatch.setenv("HOME", str(tmp_path / "server"))
     monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)

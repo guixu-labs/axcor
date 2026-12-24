@@ -442,7 +442,7 @@ class ReconstructOrchestrator:
 
     def _resolve_source_opencode_db(self) -> Path:
         """从插件配置或宿主默认解析 source opencode.db（schema 模板）。"""
-        from workflow_controller.transcript.opencode_store import opencode_db_path
+        from workflow_controller.support.transcript import opencode_db_path
 
         configured = self._reconstruct_cfg("source_opencode_db", "")
         if configured:

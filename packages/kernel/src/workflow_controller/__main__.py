@@ -107,11 +107,11 @@ def cmd_provenance_export_audit_evidence(
     force: bool,
 ) -> None:
     """Export OpenCode DB + file provenance as sift-records v2."""
+    from workflow_controller.driver.opencode.transcript import find_opencode_db
     from workflow_controller.plugins.file_provenance.offline_export import (
         export_opencode_audit_evidence,
         write_audit_bundle,
     )
-    from workflow_controller.transcript import find_opencode_db
 
     database = opencode_db or find_opencode_db()
     target = output or Path.cwd() / f"workflow-controller-audit-{session_id}.json"

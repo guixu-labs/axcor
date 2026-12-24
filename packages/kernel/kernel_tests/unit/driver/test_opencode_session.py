@@ -24,7 +24,7 @@ import sqlite3
 from typing import TYPE_CHECKING
 
 from workflow_controller.driver.opencode.session import lookup_subagent_output_tokens
-from workflow_controller.transcript.opencode_store import opencode_db_path
+from workflow_controller.driver.opencode.store import opencode_db_path
 
 if TYPE_CHECKING:
     from pathlib import Path

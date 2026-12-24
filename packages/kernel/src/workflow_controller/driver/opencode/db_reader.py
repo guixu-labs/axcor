@@ -26,7 +26,12 @@ import logging
 import sqlite3
 from typing import Any, cast
 
-from .types import RawInteraction, SessionMeta, TokenUsage, ToolCallInfo
+from workflow_controller.driver.transcript_types import (
+    RawInteraction,
+    SessionMeta,
+    TokenUsage,
+    ToolCallInfo,
+)
 
 logger = logging.getLogger(__name__)
 

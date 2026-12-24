@@ -112,13 +112,13 @@ Workflow Controller 的运行时对象存在必要的双向协作（例如 `sess
 | 源包 | 禁止依赖 | 说明 |
 |---|---|---|
 | `api/http/routes`、`headless` | 除 `api` 外的 `workflow_controller.*` 后端内部包 | 内核 HTTP 路由只能额外依赖 `api/http/routes` 同目录模块，不得回导应用工厂与挂载层；`api/http/app.py` 与 `headless.py` 是本仓仅有的两个组合根 |
-| `transcript`（中性转录层） | 一切 `workflow_controller.*` 包（含 `__main__`），只依赖标准库 | 转录源定位与 claude-jsonl / opencode.db 编解码；只做格式翻译，不进控制面 |
+| `driver` 下的转录模块 | 转录模块以外的内核与插件代码 | 各驱动负责原生日志定位和编解码，共享模块负责分发、路径校验和数据结构 |
 | `api`、`core` | 具体 `workflow_controller.plugins.*` | 公共计算放入中立约定模块，插件状态通过公开 API/端口读取 |
 | `plugin` SDK | `core`、`api`、`web`、具体 `plugins.*` | SDK 只定义契约，不反向绑定宿主实现 |
 | `plugins.<name>` | 其他 `plugins.<name>` 以及 `core`、`driver`、`store`、`api`、`web` | 内置插件只依赖 SDK、服务端口与公共基础包；宿主私有实现必须通过端口访问 |
 | `driver`、`event`、`hooks`、`store`、`watchdog` | `api`、`web`、具体 `plugins.*` | 底层运行时不得反向进入控制面或领域插件 |
 
-Import Linter 对当前无违规的边界实施零容忍检查：`plugin` SDK 不反向依赖宿主或具体插件，内置插件不依赖兄弟插件，低层运行时不反向进入控制面或领域插件，中性转录层零 workflow_controller 依赖。路由不回导组合根由架构测试的入口层规则实施，Console 静态模块不依赖内核由控制台仓的 Import Linter 检查实施。它检查源码中的直接导入并覆盖各包的子模块；经中立协议、事件或注入端口形成的间接依赖不作为违规。
+Import Linter 对当前无违规的边界实施零容忍检查：`plugin` SDK 不反向依赖宿主或具体插件，内置插件不依赖兄弟插件，低层运行时不反向进入控制面或领域插件，转录模块只依赖标准库和其他转录模块。路由不回导组合根由架构测试的入口层规则实施，Console 静态模块不依赖内核由控制台仓的 Import Linter 检查实施。它检查源码中的直接导入并覆盖各包的子模块；经中立协议、事件或注入端口形成的间接依赖不作为违规。
 
 架构测试覆盖完整矩阵，并显式注册顶层包角色；新增 `src/workflow_controller/<package>` 必须先登记，否则门禁失败。子包继承所属顶层包的角色，不需要单独登记。类型检查专用的纯 `if TYPE_CHECKING:` 或 `if typing.TYPE_CHECKING:` 分支不属于运行时依赖，两个门禁均忽略；但与条件组合的表达式仍按运行时依赖检查。模块边界匹配同时覆盖包本身及其子模块，不能通过把导入移动到 `__init__.py` 绕过。
 
@@ -371,7 +371,9 @@ sequenceDiagram
 - 转录源路由通过 Pydantic 校验 HTTP 响应，OpenAPI 以 `ok: true` 和 `ok: false` 声明两种 HTTP 200 响应体及各自的必填字段。
 - **转录源错误边界**：`locate_transcript_source()` 将会话不存在、原生 ID 未登记、存储配置损坏（例如 `env_overrides` 不是字典）及文件缺失等业务失败转换为 `ok:false` 响应。SQLite 锁忙等基础设施故障由 HTTP 层返回 500。
 - **定位时机与状态**：会话创建时将配置写入 `sessions` 表，驱动取得原生 ID 后的持久化仍由会话生命周期负责。启动恢复、执行或结束后均在查询时检查文件是否存在。查询只读，成功、失败、取消和重试均无会话状态或池驻留变更。配置为 `cli_wrapper="cpx"` 时，在 `CANNBOT_PROXY_DIR`、有效 home 和服务进程 home 的 Insight 捕获目录中依次查找 `cpx-<原生 ID>.jsonl` 及其 gzip、7z 版本，按捕获格式返回 `claude-jsonl`，捕获缺失直接返回业务失败。
-- `resources/cpx_capture_locations.json` 随内核包分发，记录 cpx 的目录约定及历史兼容名称，供中性转录定位器读取；文件只读一次并经 `functools.lru_cache` 缓存。
+- **转录模块归属**：本次迁移只调整代码位置与导入路径，保留查找顺序、日志格式和会话生命周期。`SessionAPI.locate_transcript_source()` 将原生 ID 和会话配置传给 `driver.transcript.resolve_transcript_source()`。该函数优先定位 cpx 捕获，否则调用 `driver/claude/transcript.py`、`driver/codex/transcript.py` 或 `driver/opencode/transcript.py` 定位原生记录，返回 `TranscriptSource` 供 API 检查文件。Run 导出通过同模块的 `resolve_roster_source()` 读取会话配置并定位原生记录。
+- Claude JSONL 读取归 `driver/claude/jsonl.py`。OpenCode 数据库读取、只读查询和转出 Claude JSONL 分别归 `driver/opencode/` 下的 `db_reader.py`、`store.py` 和 `claude_jsonl_out.py`。共享消息类型归 `driver/transcript_types.py`。插件经 `support.transcript` 使用 Claude 路径定位和 OpenCode 只读工具。
+- `resources/cpx_capture_locations.json` 随内核包分发，记录 cpx 的目录约定及历史兼容名称，供 `driver.transcript` 读取；文件只读一次并经 `functools.lru_cache` 缓存。
 - **Claude Stop 后台任务判定**：CLI 与 SDK 保留 Stop hook 请求里的 `background_tasks` 快照；运行中任务非空时放行 Stop，不调用 reviewer。快照为空时照常审查；旧版运行时没有该字段时，沿用 SubagentStart/Stop 运行中名单。事件记录只存任务 ID、类型与状态，不存命令正文。该快照覆盖后台 shell 与子代理；Bash 超时转后台若被 Claude 登记为运行中 shell，也走同一判断。子代理跟踪仍供其他生命周期消费者使用。
 - **Stop HTTP 集成测试隔离**：测试启动 Orchestrator 时关闭其常驻 Hook Server，再用 aiohttp TestServer 为同一 Stop 回调分配临时端口，避免占用控制器默认端口。
 - **运行中发送用户消息**：通用 Session API 的 `send` 串行执行「暂停当前查询，或排空已暂停会话残留的 runtime task → 等待该 task 退出 → 注入消息 → 恢复会话」。等待 runtime task 最多 5 秒；未退出时不注入、不回成功。恢复保留迭代编号，下一次 query 递增，不能在 query 启动后回写旧编号；有原生会话 ID 时接续原会话，没有 ID 时重发初始任务并附上待发的门禁反馈和人工消息。只有查询正在执行且不在等人工答复、或已暂停会话仍挂着残留 runtime task 时才走暂停排空；循环或查询在等人工输入时（问句停等、manual 模式、gate_question 人工等待），`send` 只注入消息，等待由这条消息释放，不重启运行时；gate_question 等待人工答复期间不计入查询运行时长。已暂停会话直接注入并恢复；`inject` 仍是单纯入队原语。
@@ -513,7 +515,7 @@ class RunRecord:
   把工作流方言翻译交给 format 所有者，核心只做账面装配、会话单元生产、
   结构校验与确定性写包（同 run 并发导出经进程内 run 级锁串行，发布走备份换名——
   任意失败点保留最近一次可用包）；会话单元格式统一 claude-jsonl——claude 直拷、
-  opencode 经 `workflow_controller.transcript` 转换轨（读取面 v1/v2 双轨：按会话落表探测
+  opencode 经 `driver.opencode.claude_jsonl_out` 的 `write_opencode_session()` 和 `write_opencode_subagents()` 转换（读取面 v1/v2 双轨：按会话落表探测
   `session_v2`/`session_message`，miss 回落旧三表，多 runtime 演进见设计稿 §16）；
   产物落 run 根 `export/{run_id}-bundle/`，任意非
   pending 状态可导（时点快照），隐式 run 拒绝；`workflow.json` 的 `verification.status` 支持 `stopped`，用于 graph 导出中被停止的 reviewer/verifier 成员；该值是对既有三态的兼容扩展，旧包与既有 worker 导出仍合法。贡献者超时/异常与 zip 写入失败映射
@@ -1136,7 +1138,7 @@ axcor/
 ├── packages/
 │   ├── kernel/                        # workflow-controller-kernel
 │   │   ├── src/workflow_controller/   # api core driver event hooks plugin(SDK) session
-│   │   │                              # store support transcript watchdog config resources
+│   │   │                              # store support watchdog config resources
 │   │   │                              # __main__.py headless.py logging_config.py
 │   │   │                              # api/http：内核 HTTP 路由、应用工厂与挂载层
 │   │   ├── kernel_tests/              # 内核测试（unit/integration/transcript/watchdog/
