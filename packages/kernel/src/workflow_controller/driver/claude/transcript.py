@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""定位 Claude Code 的项目目录与原生会话 JSONL。"""
+"""定位并读取 Claude Code 原生会话 JSONL。"""
 
 from __future__ import annotations
 
@@ -25,6 +25,8 @@ from workflow_controller.driver._transcript_paths import is_file, is_safe_sessio
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
+
+    from workflow_controller.driver.transcript_types import RawInteraction, TranscriptContext
 
 _USER_HOME_ROOTS = (Path("/home"), Path("/Users"))
 
@@ -117,3 +119,17 @@ def resolve_claude_transcript_path(
         return None
     config_dir = claude_config_dirs(env, scan_user_homes=scan_user_homes)[0]
     return config_dir / "projects" / claude_project_key(cwd) / f"{session_id}.jsonl"
+
+
+def read_session(ctx: TranscriptContext) -> list[RawInteraction]:
+    """读取已定位的捕获文件或当前绑定的 Claude 原生会话。"""
+    from workflow_controller.driver.claude.jsonl import read_session as read_jsonl
+
+    path = ctx.source_path or resolve_claude_transcript_path(
+        ctx.native_session_id, ctx.cwd, ctx.env, scan_user_homes=ctx.scan_user_homes
+    )
+    if path is None:
+        raise ValueError(f"Invalid Claude session id: {ctx.native_session_id}")
+    if not path.is_file():
+        raise FileNotFoundError(path)
+    return read_jsonl(str(path), ctx.native_session_id)

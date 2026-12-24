@@ -38,7 +38,7 @@ _REPLAY = "plugins/agent_traceback/traceback_runner.py"
 _ALLOWED = {
     ("driver/factory.py", "create_driver"): 1,
     ("driver/factory.py", "resolve_driver_id"): 1,
-    ("api/session_api.py", "SessionAPI.effective_runtime"): 1,
+    ("session/manager.py", "effective_driver_id"): 1,
     ("plugin/context.py", "PluginServices.resolve_runtime"): 2,
     ("plugin/registry.py", "_driver_factories"): 1,
     ("plugin/registry.py", "_driver_factories.resolve_runtime"): 1,

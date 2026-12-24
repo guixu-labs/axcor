@@ -20,7 +20,36 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from types import MappingProxyType
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+    from pathlib import Path
+
+
+@dataclass(frozen=True, kw_only=True)
+class TranscriptContext:
+    """单次读取的原生会话绑定，离线调用可直接指定文件或数据库。"""
+
+    driver_id: str
+    native_session_id: str
+    cwd: str = ""
+    env: Mapping[str, str] | None = field(default=None, repr=False)
+    cli_wrapper: str = ""
+    codex_subscription_home: str | None = None
+    scan_user_homes: bool = False
+    source_path: Path | None = None
+
+    def __post_init__(self) -> None:
+        """冻结环境快照，保留 OpenCode 按项目目录查找数据库的行为。"""
+        if not self.native_session_id:
+            raise ValueError("Session has no native session ID")
+        env = dict(self.env or {})
+        if self.cwd:
+            env.setdefault("PWD", self.cwd)
+        object.__setattr__(self, "env", MappingProxyType(env))
 
 
 @dataclass

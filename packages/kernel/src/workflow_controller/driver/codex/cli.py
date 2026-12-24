@@ -62,6 +62,7 @@ if TYPE_CHECKING:
     from workflow_controller.driver.protocol import SubscriptionBinding
     from workflow_controller.driver.provider_env_builder import ProviderSettings
     from workflow_controller.driver.runtime_gate import PerQueryGate
+    from workflow_controller.driver.transcript_types import RawInteraction, TranscriptContext
     from workflow_controller.session.events import Event
 
 logger = logging.getLogger(__name__)
@@ -474,6 +475,18 @@ class CodexCLIDriver(CLIDriverBase):
     provider_env_builder = _CodexProviderEnvBuilder()
     continues_turn_on_stop_block = True
     _supports_subscription_binding = True
+
+    @classmethod
+    @override
+    def read_session(cls, ctx: TranscriptContext) -> list[RawInteraction]:
+        """只读解析 Codex 主线程 rollout。"""
+        from workflow_controller.driver.codex.rollout import read_rollout
+        from workflow_controller.driver.codex.transcript import find_codex_rollout
+
+        path = ctx.source_path or find_codex_rollout(
+            ctx.native_session_id, ctx.cwd, ctx.codex_subscription_home
+        )
+        return read_rollout(path)
 
     def __init__(
         self,

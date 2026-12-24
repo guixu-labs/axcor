@@ -29,6 +29,7 @@ if TYPE_CHECKING:
 
     from workflow_controller.driver.hooks import DriverHooks
     from workflow_controller.driver.provider_env_builder import ProviderSettings
+    from workflow_controller.driver.transcript_types import RawInteraction, TranscriptContext
     from workflow_controller.session.events import Event
 
 
@@ -69,6 +70,11 @@ class Driver(ABC):
     continues_turn_on_stop_block: bool = False
 
     _supports_subscription_binding = False
+
+    @classmethod
+    def read_session(cls, ctx: TranscriptContext) -> list[RawInteraction]:
+        """离线读取单个原生会话；未实现读取的驱动（如 DSH）显式报错。"""
+        raise NotImplementedError(f"{cls.__name__} does not support reading sessions")
 
     def __init__(self, *, permission_mode: str = "bypassPermissions") -> None:
         self._permission_mode = permission_mode

@@ -38,6 +38,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 
     from workflow_controller.driver.hooks import DriverHooks
+    from workflow_controller.driver.transcript_types import RawInteraction, TranscriptContext
     from workflow_controller.session.events import Event
 
 logger = logging.getLogger(__name__)
@@ -93,6 +94,14 @@ class ClaudeSDKDriver(CLIDriverBase):
 
     evaluation_default_model = "claude-sonnet-4-6"
     continues_turn_on_stop_block = True
+
+    @classmethod
+    @override
+    def read_session(cls, ctx: TranscriptContext) -> list[RawInteraction]:
+        """只读解析 Claude 会话日志。"""
+        from workflow_controller.driver.claude.transcript import read_session
+
+        return read_session(ctx)
 
     def __init__(
         self,

@@ -77,6 +77,7 @@ if TYPE_CHECKING:
     from workflow_controller.driver.hooks import DriverHooks
     from workflow_controller.driver.opencode.gate import PerQueryGate
     from workflow_controller.driver.provider_env_builder import ProviderSettings
+    from workflow_controller.driver.transcript_types import RawInteraction, TranscriptContext
     from workflow_controller.session.events import Event
 
 logger = logging.getLogger(__name__)
@@ -276,6 +277,26 @@ class OpenCodeDriver(CLIDriverBase):
     """Runs the opencode agent via the `opencode run` CLI (subprocess)."""
 
     provider_env_builder = _OpenCodeProviderEnvBuilder()
+
+    @classmethod
+    @override
+    def read_session(cls, ctx: TranscriptContext) -> list[RawInteraction]:
+        """只读解析 OpenCode 会话记录。"""
+        import sqlite3
+
+        from workflow_controller.driver.opencode.db_reader import read_session
+        from workflow_controller.driver.opencode.store import open_ro_db
+        from workflow_controller.driver.opencode.transcript import find_opencode_db
+
+        path = ctx.source_path or find_opencode_db(ctx.env)
+        if not path.is_file():
+            raise FileNotFoundError(path)
+        db = open_ro_db(path)
+        if db is None:
+            return []
+        with contextlib.closing(db):
+            db.row_factory = sqlite3.Row
+            return read_session(db, ctx.native_session_id)
 
     def __init__(
         self,
