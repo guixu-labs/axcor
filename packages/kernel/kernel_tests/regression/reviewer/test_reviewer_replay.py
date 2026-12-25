@@ -31,7 +31,10 @@ which specific scenarios still fail.
 
 from __future__ import annotations
 
+import asyncio
+import logging
 import os
+import re
 from pathlib import Path
 from typing import Any
 
@@ -56,6 +59,7 @@ _FIXTURES_DIR = Path(__file__).parent / "fixtures"
 # model name when the env isn't set.
 _REVIEWER_MODEL = os.environ.get("ANTHROPIC_MODEL", "glm-5.2")
 _REVIEWER_TIMEOUT = 300.0
+_RETRYABLE_ERROR = re.compile(r"reviewer HTTP error: HTTP (501|502|503):")
 
 
 # ---------------------------------------------------------------------------
@@ -110,12 +114,29 @@ def _build_auq_questions(
 async def _call_reviewer(prompt: str, sandbox_root: Path) -> str:
     """Call the reviewer LLM via the deterministic HTTP driver; return raw text."""
     runner = DriverReviewerRunner()
-    return await runner.run(
-        prompt=prompt,
-        sandbox_root=sandbox_root,
-        model=_REVIEWER_MODEL,
-        timeout_seconds=_REVIEWER_TIMEOUT,
-    )
+    retry = os.environ.get("LIVE_LLM_RETRY_HTTP_ERRORS") == "1"
+    backoff = iter((1, 2))
+    async with asyncio.timeout(_REVIEWER_TIMEOUT if retry else None):
+        while True:
+            try:
+                return await runner.run(
+                    prompt=prompt,
+                    sandbox_root=sandbox_root,
+                    model=_REVIEWER_MODEL,
+                    timeout_seconds=_REVIEWER_TIMEOUT,
+                )
+            except RuntimeError as exc:
+                factor = next(backoff, None)
+                match = _RETRYABLE_ERROR.match(str(exc))
+                if not retry or factor is None or match is None:
+                    raise
+                delay = factor * (30 if match[1] == "503" else 1)
+                logging.warning(
+                    "Retrying reviewer request in %ds after HTTP %s",
+                    delay,
+                    match[1],
+                )
+                await asyncio.sleep(delay)
 
 
 # ---------------------------------------------------------------------------
