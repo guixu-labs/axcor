@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Codex 单次查询使用的只读 stdio MCP 工具。"""
+"""CLI 单次查询使用的只读 stdio MCP 工具。"""
 
 from __future__ import annotations
 
@@ -198,8 +198,18 @@ def grep(pattern: str) -> str:
     return _search(pattern, contents=True)
 
 
+def mcp_config(root: str, names: list[str]) -> dict[str, object]:
+    """只读服务在独立进程中切换项目目录，不改变 CLI 的隔离工作目录。"""
+    if not names or any(name not in TOOLS for name in names):
+        raise ValueError("Expected read-only project tools")
+    return {
+        "command": sys.executable,
+        "args": ["-I", os.path.abspath(__file__), os.path.abspath(root), *names],
+    }
+
+
 def main(names: list[str]) -> None:
-    """只向当前 Codex 进程注册获准的工具。"""
+    """只向当前 CLI 进程注册获准的工具。"""
     try:
         from mcp.server.mcpserver import MCPServer
     except ImportError:
@@ -213,4 +223,5 @@ def main(names: list[str]) -> None:
 
 
 if __name__ == "__main__":
-    main(sys.argv[1:])
+    os.chdir(sys.argv[1])
+    main(sys.argv[2:])

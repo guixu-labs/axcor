@@ -635,6 +635,14 @@ class SessionAPI:
 
     def transcript_context(self, session_id: str) -> dict[str, Any] | None:
         """读取内存或持久会话的转录定位字段，不恢复池驻留。"""
+        return self._source_context(session_id, side_chat=False)
+
+    def btw_context(self, session_id: str) -> dict[str, Any] | None:
+        """只向内核侧会话提供额外的执行配置，不将凭证暴露给转录查询。"""
+        return self._source_context(session_id, side_chat=True)
+
+    def _source_context(self, session_id: str, *, side_chat: bool) -> dict[str, Any] | None:
+        """一次读取来源的原生身份和对应配置。"""
         session = self._orch.pool.get(session_id)
         if session is None:
             row = self._orch.event_router.get_session_sync(session_id)
@@ -655,8 +663,15 @@ class SessionAPI:
                 "cli_wrapper": cfg.cli_wrapper,
                 "codex_subscription_home": cfg.codex_subscription_home,
             }
+            if side_chat:
+                config.update(
+                    model=cfg.model,
+                    system_prompt=cfg.system_prompt,
+                    allowed_tools=cfg.allowed_tools,
+                    provider_index=cfg.provider_index,
+                )
             name = cfg.name
-        return {
+        context = {
             "native_session_id": native_session_id,
             "name": name or session_id,
             "runtime": config.get("runtime") or "",
@@ -665,6 +680,29 @@ class SessionAPI:
             "cli_wrapper": config.get("cli_wrapper") or "",
             "codex_subscription_home": config.get("codex_subscription_home"),
         }
+
+        if not side_chat:
+            return context
+        aff = self._orch.affiliation.resolve(session_id)
+        rotator = self._orch.auth_rotator
+        idx = config.get("provider_index")
+        if rotator and idx is not None and not 0 <= idx < rotator.get_provider_count():
+            raise ValueError("来源 provider 已不可用")
+        home = context["codex_subscription_home"]
+        binding = rotator.resolve_provider_binding(idx, recorded_home=home) if rotator else None
+        if (str(binding.home) if binding else None) != home:
+            raise ValueError("来源订阅配置已变化")
+        context.update(
+            provider_env=rotator.env_for_driver({}, idx) if rotator and not binding else {},
+            runtime=context["runtime"] or self.effective_runtime(session_id),
+            model=config.get("model") or self._orch.config.model,
+            system_prompt=config.get("system_prompt") or self._orch.config.system_prompt,
+            allowed_tools=None
+            if config.get("allowed_tools") is None
+            else list(config["allowed_tools"]),
+            run_id=aff.run_id if aff else None,
+        )
+        return context
 
     def locate_transcript_source(self, session_id: str) -> dict[str, Any]:
         """按 Axcor 会话 ID 返回已有转录文件的定位结果。
