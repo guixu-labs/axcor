@@ -54,6 +54,35 @@ def resolve_driver_id(runtime: str | None, *, driver_id: str | None = None) -> s
     return canonical_driver_id(driver_id if driver_id is not None else resolve_runtime(runtime))
 
 
+def get_driver_class(driver_id: str) -> type[Driver]:
+    """按已选定的绑定加载驱动类，查询历史时不读取执行环境覆盖。"""
+    resolved = canonical_driver_id(driver_id)
+    if resolved == "claude_sdk":
+        from workflow_controller.driver.claude import ClaudeSDKDriver
+
+        return ClaudeSDKDriver
+    if resolved == "claude_cli":
+        from workflow_controller.driver.claude import ClaudeCLIDriver
+
+        return ClaudeCLIDriver
+    if resolved == "codex_cli":
+        from workflow_controller.driver.codex import CodexCLIDriver
+
+        return CodexCLIDriver
+    if resolved == "opencode":
+        from workflow_controller.driver.opencode import OpenCodeDriver
+
+        return OpenCodeDriver
+    if resolved == "dsh":
+        from workflow_controller.driver.dsh import DshDriver
+
+        return DshDriver
+    raise ValueError(
+        f"Unknown runtime: {resolved!r}. Supported: claude_sdk, claude_code, claude_cli, "
+        "opencode, codex_cli, dsh"
+    )
+
+
 def get_provider_env_builder(runtime: str) -> ProviderEnvBuilder:
     """Get the driver's policy for an already resolved runtime without creating a driver."""
     if runtime == "codex_cli":
@@ -97,35 +126,10 @@ def create_driver(
     cli_wrapper = kwargs.pop("cli_wrapper", "")
     if cli_wrapper not in ("", "cpx"):
         raise ValueError(f"Unsupported CLI wrapper: {cli_wrapper!r}")
-    if resolved == "claude_sdk":
-        from workflow_controller.driver.claude import ClaudeSDKDriver
-
-        return ClaudeSDKDriver(**kwargs)
+    if resolved == "dsh" and cli_wrapper:
+        raise ValueError("dsh does not support cli_wrapper")
+    if cli_wrapper == "cpx" and resolved in {"claude_cli", "codex_cli", "opencode"}:
+        kwargs["command_prefix"] = ["cpx"]
     if resolved == "claude_cli":
-        from workflow_controller.driver.claude import ClaudeCLIDriver
-
-        if cli_wrapper == "cpx":
-            kwargs["command_prefix"] = ["cpx"]
-        return ClaudeCLIDriver(for_provider_probe=for_provider_probe, **kwargs)
-    if resolved == "opencode":
-        from workflow_controller.driver.opencode import OpenCodeDriver
-
-        if cli_wrapper == "cpx":
-            kwargs["command_prefix"] = ["cpx"]
-        return OpenCodeDriver(**kwargs)
-    if resolved == "codex_cli":
-        from workflow_controller.driver.codex import CodexCLIDriver
-
-        if cli_wrapper == "cpx":
-            kwargs["command_prefix"] = ["cpx"]
-        return CodexCLIDriver(**kwargs)
-    if resolved == "dsh":
-        if cli_wrapper:
-            raise ValueError("dsh does not support cli_wrapper")
-        from workflow_controller.driver.dsh import DshDriver
-
-        return DshDriver(**kwargs)
-    raise ValueError(
-        f"Unknown runtime: {resolved!r}. Supported: claude_sdk, claude_code, claude_cli, "
-        "opencode, codex_cli, dsh"
-    )
+        kwargs["for_provider_probe"] = for_provider_probe
+    return get_driver_class(resolved)(**kwargs)

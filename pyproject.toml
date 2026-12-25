@@ -157,6 +157,7 @@ source_modules = [
     "workflow_controller.driver.transcript_types",
     "workflow_controller.driver.*.transcript",
     "workflow_controller.driver.claude.jsonl",
+    "workflow_controller.driver.codex.rollout",
     "workflow_controller.driver.opencode.claude_jsonl_out",
     "workflow_controller.driver.opencode.db_reader",
     "workflow_controller.driver.opencode.store",
@@ -169,6 +170,8 @@ ignore_imports = [
     "workflow_controller.driver.transcript -> workflow_controller.driver._transcript_paths",
     "workflow_controller.driver.*.transcript -> workflow_controller.driver._transcript_paths",
     "workflow_controller.driver.claude.jsonl -> workflow_controller.driver.transcript_types",
+    "workflow_controller.driver.claude.transcript -> workflow_controller.driver.claude.jsonl",
+    "workflow_controller.driver.codex.rollout -> workflow_controller.driver.transcript_types",
     "workflow_controller.driver.opencode.db_reader -> workflow_controller.driver.transcript_types",
     "workflow_controller.driver.opencode.claude_jsonl_out -> workflow_controller.driver.opencode.db_reader",
 ]

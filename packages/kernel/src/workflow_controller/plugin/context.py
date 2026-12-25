@@ -24,6 +24,7 @@ from workflow_controller.event.type_registry import EventTypeDef, EventTypeRegis
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
+    from workflow_controller.driver.transcript_types import RawInteraction
     from workflow_controller.event.event_bus import EventBus
     from workflow_controller.hooks.server import HookServer
     from workflow_controller.plugin.base import Plugin
@@ -90,6 +91,13 @@ class PluginServices:
     handoff_relation_adder: Callable[[str, str], Awaitable[None]] | None = None
     loop_status_updater: Callable[..., Awaitable[None]] | None = None
     starting_prompt_getter: Callable[[], str | None] | None = None
+    transcript_reader: Callable[[str], list[RawInteraction]] | None = None
+
+    def read_transcript(self, session_id: str) -> list[RawInteraction]:
+        """按 Axcor ID 同步查询原生消息，异步插件应在线程中调用。"""
+        if self.transcript_reader is None:
+            raise RuntimeError("transcript reader is not available")
+        return self.transcript_reader(session_id)
 
     def session_events(self, session_id: str) -> list[Any]:
         if self.get_session_events is None:

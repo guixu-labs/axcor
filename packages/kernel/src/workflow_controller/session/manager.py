@@ -21,14 +21,18 @@ import logging
 from copy import copy
 from typing import TYPE_CHECKING, Any
 
-from workflow_controller.driver.factory import canonical_driver_id
+from workflow_controller.driver.factory import canonical_driver_id, resolve_driver_id
+from workflow_controller.driver.transcript_manager import TranscriptManager
+from workflow_controller.driver.transcript_types import TranscriptContext
 from workflow_controller.session.session import Session, SessionState
 from workflow_controller.support.tasks import finish_before_cancel
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping
 
-    from workflow_controller.config.settings import SessionConfig
+    from workflow_controller.config.settings import AppConfig, SessionConfig
+    from workflow_controller.driver.transcript_types import RawInteraction
+    from workflow_controller.store.event_router import EventStoreRouter
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +57,85 @@ def stored_driver_id(config: Mapping[str, Any], native_session_id: str | None) -
     if not isinstance(driver_id, str) or not driver_id.strip():
         raise InvalidDriverBindingError()
     return canonical_driver_id(driver_id)
+
+
+def stored_session_config(row: dict[str, Any]) -> dict[str, Any]:
+    """读取离池会话的配置，按恢复执行时的规则解析驱动绑定。"""
+    config = json.loads(row.get("config_json") or "{}")
+    if not isinstance(config, dict):
+        raise ValueError("Invalid stored session configuration")
+    config["driver_id"] = stored_driver_id(config, row.get("native_session_id"))
+    return config
+
+
+def effective_driver_id(
+    config: AppConfig, *, bound: str | None, requested: str | None = None
+) -> str:
+    """查询会话时优先沿用已保存的绑定，无来源信息时沿用运行时默认规则。"""
+    return resolve_driver_id(requested or config.runtime, driver_id=bound)
+
+
+def transcript_context(
+    session_id: str,
+    pool: SessionPool,
+    router: EventStoreRouter,
+) -> dict[str, Any] | None:
+    """读取内存或持久会话的转录定位字段，不恢复池驻留。"""
+    session = pool.get(session_id)
+    if session is None:
+        row = router.get_session_sync(session_id)
+        if row is None:
+            return None
+        native_session_id = row["native_session_id"]
+        config = stored_session_config(row)
+        name = config.get("name") or row.get("name")
+    else:
+        native_session_id = session.native_session_id
+        cfg = session.config
+        config = {
+            "driver_id": session.bound_driver_id,
+            "runtime": cfg.runtime,
+            "cwd": cfg.cwd,
+            "env_overrides": cfg.env_overrides,
+            "cli_wrapper": cfg.cli_wrapper,
+            "codex_subscription_home": cfg.codex_subscription_home,
+        }
+        name = cfg.name
+    return {
+        "native_session_id": native_session_id,
+        "name": name or session_id,
+        "runtime": config.get("driver_id") or config.get("runtime") or "",
+        "cwd": config.get("cwd") or "",
+        "env_overrides": config.get("env_overrides"),
+        "cli_wrapper": config.get("cli_wrapper") or "",
+        "codex_subscription_home": config.get("codex_subscription_home"),
+    }
+
+
+def transcript_request(info: dict[str, Any] | None, config: AppConfig) -> TranscriptContext:
+    """验证查询所需的绑定，配置损坏时不猜测其他转录来源。"""
+    if info is None:
+        raise ValueError("Session not found")
+    env = info["env_overrides"]
+    if env is not None and not isinstance(env, dict):
+        raise TypeError("Invalid stored env_overrides")
+    return TranscriptContext(
+        native_session_id=info["native_session_id"],
+        driver_id=effective_driver_id(config, bound=info["runtime"] or None),
+        cwd=info["cwd"],
+        env=env,
+        scan_user_homes=config.claude_scan_user_homes,
+        cli_wrapper=info["cli_wrapper"],
+        codex_subscription_home=info["codex_subscription_home"],
+    )
+
+
+def read_transcript(
+    session_id: str, pool: SessionPool, router: EventStoreRouter, config: AppConfig
+) -> list[RawInteraction]:
+    """按 Axcor ID 读取当前绑定的历史，不创建或恢复可执行会话。"""
+    info = transcript_context(session_id, pool, router)
+    return TranscriptManager.read_session(transcript_request(info, config))
 
 
 class SessionPool:

@@ -27,6 +27,7 @@ from workflow_controller.plugin.base import FormatInterpreter, Plugin, PluginCon
 from workflow_controller.plugin.context import PluginServices
 
 if TYPE_CHECKING:
+    from workflow_controller.driver.transcript_types import RawInteraction
     from workflow_controller.hooks.server import HookServer
     from workflow_controller.plugin.run_driver import RunDriverFactory
 
@@ -209,6 +210,14 @@ def _session_lookup_factories(orchestrator: Any) -> dict[str, Any]:
     def list_sessions() -> list[Any]:
         return orchestrator.pool.list_sessions()
 
+    def read_transcript(session_id: str) -> list[RawInteraction]:
+        """复用会话层的读取逻辑，插件无需接触原生绑定和运行环境。"""
+        from workflow_controller.session import manager
+
+        return manager.read_transcript(
+            session_id, orchestrator.pool, orchestrator.event_router, orchestrator.config
+        )
+
     async def load_roster_session(session_id: str) -> dict[str, Any] | None:
         return await orchestrator.event_router.get_session(session_id)
 
@@ -236,6 +245,7 @@ def _session_lookup_factories(orchestrator: Any) -> dict[str, Any]:
     return {
         "session_finder": find_session,
         "session_lister": list_sessions,
+        "transcript_reader": read_transcript,
         "roster_session_loader": load_roster_session,
         "events_db_resolver": resolve_events_db,
         "event_storer": store_events,

@@ -39,8 +39,9 @@ from workflow_controller.driver.claude.transcript import (
 )
 from workflow_controller.driver.factory import canonical_driver_id, resolve_driver_id
 from workflow_controller.driver.transcript import resolve_transcript_source
+from workflow_controller.session import manager
 from workflow_controller.session.events import Event, EventType, outcome_kind_for_reason
-from workflow_controller.session.manager import InvalidDriverBindingError, stored_driver_id
+from workflow_controller.session.manager import InvalidDriverBindingError
 
 logger = logging.getLogger(__name__)
 
@@ -70,16 +71,8 @@ class ReviewerStartOverrides:
 
 if TYPE_CHECKING:
     from workflow_controller.core.orchestrator import Orchestrator
+    from workflow_controller.driver.transcript_types import RawInteraction
     from workflow_controller.session.session import Session
-
-
-def _stored_session_config(row: dict[str, Any]) -> dict[str, Any]:
-    """读取离池会话的配置，按恢复执行时的规则解析驱动绑定。"""
-    config = json.loads(row.get("config_json") or "{}")
-    if not isinstance(config, dict):
-        raise ValueError("Invalid stored session configuration")
-    config["driver_id"] = stored_driver_id(config, row.get("native_session_id"))
-    return config
 
 
 def _path_mtime(path: Path) -> float:
@@ -677,45 +670,23 @@ class SessionAPI:
         if session is None:
             row = self._orch.event_router.get_session_sync(session_id)
             try:
-                config = _stored_session_config(row) if row is not None else {}
+                config = manager.stored_session_config(row) if row is not None else {}
             except (TypeError, ValueError):
                 config = {}
             requested, bound = config.get("runtime"), config.get("driver_id")
         else:
             requested, bound = session.config.runtime, session.bound_driver_id
-        return resolve_driver_id(requested or self._orch.config.runtime, driver_id=bound)
+        return manager.effective_driver_id(self._orch.config, requested=requested, bound=bound)
 
     def transcript_context(self, session_id: str) -> dict[str, Any] | None:
-        """读取内存或持久会话的转录定位字段，不恢复池驻留。"""
-        session = self._orch.pool.get(session_id)
-        if session is None:
-            row = self._orch.event_router.get_session_sync(session_id)
-            if row is None:
-                return None
-            native_session_id = row["native_session_id"]
-            config = _stored_session_config(row)
-            name = config.get("name") or row["name"]
-        else:
-            native_session_id = session.native_session_id
-            cfg = session.config
-            config = {
-                "driver_id": session.bound_driver_id,
-                "runtime": cfg.runtime,
-                "cwd": cfg.cwd,
-                "env_overrides": cfg.env_overrides,
-                "cli_wrapper": cfg.cli_wrapper,
-                "codex_subscription_home": cfg.codex_subscription_home,
-            }
-            name = cfg.name
-        return {
-            "native_session_id": native_session_id,
-            "name": name or session_id,
-            "runtime": config.get("driver_id") or config.get("runtime") or "",
-            "cwd": config.get("cwd") or "",
-            "env_overrides": config.get("env_overrides"),
-            "cli_wrapper": config.get("cli_wrapper") or "",
-            "codex_subscription_home": config.get("codex_subscription_home"),
-        }
+        """返回定位字段，兼容原有的字典接口。"""
+        return manager.transcript_context(session_id, self._orch.pool, self._orch.event_router)
+
+    def read_transcript(self, session_id: str) -> list[RawInteraction]:
+        """按 Axcor 会话 ID 获取原生交互消息，不激活已离池的会话。"""
+        return manager.read_transcript(
+            session_id, self._orch.pool, self._orch.event_router, self._orch.config
+        )
 
     def locate_transcript_source(self, session_id: str) -> dict[str, Any]:
         """按会话 ID 返回已有转录文件的定位结果。
