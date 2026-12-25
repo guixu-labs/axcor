@@ -23,7 +23,6 @@ import logging
 import os
 import re
 import sqlite3
-import sys
 import tempfile
 from collections import deque
 from datetime import UTC, datetime, timedelta
@@ -390,13 +389,6 @@ async def _start_codex_gate(
 def _read_tool_overrides(cwd: str, names: list[str]) -> list[str]:
     """强制禁用原生执行工具，按次注册只读 MCP 子集。"""
     allowed = list(dict.fromkeys(names))
-    server = {
-        "command": sys.executable,
-        "args": ["-I", str(Path(read_tools.__file__).resolve()), *allowed],
-        "cwd": str(Path(cwd).resolve()),
-        "required": True,
-        "enabled_tools": allowed,
-    }
     args = ["--ignore-user-config", "--ignore-rules", "--no-subagents", "--web-search", "disabled"]
     for feature in (
         "shell_tool",
@@ -408,11 +400,44 @@ def _read_tool_overrides(cwd: str, names: list[str]) -> list[str]:
         "plugins",
     ):
         args.extend(["--disable", feature])
+    if not allowed:
+        return args
+    server = {**read_tools.mcp_config(cwd, allowed), "required": True, "enabled_tools": allowed}
     for key, value in server.items():
         args.extend(["-c", f"mcp_servers.project.{key}={json.dumps(value)}"])
     for name in allowed:
         args.extend(["-c", f'mcp_servers.project.tools.{name}.approval_mode="approve"'])
     return args
+
+
+def _read_catalog(binary: str, catalog: Path | None, directory: Path) -> Path:
+    """为受限查询生成去掉原生执行工具的模型目录。"""
+    path = directory / "models.json"
+    path.write_text(read_tools.catalog(binary, catalog), encoding="utf-8")
+    return path
+
+
+def side_chat_args(
+    root: Path, names: list[str], model: str, provider: dict[str, str], tmp: Path
+) -> list[str]:
+    """通过 stdin 重放侧会话，空工具集也要禁用原生工具。"""
+    subscription = bool(provider.get("CODEX_HOME"))
+    catalog = None if subscription else _resolve_model_catalog(provider, model)
+    filtered = _read_catalog("codex", catalog, tmp)
+    overrides = _codex_config_overrides(
+        provider.get("ANTHROPIC_BASE_URL", ""), filtered, subscription=subscription
+    )
+    return _build_args(
+        bin_path="codex",
+        prompt="-",
+        json_output=False,
+        model=model,
+        cwd=None,
+        permission_mode="read-only",
+        add_dirs=[],
+        resume=None,
+        config_overrides=["--ephemeral", *overrides, *_read_tool_overrides(str(root), names)],
+    )
 
 
 def _prepare_codex_run(
@@ -698,11 +723,12 @@ class CodexCLIDriver(CLIDriverBase):
             if opts.allowed_tools:
                 catalog_dir = tempfile.TemporaryDirectory(prefix="codex-read-")
                 try:
-                    catalog = await asyncio.to_thread(
-                        read_tools.catalog, self.codex_bin, prepared.model_catalog
+                    path = await asyncio.to_thread(
+                        _read_catalog,
+                        self.codex_bin,
+                        prepared.model_catalog,
+                        Path(catalog_dir.name),
                     )
-                    path = Path(catalog_dir.name) / "models.json"
-                    path.write_text(catalog, encoding="utf-8")
                     prepared = prepared._replace(model_catalog=path)
                 except (OSError, ValueError) as exc:
                     for event in error_end_events(
@@ -1027,6 +1053,7 @@ class CodexCLIDriver(CLIDriverBase):
 
 def _build_args(
     *,
+    json_output: bool = True,
     bin_path: str,
     prompt: str,
     model: str,
@@ -1038,7 +1065,10 @@ def _build_args(
     config_overrides: list[str] | None = None,
     command_prefix: list[str] | None = None,
 ) -> list[str]:
-    args = [*(command_prefix or []), bin_path, "exec", "--json", "--skip-git-repo-check"]
+    args = [*(command_prefix or []), bin_path, "exec"]
+    if json_output:
+        args.append("--json")
+    args.append("--skip-git-repo-check")
     if cwd:
         args.extend(["--cd", cwd])
     args.extend(config_overrides or [])

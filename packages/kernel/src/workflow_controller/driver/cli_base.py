@@ -210,6 +210,24 @@ async def drain_proc_stderr(
         logger.debug("stderr drain ended", exc_info=True)
 
 
+async def spawn_cli(
+    args: list[str],
+    *,
+    env: dict[str, str],
+    cwd: str | None = None,
+) -> asyncio.subprocess.Process:
+    """起 CLI 子进程：独立进程组（setsid），stdin/stdout/stderr 三路管道。"""
+    return await asyncio.create_subprocess_exec(
+        *args,
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        env=env,
+        cwd=cwd,
+        start_new_session=True,
+    )
+
+
 class CLIDriverBase(Driver):
     """CLI 子进程驱动的公共底座（设计背景见模块 docstring）。"""
 
@@ -289,20 +307,4 @@ class CLIDriverBase(Driver):
         """子类实现：执行一次查询并产出事件流。"""
         raise NotImplementedError
 
-    async def _spawn_proc(
-        self,
-        args: list[str],
-        *,
-        env: dict[str, str],
-        cwd: str | None = None,
-    ) -> asyncio.subprocess.Process:
-        """起 CLI 子进程：独立进程组（setsid），stdin/stdout/stderr 三路管道。"""
-        return await asyncio.create_subprocess_exec(
-            *args,
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            env=env,
-            cwd=cwd,
-            preexec_fn=os.setsid,
-        )
+    _spawn_proc = staticmethod(spawn_cli)
