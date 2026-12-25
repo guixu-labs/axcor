@@ -2491,3 +2491,139 @@ def test_codex_proc_env_drops_host_provider_secrets(tmp_path, monkeypatch):
     assert "OPENAI_API_KEY" not in env
     assert env["WORKFLOW_CONTROLLER_CODEX_API_KEY"] == "secret"
     assert env["CODEX_HOME"] == str(tmp_path / ".codex")
+
+
+def test_read_tools_confine_files_and_search(tmp_path, monkeypatch):
+    """三个读取入口和目录列表都不能借链接读出项目。"""
+    from workflow_controller.driver import codex_read_tools as read_tools
+
+    project = tmp_path / "project"
+    project.mkdir()
+    monkeypatch.chdir(project)
+    (project / "file.txt").write_text("needle")
+    (tmp_path / "private").write_text("needle outside")
+    (project / "link").symlink_to(tmp_path / "private")
+    (project / "escape").symlink_to(tmp_path, target_is_directory=True)
+    (project / ".env").write_text("needle hidden")
+    assert read_tools.read("file.txt") == "needle"
+    assert read_tools.list_files() == "file.txt"
+    assert read_tools.glob("*") == "file.txt"
+    assert read_tools.grep("needle") == "file.txt:1: needle"
+    for path in ("../private", str(tmp_path / "private"), "escape/private", "link", ".env"):
+        with pytest.raises((OSError, ValueError)):
+            read_tools.read(path)
+
+
+@pytest.mark.asyncio
+async def test_restricted_codex_query_is_scoped_to_one_call(tmp_path, monkeypatch):
+    """恢复时只传本次白名单，退出后清理临时目录和设置。"""
+    source = tmp_path / "catalog.json"
+    source.write_text('{"models":[{"slug":"gpt-test","apply_patch_tool_type":"freeform"}]}')
+    driver = CodexCLIDriver(resume="native", add_dirs=["/extra"])
+    catalog_paths = []
+    calls = []
+
+    async def spawn(args, env, opts):
+        """记录进程启动时可见的目录和选项。"""
+        calls.append(args)
+        path = Path(
+            json.loads(
+                next(a.split("=", 1)[1] for a in args if a.startswith("model_catalog_json="))
+            )
+        )
+        assert path.is_file()
+        catalog_paths.append(path)
+        if opts.allowed_tools:
+            assert "apply_patch_tool_type" not in path.read_text()
+        return None, []
+
+    monkeypatch.setattr(driver, "_spawn_codex_proc", spawn)
+    for allowed in (["Read", "Glob", "Read"], []):
+        async for _ in driver.query(
+            "hi",
+            cwd=str(tmp_path),
+            env={**_QUERY_ENV, "model_catalog_path": str(source)},
+            model="gpt-test",
+            allowed_tools=allowed,
+        ):
+            pass
+    limited, normal = calls
+    assert limited[limited.index("--sandbox") + 1] == "read-only"
+    assert 'mcp_servers.project.enabled_tools=["Read", "Glob"]' in limited
+    assert "--ignore-user-config" in limited and "--no-subagents" in limited
+    assert "--add-dir" not in limited and "resume" in limited
+    assert "--ignore-user-config" not in normal and "--add-dir" in normal
+    assert not catalog_paths[0].exists() and catalog_paths[1] == source
+    assert "apply_patch_tool_type" in source.read_text()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prepare", [False, True])
+async def test_codex_keeps_allowlist_when_caller_clears_it_during_setup(
+    tmp_path, monkeypatch, prepare
+):
+    """异步准备时清空调用方列表，本次查询仍应只允许 Read。"""
+    from workflow_controller.driver import codex_read_tools as read_tools
+
+    allowed = ["Read"]
+
+    def build_catalog(binary, path):
+        """在参数校验与进程启动之间模拟调用方复用列表。"""
+        allowed.clear()
+        return '{"models":[{"slug":"gpt-test"}]}'
+
+    driver = CodexCLIDriver()
+    spawn = AsyncMock(return_value=(None, []))
+    monkeypatch.setattr(read_tools, "catalog", build_catalog)
+    monkeypatch.setattr(driver, "_spawn_codex_proc", spawn)
+    query = driver.query
+    if prepare:
+        monkeypatch.setattr(
+            driver, "prepare_execution", AsyncMock(side_effect=lambda *a, **kw: allowed.clear())
+        )
+        query = driver.prepare_and_query
+    async for _ in query(
+        "hi", cwd=str(tmp_path), env=_QUERY_ENV, model="gpt-test", allowed_tools=allowed
+    ):
+        pass
+
+    spawn.assert_awaited_once()
+    args = spawn.await_args.args[0]
+    assert args[args.index("--sandbox") + 1] == "read-only"
+    assert 'mcp_servers.project.enabled_tools=["Read"]' in args
+
+
+def test_read_and_grep_reject_fifo_before_open(tmp_path, monkeypatch):
+    """特殊文件不能以读模式打开，即使随后会检查文件类型。"""
+    import os
+
+    from workflow_controller.driver import codex_read_tools as read_tools
+
+    monkeypatch.chdir(tmp_path)
+    os.mkfifo("pipe")
+    original_open = os.open
+
+    def checked_open(path, flags, *args, **kwargs):
+        """允许只取路径描述符，禁止打开管道读取。"""
+        if path == "pipe" and not flags & getattr(os, "O_PATH", 0):
+            pytest.fail("opened FIFO for reading")
+        return original_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", checked_open)
+    with pytest.raises(ValueError):
+        read_tools.read("pipe")
+    assert read_tools.grep("needle") == ""
+
+
+def test_search_budget_counts_empty_directories(tmp_path, monkeypatch):
+    """遍历子目录和空目录也要消耗同一份扫描额度。"""
+    from workflow_controller.driver import codex_read_tools as read_tools
+
+    monkeypatch.chdir(tmp_path)
+    for i in range(3):
+        (tmp_path / str(i) / "empty").mkdir(parents=True)
+    monkeypatch.setattr(read_tools, "_ENTRY_LIMIT", 4)
+    assert read_tools.glob("*.txt") == "Search truncated"
+    assert read_tools.grep("needle") == "Search truncated"
+    monkeypatch.setattr(read_tools, "_ENTRY_LIMIT", 2)
+    assert read_tools.list_files().splitlines()[-1] == "Search truncated"

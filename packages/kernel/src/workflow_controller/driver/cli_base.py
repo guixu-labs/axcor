@@ -248,9 +248,9 @@ class CLIDriverBase(Driver):
         self._stop_event.clear()
         opts = QueryOptions(
             agent_name=agent_name,
-            allowed_tools=allowed_tools,
+            allowed_tools=allowed_tools.copy() if allowed_tools is not None else None,
             cwd=cwd,
-            disallowed_tools=disallowed_tools,
+            disallowed_tools=disallowed_tools.copy() if disallowed_tools is not None else None,
             env=env,
             hooks=hooks,
             iteration=iteration,
