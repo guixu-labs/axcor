@@ -59,7 +59,7 @@ jobs:
           node-version: 22
 
       - name: 安装 codex CLI
-        run: npm install -g @openai/codex@0.146.1
+        run: npm install -g @openai/codex@0.180.0
 
       - name: 安装锁定依赖
         run: uv sync --locked
