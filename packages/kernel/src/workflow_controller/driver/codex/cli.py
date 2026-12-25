@@ -54,12 +54,13 @@ from workflow_controller.driver.codex.hooks import CodexHookConfigWriter
 from workflow_controller.driver.codex.store import SubagentProgressMonitor
 from workflow_controller.driver.provider_env_builder import ProviderEnvBuilder
 from workflow_controller.hooks.server import HookServerStartupError
+from workflow_controller.session.events import EventType
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Iterator
+    from collections.abc import AsyncIterator, Callable, Iterator
 
-    from workflow_controller.driver.hooks import DriverHooks
-    from workflow_controller.driver.protocol import SubscriptionBinding
+    from workflow_controller.driver.hooks import DriverHooks, HookTarget
+    from workflow_controller.driver.protocol import ProviderBindings, SubscriptionBinding
     from workflow_controller.driver.provider_env_builder import ProviderSettings
     from workflow_controller.driver.runtime_gate import PerQueryGate
     from workflow_controller.driver.transcript_types import RawInteraction, TranscriptContext
@@ -473,6 +474,8 @@ class CodexCLIDriver(CLIDriverBase):
     """Runs Codex via the `codex exec` CLI (subprocess)."""
 
     provider_env_builder = _CodexProviderEnvBuilder()
+    requires_explicit_provider = True
+    clear_model_if_provider_omits_it = True
     continues_turn_on_stop_block = True
     _supports_subscription_binding = True
 
@@ -504,6 +507,7 @@ class CodexCLIDriver(CLIDriverBase):
         self._fork_session: bool = fork_session
         self._codex_bin: str = codex_bin
         self._command_prefix: list[str] = command_prefix or []
+        self._subscription_query = False
 
     @property
     def codex_bin(self) -> str:
@@ -548,6 +552,59 @@ class CodexCLIDriver(CLIDriverBase):
         for start in _codex_subagent_starts(data, agent_by_thread):
             await hooks.on_subagent_start(session_id, start)
 
+    @staticmethod
+    def subscription_binding_error(
+        binding: SubscriptionBinding | None, recorded_home: str | None
+    ) -> str | None:
+        """原生会话续跑时不能更换订阅目录或认证方式。"""
+        if (str(binding.home) if binding is not None else None) != recorded_home:
+            return "Codex session belongs to a different authentication configuration"
+        return None
+
+    @classmethod
+    @override
+    def limit_error(
+        cls, event: Event, scope: str, provider_binding: SubscriptionBinding | None
+    ) -> str:
+        """订阅耗尽时优先使用驱动带回的原始错误。"""
+        if provider_binding is None:
+            return super().limit_error(event, scope, provider_binding)
+        raw_error = event.data.get("raw")
+        if isinstance(raw_error, str) and raw_error:
+            return raw_error
+        if scope == "auth_error":
+            return "Run codex login for the configured ChatGPT subscription"
+        return "ChatGPT subscription usage limit reached"
+
+    @classmethod
+    @override
+    def session_binding(
+        cls,
+        providers: ProviderBindings | None,
+        provider_index: int | None,
+        *,
+        recorded_home: str | None,
+        resuming: bool,
+        cli_wrapper: str,
+    ) -> SubscriptionBinding | None:
+        """要求显式选择供应商，续跑时校验原生会话的认证身份。"""
+        if provider_index is None:
+            raise ValueError("worker runtime codex_cli requires a provider")
+        if providers is None:
+            if recorded_home:
+                raise ValueError("Codex subscription requires an auth rotator")
+            return None
+        if not 0 <= provider_index < providers.get_provider_count():
+            raise ValueError(f"invalid Codex provider index: {provider_index}")
+        binding = providers.resolve_provider_binding(provider_index, recorded_home=recorded_home)
+        if (resuming or recorded_home) and (
+            error := cls.subscription_binding_error(binding, recorded_home)
+        ):
+            raise ValueError(error)
+        if binding is not None and cli_wrapper:
+            raise ValueError("Codex ChatGPT subscription does not support CLI wrappers")
+        return binding
+
     async def prepare_execution(
         self,
         project_dir: Path | None,
@@ -566,6 +623,19 @@ class CodexCLIDriver(CLIDriverBase):
         proc_env = _codex_proc_env(env, str(project), provider_binding=provider_binding)
         proc_env.update(hook_env)
         await self._ensure_hook_trust(proc_env, project, prepare=True)
+
+    @override
+    def query_status(
+        self, event: Event, error: str, *, interrupted: bool
+    ) -> tuple[str, str | None]:
+        """订阅查询成功一步后清除旧错误，主动中断后的退出不改写会话结局。"""
+        error, reason = super().query_status(event, error, interrupted=interrupted)
+        if self._subscription_query:
+            if event.event_type == EventType.STEP_FINISH and not event.data.get("is_error"):
+                error = ""
+            if reason == "proc_exit" and error and not interrupted:
+                reason = "error"
+        return error, reason
 
     def query_for_evaluation(
         self,
@@ -605,6 +675,21 @@ class CodexCLIDriver(CLIDriverBase):
             env=env,
             **({"provider_binding": provider_binding} if provider_binding is not None else {}),
         )
+
+    @staticmethod
+    @override
+    def prepare_hook_validator(current: Callable[[], HookTarget | None]) -> Callable[[], bool]:
+        """装配时准备命令 hooks，执行时只读检查。"""
+        target = current()
+        if target is not None:
+            CodexHookConfigWriter().prepare(target.project_dir)
+
+        def validate() -> bool:
+            """检查当前工作区是否仍使用托管配置。"""
+            active = current()
+            return active is not None and CodexHookConfigWriter().is_managed(active.project_dir)
+
+        return validate
 
     def refresh_hooks(
         self,
@@ -662,6 +747,7 @@ class CodexCLIDriver(CLIDriverBase):
     @override
     async def _query_events(self, prompt: str, opts: QueryOptions) -> AsyncIterator[Event]:
         """执行一次 codex exec 查询（JSONL 行解析见模块级函数）。"""
+        self._subscription_query = opts.provider_binding is not None
         iteration = opts.iteration
         session_id = opts.session_id
         if prompt:

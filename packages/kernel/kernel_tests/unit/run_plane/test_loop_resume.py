@@ -372,38 +372,14 @@ async def test_reprompt_flag_not_sticky(monkeypatch) -> None:
     assert prompts[2] == "请继续你之前的工作。"
 
 
-async def test_headless_sees_subscription_failure_after_loop_exit(monkeypatch) -> None:
+async def test_headless_sees_subscription_failure_after_loop_exit(
+    failing_subscription_session,
+) -> None:
     """The full worker loop leaves a terminal failure for the Headless poller."""
     from workflow_controller.config.settings import AppConfig
     from workflow_controller.headless import HeadlessRunner
-    from workflow_controller.session.session import Session
 
-    class FailingDriver:
-        @staticmethod
-        def prepare_model_and_env(requested_model, **kwargs):
-            return requested_model, {}
-
-        @staticmethod
-        async def query(prompt, *, session_id, iteration, **kwargs):
-            yield Event.create(
-                session_id=session_id,
-                iteration=iteration,
-                event_type=EventType.ERROR,
-                data={"error": "subscription unavailable"},
-            )
-            yield Event.create(
-                session_id=session_id,
-                iteration=iteration,
-                event_type=EventType.ITERATION_END,
-                data={"reason": "proc_exit"},
-            )
-
-    monkeypatch.setattr(
-        "workflow_controller.driver.factory.create_driver", lambda *args, **kwargs: FailingDriver()
-    )
-    session = Session(config=SessionConfig(name="worker", runtime="codex_cli"))
-    session.config.codex_subscription_home = "/subscription"
-    monkeypatch.setattr(session, "resolve_query_binding", lambda: None)
+    session = failing_subscription_session
     engine = SingleLoopEngine(FakeRouter(), FakeBus())
     await engine.take_over(session)
     await asyncio.wait_for(engine.run(), timeout=1)

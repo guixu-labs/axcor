@@ -28,6 +28,8 @@ from __future__ import annotations
 import asyncio
 from unittest.mock import AsyncMock, MagicMock
 
+import pytest
+
 from workflow_controller.driver.protocol import Driver
 
 
@@ -57,15 +59,26 @@ class TestSessionStopCallsKill:
         from workflow_controller.session.session import Session
 
         s = Session(name="t")
-        driver = MagicMock()
-        driver.stop = AsyncMock()
-        driver.kill = AsyncMock()
+        driver = _MinimalDriver()
+        stop, kill = AsyncMock(), AsyncMock()
+        monkeypatch.setattr(driver, "stop", stop)
+        monkeypatch.setattr(driver, "kill", kill)
         monkeypatch.setattr(s, "_driver", driver)
 
         await s.stop()
 
-        driver.stop.assert_called_once()
-        driver.kill.assert_called_once()  # stop 优雅关闭后兜底 kill
+        stop.assert_awaited_once()
+        kill.assert_awaited_once()
+
+    async def test_auth_switch_reaps_driver_when_stop_fails(self, monkeypatch) -> None:
+        """切换供应商时，停止失败仍要回收旧驱动。"""
+        driver = _MinimalDriver()
+        kill = AsyncMock()
+        monkeypatch.setattr(driver, "stop", AsyncMock(side_effect=RuntimeError("stop failed")))
+        monkeypatch.setattr(driver, "kill", kill)
+        with pytest.raises(RuntimeError, match="stop failed"):
+            await driver.interrupt("auth_switch")
+        kill.assert_awaited_once()
 
     async def test_stop_no_driver_safe(self, monkeypatch) -> None:
         from workflow_controller.session.session import Session

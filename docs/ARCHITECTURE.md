@@ -306,7 +306,7 @@ sequenceDiagram
         P->>S: pause()
         S->>S: 置 IDLE，关闭循环，结算运行时长
         opt 有当前 Driver
-            S->>D: 中止查询 stop() → kill()
+            S->>D: 暂停当前查询 interrupt("pause")
         end
         P->>P: 持久化 _persist_session()
         O->>O: 排空旧运行时 deactivate_session()
@@ -335,7 +335,7 @@ sequenceDiagram
         O->>S: stop(reason)
         S->>S: 置 STOPPED，关闭循环，结算运行时长
         opt 有当前 Driver
-            S->>D: 中止查询 stop() → kill()
+            S->>D: 停止当前查询 interrupt("stop")
         end
         S->>S: 发出会话结局 emit_outcome()
         O->>P: 默认保存停止状态 persist(session)

@@ -37,7 +37,12 @@ from workflow_controller.driver.claude.transcript import (
     claude_config_dirs,
     resolve_claude_session_path,
 )
-from workflow_controller.driver.factory import canonical_driver_id, resolve_driver_id
+from workflow_controller.driver.factory import (
+    SUPPORTED_CLI_WRAPPERS,
+    canonical_driver_id,
+    get_session_policy,
+    resolve_driver_id,
+)
 from workflow_controller.driver.transcript import resolve_transcript_source
 from workflow_controller.session import manager
 from workflow_controller.session.events import Event, EventType, outcome_kind_for_reason
@@ -1264,7 +1269,7 @@ class SessionAPI:
         rotator = getattr(self._orch, "auth_rotator", None)
         provider_index = (
             rotator.get_default_provider_index(driver_id)
-            if rotator is not None and driver_id != "codex_cli"
+            if rotator is not None and not get_session_policy(driver_id).requires_explicit_provider
             else None
         )
         reviewer_provider_index = (
@@ -1352,7 +1357,7 @@ class SessionAPI:
         """解析 start 的有效值（runtime/wrapper/model/provider/reviewer 快照）并组装配置。"""
         effective_runtime = runtime or src.runtime
         effective_cli_wrapper = src.cli_wrapper if cli_wrapper is None else cli_wrapper
-        if effective_cli_wrapper not in ("", "cpx"):
+        if effective_cli_wrapper not in SUPPORTED_CLI_WRAPPERS:
             raise ValueError(f"Unsupported CLI wrapper: {effective_cli_wrapper!r}")
         default_provider_index, default_reviewer = self._default_runtime_snapshot(
             resolve_driver_id(effective_runtime)

@@ -46,6 +46,7 @@ from workflow_controller.driver.cli_base import (
     kill_proc_group,
     spawn_failure_events,
 )
+from workflow_controller.driver.hooks import HookTarget
 from workflow_controller.hooks.hook_config import HookConfigGenerator
 from workflow_controller.hooks.server import HookServerStartupError
 from workflow_controller.session.usage import context_input_tokens
@@ -153,6 +154,21 @@ class ClaudeCLIDriver(CLIDriverBase):
             if start["agent_id"]:
                 await hooks.on_subagent_start(session_id, start)
 
+    @staticmethod
+    @override
+    def prepare_hook_validator(current: Callable[[], HookTarget | None]) -> Callable[[], bool]:
+        """检查工作区的 HTTP hooks 仍指向当前服务。"""
+
+        def validate() -> bool:
+            """服务关闭或会话移除时拒绝执行。"""
+            target = current()
+            if target is None:
+                return False
+            generator = HookConfigGenerator(port=target.port, host=target.host)
+            return generator.has_managed_hooks(target.project_dir)
+
+        return validate
+
     def refresh_hooks(
         self,
         project_dir: Path,
@@ -164,10 +180,7 @@ class ClaudeCLIDriver(CLIDriverBase):
         """Refresh Claude CLI HTTP hooks and require a live Hook Server."""
         if not hook_server_active:
             raise HookServerStartupError("Claude CLI session requires an active Hook Server")
-        HookConfigGenerator(
-            port=hook_server_port,
-            host=hook_server_host,
-        ).write_settings(project_dir.resolve())
+        HookTarget(project_dir.resolve(), hook_server_host, hook_server_port).write_http_hooks()
 
     async def prepare_execution(
         self,

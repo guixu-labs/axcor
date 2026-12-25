@@ -33,7 +33,10 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 # (workflow_controller_session_id, data) -> CC hook output dict | None
 # PreToolUse data carries at least {"tool_name", "tool_input"}.
@@ -84,6 +87,21 @@ class SubagentProgressBridge:
         """转发 SubagentStop 给当前监视器。"""
         if self._monitor is not None:
             await self._monitor.notify_subagent_stopped(child_thread_id)
+
+
+@dataclass(frozen=True)
+class HookTarget:
+    """当前会话使用的工作区和 Hook Server 地址。"""
+
+    project_dir: Path
+    host: str
+    port: int
+
+    def write_http_hooks(self) -> None:
+        """按当前服务地址写入项目的 HTTP hooks。"""
+        from workflow_controller.hooks.hook_config import HookConfigGenerator
+
+        HookConfigGenerator(port=self.port, host=self.host).write_settings(self.project_dir)
 
 
 @dataclass

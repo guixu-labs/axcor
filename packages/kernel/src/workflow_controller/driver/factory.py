@@ -20,9 +20,10 @@ import os
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from workflow_controller.driver.protocol import Driver
+    from workflow_controller.driver.protocol import Driver, SubscriptionBinding
     from workflow_controller.driver.provider_env_builder import ProviderEnvBuilder
 
+SUPPORTED_CLI_WRAPPERS = ("", "cpx")
 _config_runtime: str = "claude_sdk"
 
 
@@ -102,6 +103,46 @@ def get_provider_env_builder(runtime: str) -> ProviderEnvBuilder:
     return Driver.provider_env_builder
 
 
+def get_session_policy(driver_id: str) -> type[Driver]:
+    """仅读取会话控制规则，未知运行时沿用默认规则，仍由创建驱动时报错。"""
+    try:
+        return get_driver_class(driver_id)
+    except ValueError:
+        from workflow_controller.driver.protocol import Driver
+
+        return Driver
+
+
+def validate_resume(driver_id: str, recorded_home: str | None) -> None:
+    """已持久化的 codex_subscription_home 只能由原驱动恢复。"""
+    if recorded_home and canonical_driver_id(driver_id) != "codex_cli":
+        raise ValueError("Codex subscription session requires the Codex CLI runtime")
+
+
+def subscription_binding_error(
+    binding: SubscriptionBinding | None, recorded_home: str | None
+) -> str | None:
+    """即使当前供应商已被替换，也按原订阅目录的归属校验身份。"""
+    if binding is None and recorded_home is None:
+        return None
+    from workflow_controller.driver.codex import CodexCLIDriver
+
+    return CodexCLIDriver.subscription_binding_error(binding, recorded_home)
+
+
+def create_session_driver(
+    driver_id: str, *, native_session_id: str | None, cli_wrapper: str, permission_mode: str
+) -> Driver:
+    """为本轮消息新建驱动，有原生 ID 时接续已绑定的会话。"""
+    return create_driver(
+        driver_id,
+        driver_id=driver_id,
+        resume=native_session_id,
+        cli_wrapper=cli_wrapper,
+        permission_mode=permission_mode,
+    )
+
+
 def create_driver(
     runtime: str | None = None,
     *,
@@ -124,7 +165,7 @@ def create_driver(
     """
     resolved = resolve_driver_id(runtime, driver_id=driver_id)
     cli_wrapper = kwargs.pop("cli_wrapper", "")
-    if cli_wrapper not in ("", "cpx"):
+    if cli_wrapper not in SUPPORTED_CLI_WRAPPERS:
         raise ValueError(f"Unsupported CLI wrapper: {cli_wrapper!r}")
     if resolved == "dsh" and cli_wrapper:
         raise ValueError("dsh does not support cli_wrapper")

@@ -65,7 +65,6 @@ from workflow_controller.core.orchestrator_helpers import (
     _build_session_started_event,
     _build_session_state_changed_event,
     _build_stop_requested_event,
-    _codex_worker_binding,
     _decide_stage_feedback,
     _drain_runtime_tasks,
     _emit_capture_outcome,
@@ -94,7 +93,6 @@ from workflow_controller.core.orchestrator_helpers import (
     _session_has_stages,
     _session_reviewer_mode,
     _StagedActivation,
-    _subscription_limit_error,
     _unattached_run_id,
     _wait_with_active_budget,
 )
@@ -105,16 +103,20 @@ from workflow_controller.core.reviewer_service import ReviewerService
 from workflow_controller.core.runs import RunKind, RunNotFoundError, RunStore
 from workflow_controller.core.session_run_affiliation import SessionRunAffiliationService
 from workflow_controller.core.subagent_tracker import SubagentTracker
-from workflow_controller.driver.codex.hooks import CodexHookConfigWriter
-from workflow_controller.driver.factory import resolve_driver_id
+from workflow_controller.driver.factory import (
+    get_session_policy,
+    resolve_driver_id,
+    subscription_binding_error,
+    validate_resume,
+)
 from workflow_controller.driver.hooks import (
     DriverHooks,
+    HookTarget,
     SubagentProgressBridge,
 )
 from workflow_controller.event.event_bus import EventBus, InterceptResult
 from workflow_controller.event.type_registry import EventTypeRegistry
 from workflow_controller.hooks.adapter import HookPayloadAdapter
-from workflow_controller.hooks.hook_config import HookConfigGenerator
 from workflow_controller.hooks.server import HookServer, HookServerStartupError
 from workflow_controller.plugin.base import IterationGateResult, Plugin, compose_initial_prompt
 from workflow_controller.plugin.file_changes import (
@@ -322,19 +324,18 @@ class Orchestrator:
     _preset_resume_session = staticmethod(_preset_resume_session)
 
     @staticmethod
-    def _limit_binding_state(rotator: AuthRotator, session: Session) -> tuple[bool, bool]:
-        """限额事件的绑定状态：(记录的订阅家目录是否已变, 是否仍用默认绑定)。"""
+    def _limit_binding_state(
+        rotator: AuthRotator, session: Session
+    ) -> tuple[SubscriptionBinding | None, bool]:
+        """返回本次限额对应的绑定，以及是否仍用默认绑定。"""
         binding = rotator.resolve_provider_binding(
             session.config.provider_index,
             recorded_home=session.config.codex_subscription_home,
         )
-        binding_changed = (str(binding.home) if binding is not None else None) != (
-            session.config.codex_subscription_home
-        )
         uses_default_binding = binding is None or binding == rotator.resolve_provider_binding(
             session.config.provider_index
         )
-        return binding_changed, uses_default_binding
+        return binding, uses_default_binding
 
     def register_evaluator(self, name: str, evaluator: Evaluator) -> None:
         self._evaluators[name] = evaluator
@@ -676,28 +677,17 @@ class Orchestrator:
         *,
         driver_id: str | None = None,
     ) -> DriverHooks:
-        """Build the in-process hook bundle a driver uses to reach the reviewer.
-
-        CLI runtime ignores this (it uses the HTTP hook server); SDK/opencode
-        drivers translate their native hooks into these callbacks.
-        """
+        """装配会话回调，由选定的驱动提供本地配置校验。"""
         session = self.pool.get(mig_session_id)
         runtime_hook_config_valid: Callable[[], bool] | None = None
-        runtime = driver_id
-        if session is not None and runtime is None:
-            runtime = resolve_driver_id(
-                session.config.runtime or self.config.runtime, driver_id=session.bound_driver_id
+        if session is not None and self.config.hook_server.enabled and self.hook_server_active:
+            if driver_id is None:
+                driver_id = resolve_driver_id(
+                    session.config.runtime or self.config.runtime, driver_id=session.bound_driver_id
+                )
+            runtime_hook_config_valid = get_session_policy(driver_id).prepare_hook_validator(
+                partial(self._active_hook_target, mig_session_id)
             )
-        hook_active = self.config.hook_server.enabled and self.hook_server_active
-        if session is not None and runtime == "codex_cli" and hook_active:
-            project_dir = Path(session.config.cwd or self.config.project_dir).resolve()
-            CodexHookConfigWriter().prepare(project_dir)
-            runtime_hook_config_valid = partial(
-                self._codex_hooks_are_managed,
-                mig_session_id,
-            )
-        elif session is not None and runtime == "claude_cli" and hook_active:
-            runtime_hook_config_valid = partial(self._claude_hooks_are_managed, mig_session_id)
         return DriverHooks(
             session_id=mig_session_id,
             hook_server_base_url=self.hook_server_base_url,
@@ -715,7 +705,6 @@ class Orchestrator:
             on_subagent_progress=self._subagents.on_progress,
             on_subagent_stop=self._subagents.on_stop,
             subagent_progress_bridge=SubagentProgressBridge(),
-            # opencode gate (AskUserQuestion-equivalent); ignored by cc drivers.
             on_gate_question=self._resolve_gate_question,
             # lazy so iteration-boundary registrations land next round
             get_overlays=lambda: self._overlays.get_overlays(mig_session_id),
@@ -1198,12 +1187,14 @@ class Orchestrator:
             _release_instance_lock(instance_lock_fd)
 
     def generate_hook_config(self, project_dir: Path | None = None) -> None:
-        """写入各 runtime 需要的本地 hook 配置。"""
-        generator = HookConfigGenerator(
-            port=self.effective_hook_server_port,
-            host=self.config.hook_server.host,
+        """保留选定会话驱动前的项目 HTTP hooks 写入。"""
+        self._hook_target(project_dir or Path.cwd()).write_http_hooks()
+
+    def _hook_target(self, project_dir: Path) -> HookTarget:
+        """用当前实际端口构建工作区的 Hook 地址。"""
+        return HookTarget(
+            project_dir.resolve(), self.config.hook_server.host, self.effective_hook_server_port
         )
-        generator.write_settings((project_dir or Path.cwd()).resolve())
 
     async def _start_hook_server(self) -> None:
         """启动 hook server 并刷新 runtime hooks；失败时回滚已启动的部分再抛启动错误。"""
@@ -1570,8 +1561,8 @@ class Orchestrator:
             config.runtime or self.config.runtime,
             driver_id=None if fresh else session.bound_driver_id,
         )
-        if not fresh and config.codex_subscription_home and driver_id != "codex_cli":
-            raise ValueError("Codex subscription session requires the Codex CLI runtime")
+        if not fresh:
+            validate_resume(driver_id, config.codex_subscription_home)
         worker_changed = _fill_worker_snapshot(
             config, runtime=driver_id, auth_rotator=self.auth_rotator
         )
@@ -1595,22 +1586,20 @@ class Orchestrator:
         fresh: bool = False,
     ) -> SubscriptionBinding | None:
         """按已选驱动校验准备副本上的供应商绑定。"""
-        if config.provider_index is None and driver_id == "codex_cli":
-            raise ValueError(f"worker runtime {driver_id} requires a provider")
         rotator = self.auth_rotator
+        binding = get_session_policy(driver_id).session_binding(
+            rotator,
+            config.provider_index,
+            recorded_home=None if fresh else config.codex_subscription_home,
+            resuming=not fresh and bool(native_session_id),
+            cli_wrapper=config.cli_wrapper,
+        )
         if rotator is None:
-            if not fresh and config.codex_subscription_home:
-                raise ValueError("Codex subscription requires an auth rotator")
-            return None
-        binding = None
+            return binding
         if config.provider_index is None:
             if rotator.get_provider_count() > 0:
                 raise ValueError(f"no provider matches worker runtime {driver_id}")
         else:
-            if driver_id == "codex_cli":
-                binding = _codex_worker_binding(
-                    rotator, config, native_session_id=native_session_id, fresh=fresh
-                )
             await rotator.ensure_provider_capability(
                 config.provider_index,
                 "worker",
@@ -1719,9 +1708,10 @@ class Orchestrator:
             return False
         scope, reset_at, error_source = self._limit_rotation_args(event)
         rotator = self.auth_rotator
-        binding_changed, uses_default_binding = self._limit_binding_state(rotator, session)
+        binding, uses_default_binding = self._limit_binding_state(rotator, session)
+        binding_error = subscription_binding_error(binding, session.config.codex_subscription_home)
         replacement = None
-        if not binding_changed and uses_default_binding:
+        if not binding_error and uses_default_binding:
             replacement = rotator.rotate_bound_provider(
                 session.config.provider_index,
                 scope=scope,
@@ -1731,9 +1721,11 @@ class Orchestrator:
             )
             replacement = await self._ensure_replacement_provider(rotator, session, replacement)
         if replacement is None:
-            await self._fail_session_after_limit(
-                session, event, scope=scope, binding_changed=binding_changed
+            driver_id = session.bound_driver_id or session.config.runtime or self.config.runtime
+            error = binding_error or get_session_policy(driver_id).limit_error(
+                event, scope, binding
             )
+            await self._fail_session_after_limit(session, error)
             return True
         await self._apply_session_provider_replacement(
             session, rotator.get_provider(replacement), replacement
@@ -1749,15 +1741,8 @@ class Orchestrator:
         )
         return True
 
-    async def _fail_session_after_limit(
-        self, session: Session, event: Event, *, scope: str, binding_changed: bool
-    ) -> None:
-        """无可轮换 provider：按限额来源落失败原因，停运行时并直写终态。"""
-        error = "No available provider after rate limit"
-        if binding_changed:
-            error = "Codex session belongs to a different authentication configuration"
-        elif session.config.codex_subscription_home:
-            error = _subscription_limit_error(event, scope)
+    async def _fail_session_after_limit(self, session: Session, error: str) -> None:
+        """无可轮换供应商时停止运行并持久化失败原因。"""
         await session.stop(reason="auth_error")
         if session.id in self._loops:
             await self.deactivate_session(session, pause=False)
@@ -1976,24 +1961,12 @@ class Orchestrator:
             return True
         return False
 
-    def _codex_hooks_are_managed(self, session_id: str) -> bool:
-        """校验当前 session 工作区的 Codex hooks 配置。"""
+    def _active_hook_target(self, session_id: str) -> HookTarget | None:
+        """返回仍有活动 Hook Server 的会话工作区和服务地址。"""
         session = self.pool.get(session_id)
         if session is None or not self.hook_server_active:
-            return False
-        project_dir = Path(session.config.cwd or self.config.project_dir).resolve()
-        return CodexHookConfigWriter().is_managed(project_dir)
-
-    def _claude_hooks_are_managed(self, session_id: str) -> bool:
-        """Check that the Claude session can still reach its configured managed hooks."""
-        session = self.pool.get(session_id)
-        if session is None or not self.hook_server_active:
-            return False
-        project = Path(session.config.cwd or self.config.project_dir).resolve()
-        generator = HookConfigGenerator(
-            port=self.effective_hook_server_port, host=self.config.hook_server.host
-        )
-        return generator.has_managed_hooks(project)
+            return None
+        return self._hook_target(Path(session.config.cwd or self.config.project_dir))
 
     async def _run_plugin_session_complete(self, session_id: str) -> None:
         """Emit the ``session_complete`` event; plugins observe it on the bus."""
@@ -2362,12 +2335,10 @@ class Orchestrator:
         session.result = "fail"
         session.state = SessionState.FAILED
         session.settle_active()
-        # SDK 的 stop() 会取消并等待查询任务，此处正由该任务等待收尾。
-        if session.driver is not None:
-            try:
-                await session.driver.kill()
-            except Exception:
-                logger.exception("Failed to terminate driver for session %s", session.id)
+        try:
+            await session.interrupt_query("registration_failed")
+        except Exception:
+            logger.exception("Failed to terminate driver for session %s", session.id)
         await self.pool.persist(session)
         await session.emit_outcome("failed")
 

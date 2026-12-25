@@ -37,33 +37,6 @@ class _QueryDriver(Driver):
         """Stop the fake driver."""
 
 
-class _NonFatalProcExitDriver(_QueryDriver):
-    """产出一次非致命错误并以 proc_exit 结束的假驱动。"""
-
-    def __init__(self, session_id: str) -> None:
-        super().__init__()
-        self._session_id = session_id
-
-    async def kill(self):
-        """No-op kill for the fake driver."""
-
-    async def query(self, *args, **kwargs):
-        from workflow_controller.session.events import Event, EventType
-
-        yield Event.create(
-            session_id=self._session_id,
-            iteration=1,
-            event_type=EventType.ERROR,
-            data={"error": "non-fatal stream error"},
-        )
-        yield Event.create(
-            session_id=self._session_id,
-            iteration=1,
-            event_type=EventType.ITERATION_END,
-            data={"reason": "proc_exit"},
-        )
-
-
 async def test_codex_query_refuses_authentication_change_on_resume(monkeypatch, tmp_path):
     """A stored subscription session cannot continue under an API provider."""
     from workflow_controller.session.events import EventType
@@ -221,7 +194,7 @@ class TestSession:
 
     @pytest.mark.parametrize("user_action", ["pause", "stop"])
     async def test_codex_subscription_proc_exit_keeps_user_pause_or_stop(
-        self, monkeypatch, user_action
+        self, failing_subscription_session, user_action
     ):
         """用户主动暂停/停止后，订阅会话尾部 proc_exit 不得改写成 failed。
 
@@ -236,27 +209,19 @@ class TestSession:
         async def emit_outcome(_session, kind):
             outcomes.append(kind)
 
-        session = Session(
-            config=SessionConfig(
-                name="worker",
-                runtime="codex_cli",
-                codex_subscription_home="/subscription",
-            )
-        )
+        session = failing_subscription_session
         session.set_outcome_emitter(emit_outcome)
-        monkeypatch.setattr(session, "resolve_query_binding", lambda: None)
-        monkeypatch.setattr(
-            "workflow_controller.driver.factory.create_driver",
-            lambda *args, **kwargs: _NonFatalProcExitDriver(session.id),
-        )
 
         async for event in session.query("work"):
             if event.event_type == EventType.ERROR:
+                assert event.data["error"] == "subscription unavailable"
                 if user_action == "pause":
                     await session.pause()
                 else:
                     await session.stop()
 
+        assert event.event_type == EventType.ITERATION_END
+        assert event.data["reason"] == "proc_exit"
         assert "failed" not in outcomes
         assert session.loop_status == "no"
         assert session.stop_reason == "user_pause"
@@ -426,15 +391,17 @@ class TestSession:
         session = Session(name="test", role="worker")
         killed: list[bool] = []
 
-        class _FakeDriver:
+        class _FakeDriver(_QueryDriver):
+            query = AsyncMock()
+
             async def stop(self):
-                # 复刻真实 query 的 finally：driver.stop() cancel query → finally 清 _driver
+                # 模拟 query 在 finally 中释放驱动。
                 monkeypatch.setattr(session, "_driver", None)
 
             async def kill(self):
                 killed.append(True)
 
-        monkeypatch.setattr(session, "_driver", _FakeDriver())  # type: ignore[assignment]
+        monkeypatch.setattr(session, "_driver", _FakeDriver())
         await session.stop()  # 不应抛 AttributeError
         assert session.state == SessionState.STOPPED
         assert killed == [True]  # kill 被调 → worker 进程组被 reap

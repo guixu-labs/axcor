@@ -9,6 +9,15 @@
 | `Driver.prepare_execution(...)` | 启动或恢复时调用。输入是已经选定的执行上下文，包括工作目录、适用的供应商绑定、执行环境和 hook 配置。完成运行所需的配置准备，补齐允许自动授予的首次授权，确认必需条件就绪。失败时抛错。 |
 | `Driver.query(...)` | 每轮执行前只读检查当前必需条件。条件缺失、禁用或失效时发出查询错误，本轮不得启动执行。 |
 | `Driver.prepare_and_query(...)` | 直接调用且允许首次准备时使用。参数名称、类型和默认值与 `query()` 一致。首次执行复用同一准备逻辑，再进入与 `query()` 相同的检查、执行和清理路径。此 Driver 对同一执行上下文的后续调用只复查。 |
+| `Driver.interrupt(reason)` | 中断本轮查询。驱动按暂停、停止、切换供应商或原生 ID 登记失败的意图执行清理。 |
+
+### 会话控制
+
+SessionAPI 保留启动、暂停、停止、恢复和发消息的入口。启动和恢复时，编排器通过 `get_session_policy(driver_id)` 读取驱动声明，检查供应商绑定，用 `prepare_hook_validator()` 准备运行时配置和校验回调，再调用 `prepare_execution()`。回调只读检查当前目录和服务地址，已启用校验的驱动在目标消失时拒绝执行。
+
+每轮由 `create_session_driver()` 把原生 ID 转成启动参数。`Driver.query()` 接收提示词和本轮绑定，驱动据此解释 `query_status()` 的错误和结束原因，不修改原始事件。限流时由绑定驱动的 `limit_error()` 提供错误提示。Session 负责状态、计时、队列和结局事件。配置和转录读取继续共用原字段 `codex_subscription_home`。
+
+例如，查询中调用 `SessionAPI.send_message(id, text)` 时，`pause_session()` 先把会话从 RUNNING 置为 IDLE，调用当前驱动的 `interrupt("pause")`。旧任务退出后才注入消息并调用 `resume_session()`，返回 `True`。排空超时不入队，重试时再次排空。等待人工输入时仅入队并返回 `False`。显式停止先置 STOPPED。切换供应商只中断请求当时的驱动，登记失败从查询内部清理时不能等待自身。准备失败或取消时保留原绑定，重试重新准备。
 
 ## 会话恢复时的驱动选择
 
