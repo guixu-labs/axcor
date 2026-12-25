@@ -435,3 +435,74 @@ async def test_restored_session_rejects_revoked_codex_hook(tmp_path, monkeypatch
         assert settings_path.read_text() == revoked
     finally:
         await restarted.shutdown()
+
+
+@requires_real_codex
+@pytest.mark.e2e
+@pytest.mark.asyncio
+async def test_codex_read_allowlist_with_local_model(tmp_path, monkeypatch, request):
+    """让真实 CLI 执行一次 Read，旧 CLI 必须在请求模型前拒绝。"""
+    from . import _mock_model_api
+
+    catalog = tmp_path / "catalog.json"
+    _write_model_catalog(catalog)
+    (tmp_path / "notice.txt").write_text("verified-project-content")
+    original = _mock_model_api._build_responses_sse_stream
+
+    def request_read():
+        """首轮返回工具调用，第二轮沿用标准完成响应。"""
+        monkeypatch.setattr(_mock_model_api, "_build_responses_sse_stream", original)
+        item = dict(
+            type="function_call",
+            id="fc_1",
+            name="Read",
+            namespace="mcp__project",
+            call_id="call_1",
+            arguments='{"path":"notice.txt"}',
+            status="completed",
+        )
+        events = [
+            dict(
+                type="response.created",
+                response={"id": "r1", "status": "in_progress", "model": "gpt-test"},
+            ),
+            dict(type="response.output_item.added", item=item, output_index=0),
+            dict(type="response.output_item.done", item=item, output_index=0),
+            dict(
+                type="response.completed",
+                response={"id": "r1", "status": "completed", "model": "gpt-test"},
+            ),
+        ]
+        return "".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events).encode()
+
+    monkeypatch.setattr(_mock_model_api, "_build_responses_sse_stream", request_read)
+    with MockModelAPI() as api:
+        env = {
+            **_home_override(_original_home(request)),
+            "ANTHROPIC_API_KEY": "mock",
+            "ANTHROPIC_BASE_URL": api.base_url,
+            "model_catalog_path": str(catalog),
+        }
+        events = [
+            event
+            async for event in CodexCLIDriver().query(
+                "Read notice.txt",
+                cwd=str(tmp_path),
+                env=env,
+                model="gpt-test",
+                allowed_tools=["Read"],
+            )
+        ]
+    if not api.requests:
+        errors = [e.data["error"] for e in events if e.event_type.value == "error"]
+        assert any(
+            "--no-subagents" in error and "unexpected argument" in error for error in errors
+        ), errors
+        return
+    tools = {tool["name"]: tool for tool in api.requests[0].body["tools"]}
+    assert {tool["name"] for tool in tools["mcp__project"]["tools"]} == {"Read"}
+    assert tools.keys().isdisjoint(
+        {"apply_patch", "view_image", "exec_command", "shell", "shell_command", "spawn_agent"}
+    )
+    assert "verified-project-content" in json.dumps(api.requests[1].body["input"])
+    assert events[-1].event_type.value == "iteration_end"
