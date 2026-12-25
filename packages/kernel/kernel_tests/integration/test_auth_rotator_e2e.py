@@ -55,7 +55,7 @@ async def test_sdk_5h_signal_to_rotator_to_spawn_env_e2e(tmp_path: Path) -> None
     # 3) Simulate the SDK driver translating a 5h-limit exception into a
     #    normalized RATE_LIMIT (what _sdk_limit_events would emit).
     #    The detector reads limit_signal.kind=rejected → on_rate_limit.
-    from workflow_controller.driver.claude_sdk import _sdk_limit_events
+    from workflow_controller.driver.claude.sdk import _sdk_limit_events
 
     for ev in _sdk_limit_events(
         "s1",
@@ -88,7 +88,7 @@ async def test_opencode_401_signal_rotates_to_next_key_e2e(tmp_path: Path) -> No
     the detector consumes the resulting signal just like every other driver.
     """
     from workflow_controller.core.auth_rotator.persistence import KeyStatus, ValidationStatus
-    from workflow_controller.driver.opencode import _opencode_line_to_event
+    from workflow_controller.driver.opencode.cli import _opencode_line_to_event
 
     # 2-key rotator via settings.conf: [bad, good]
     (tmp_path / "settings.conf").write_text(

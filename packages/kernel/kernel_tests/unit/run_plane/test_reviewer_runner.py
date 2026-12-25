@@ -29,7 +29,7 @@ from workflow_controller.core.reviewer_runner import (
     DriverReviewerRunner,
     FakeReviewerRunner,
 )
-from workflow_controller.driver.anthropic_http import AnthropicHttpClient, HttpResult
+from workflow_controller.driver.claude.anthropic_http import AnthropicHttpClient, HttpResult
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -239,7 +239,7 @@ async def test_reviewer_rebuilds_anthropic_env_from_rotator(
         return HttpResult(text="OK", is_error=False, error="")
 
     monkeypatch.setattr(
-        "workflow_controller.driver.anthropic_http._default_post",
+        "workflow_controller.driver.claude.anthropic_http._default_post",
         fake_post,
     )
     monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://filtered.example")

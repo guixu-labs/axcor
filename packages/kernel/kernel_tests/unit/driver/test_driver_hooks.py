@@ -18,7 +18,7 @@ import asyncio
 
 import pytest
 
-from workflow_controller.driver.claude_sdk import ClaudeSDKDriver
+from workflow_controller.driver.claude import ClaudeSDKDriver
 from workflow_controller.driver.hooks import DriverHooks
 
 # ── SDK adapter: native SDK hook payload -> orchestrator handler -> back ──

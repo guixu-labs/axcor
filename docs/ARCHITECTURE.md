@@ -113,13 +113,13 @@ Workflow Controller 的运行时对象存在必要的双向协作（例如 `sess
 | 源包 | 禁止依赖 | 说明 |
 |---|---|---|
 | `api/http/routes`、`headless` | 除 `api` 外的 `workflow_controller.*` 后端内部包 | 内核 HTTP 路由只能额外依赖 `api/http/routes` 同目录模块，不得回导应用工厂与挂载层；`api/http/app.py` 与 `headless.py` 是本仓仅有的两个组合根 |
-| `transcript`（中性转录层） | 一切 `workflow_controller.*` 包（含 `__main__`），只依赖标准库 | 转录源定位与 claude-jsonl / opencode.db 编解码；只做格式翻译，不进控制面 |
+| `driver` 下的转录模块 | 转录模块以外的内核与插件代码 | 各驱动负责原生日志定位和编解码，共享模块负责分发、路径校验和数据结构 |
 | `api`、`core` | 具体 `workflow_controller.plugins.*` | 公共计算放入中立约定模块，插件状态通过公开 API/端口读取 |
 | `plugin` SDK | `core`、`api`、`web`、具体 `plugins.*` | SDK 只定义契约，不反向绑定宿主实现 |
 | `plugins.<name>` | 其他 `plugins.<name>` 以及 `core`、`driver`、`store`、`api`、`web` | 内置插件只依赖 SDK、服务端口与公共基础包；宿主私有实现必须通过端口访问 |
 | `driver`、`event`、`hooks`、`store`、`watchdog` | `api`、`web`、具体 `plugins.*` | 底层运行时不得反向进入控制面或领域插件 |
 
-Import Linter 对当前无违规的边界实施零容忍检查：`plugin` SDK 不反向依赖宿主或具体插件，内置插件不依赖兄弟插件，低层运行时不反向进入控制面或领域插件，中性转录层零 workflow_controller 依赖。路由不回导组合根由架构测试的入口层规则实施，Console 静态模块不依赖内核由控制台仓的 Import Linter 检查实施。它检查源码中的直接导入并覆盖各包的子模块；经中立协议、事件或注入端口形成的间接依赖不作为违规。
+Import Linter 对当前无违规的边界实施零容忍检查：`plugin` SDK 不反向依赖宿主或具体插件，内置插件不依赖兄弟插件，低层运行时不反向进入控制面或领域插件，转录模块只依赖标准库和其他转录模块。路由不回导组合根由架构测试的入口层规则实施，Console 静态模块不依赖内核由控制台仓的 Import Linter 检查实施。它检查源码中的直接导入并覆盖各包的子模块；经中立协议、事件或注入端口形成的间接依赖不作为违规。
 
 架构测试覆盖完整矩阵，并显式注册顶层包角色；新增 `src/workflow_controller/<package>` 必须先登记，否则门禁失败。子包继承所属顶层包的角色，不需要单独登记。类型检查专用的纯 `if TYPE_CHECKING:` 或 `if typing.TYPE_CHECKING:` 分支不属于运行时依赖，两个门禁均忽略；但与条件组合的表达式仍按运行时依赖检查。模块边界匹配同时覆盖包本身及其子模块，不能通过把导入移动到 `__init__.py` 绕过。
 
@@ -146,6 +146,8 @@ GitHub Actions 的 `forbidden-word-check` job 与 `backend` 并行并独立报�
 ### CI 真实 codex 二进制用例
 
 GitHub Actions 的 `backend` job 在全量 pytest 前安装固定版本的 `codex` CLI，并先执行 `codex --version` 确认前置条件。随后全量 pytest 运行 `packages/kernel/kernel_tests/integration/test_codex_mock_api_e2e.py`：spawn 真实 `codex` 二进制，只在 HTTP 层由进程内 mock Responses API 应答，不调用真实模型。codex 固定版本与用例断言由 `backend` job 共同维护：升级版本后若 codex 行为变化，job 失败而不是静默跳过。
+
+pytest 会把 `HOME` 切到会话级临时目录，因此该文件里启动真实 codex 的用例都经会话环境把宿主原始 `HOME` 传给子进程，覆盖 `codex exec` 以及执行准备和逐轮复查启动的 `codex app-server`。CI 经 npm 全局安装的启动器不读取 `HOME`；开发机上经 `$HOME` 定位 node 的启动包装脚本则依赖它，缺少时 app-server 在首条应答前退出，用例会误报为 CLI 不支持 hooks/list API。
 
 ## Session 生命周期
 
@@ -179,7 +181,10 @@ CREATING → IDLE → RUNNING            COMPLETED/STOPPED/FAILED
 - 转录源路由通过 Pydantic 校验 HTTP 响应，OpenAPI 以 `ok: true` 和 `ok: false` 声明两种 HTTP 200 响应体及各自的必填字段。
 - **转录源错误边界**：`locate_transcript_source()` 将会话不存在、原生 ID 未登记、存储配置损坏（例如 `env_overrides` 不是字典）及文件缺失等业务失败转换为 `ok:false` 响应。SQLite 锁忙等基础设施故障由 HTTP 层返回 500。
 - **定位时机与状态**：会话创建时将配置写入 `sessions` 表，驱动取得原生 ID 后的持久化仍由会话生命周期负责。启动恢复、执行或结束后均在查询时检查文件是否存在。查询只读，成功、失败、取消和重试均无会话状态或池驻留变更。配置为 `cli_wrapper="cpx"` 时，在 `CANNBOT_PROXY_DIR`、有效 home 和服务进程 home 的 Insight 捕获目录中依次查找 `cpx-<原生 ID>.jsonl` 及其 gzip、7z 版本，按捕获格式返回 `claude-jsonl`，捕获缺失直接返回业务失败。
-- `resources/cpx_capture_locations.json` 随内核包分发，记录 cpx 的目录约定及历史兼容名称，供中性转录定位器读取；文件只读一次并经 `functools.lru_cache` 缓存。
+- **1.1.x 控制台兼容性**。保留 `workflow-controller web` 启动入口。OpsBot 的 Context Bay 和导出器仍可从 `workflow_controller.transcript` 导入转录定位、Claude 与 OpenCode 读取器，从 `transcript.types` 导入共享类型。兼容层只转出 Driver 的实现，保持对象身份。
+- **转录模块归属**：本次迁移只调整代码位置与导入路径，保留查找顺序、日志格式和会话生命周期。`SessionAPI.locate_transcript_source()` 将原生 ID 和会话配置传给 `driver.transcript.resolve_transcript_source()`。该函数优先定位 cpx 捕获，否则调用 `driver/claude/transcript.py`、`driver/codex/transcript.py` 或 `driver/opencode/transcript.py` 定位原生记录，返回 `TranscriptSource` 供 API 检查文件。Run 导出通过同模块的 `resolve_roster_source()` 读取会话配置并定位原生记录。
+- Claude JSONL 读取归 `driver/claude/jsonl.py`。OpenCode 数据库读取、只读查询和转出 Claude JSONL 分别归 `driver/opencode/` 下的 `db_reader.py`、`store.py` 和 `claude_jsonl_out.py`。共享消息类型归 `driver/transcript_types.py`。插件经 `support.transcript` 使用 Claude 路径定位和 OpenCode 只读工具。
+- `resources/cpx_capture_locations.json` 随内核包分发，记录 cpx 的目录约定及历史兼容名称，供 `driver.transcript` 读取；文件只读一次并经 `functools.lru_cache` 缓存。
 - **Claude Stop 后台任务判定**：CLI 与 SDK 保留 Stop hook 请求里的 `background_tasks` 快照；运行中任务非空时放行 Stop，不调用 reviewer。快照为空时照常审查；旧版运行时没有该字段时，沿用 SubagentStart/Stop 运行中名单。事件记录只存任务 ID、类型与状态，不存命令正文。该快照覆盖后台 shell 与子代理；Bash 超时转后台若被 Claude 登记为运行中 shell，也走同一判断。子代理跟踪仍供其他生命周期消费者使用。
 - **Stop HTTP 集成测试隔离**：测试启动 Orchestrator 时关闭其常驻 Hook Server，再用 aiohttp TestServer 为同一 Stop 回调分配临时端口，避免占用控制器默认端口。
 - **运行中发送用户消息**：通用 Session API 的 `send` 串行执行「暂停当前查询，或排空已暂停会话残留的 runtime task → 等待该 task 退出 → 注入消息 → 恢复会话」。等待 runtime task 最多 5 秒；未退出时不注入、不回成功。恢复保留迭代编号，下一次 query 递增，不能在 query 启动后回写旧编号；有原生会话 ID 时接续原会话，没有 ID 时重发初始任务并附上待发的门禁反馈和人工消息。只有查询正在执行且不在等人工答复、或已暂停会话仍挂着残留 runtime task 时才走暂停排空；循环或查询在等人工输入时（问句停等、manual 模式、gate_question 人工等待），`send` 只注入消息，等待由这条消息释放，不重启运行时；gate_question 等待人工答复期间不计入查询运行时长。已暂停会话直接注入并恢复；`inject` 仍是单纯入队原语。
@@ -334,7 +339,7 @@ class RunRecord:
   把工作流方言翻译交给 format 所有者，核心只做账面装配、会话单元生产、
   结构校验与确定性写包（同 run 并发导出经进程内 run 级锁串行，发布走备份换名——
   任意失败点保留最近一次可用包）；会话单元格式统一 claude-jsonl——claude 直拷、
-  opencode 经 `workflow_controller.transcript` 转换轨（读取面 v1/v2 双轨：按会话落表探测
+  opencode 经 `driver.opencode.claude_jsonl_out` 的 `write_opencode_session()` 和 `write_opencode_subagents()` 转换（读取面 v1/v2 双轨：按会话落表探测
   `session_v2`/`session_message`，miss 回落旧三表，多 runtime 演进见设计稿 §16）；
   产物落 run 根 `export/{run_id}-bundle/`，任意非
   pending 状态可导（时点快照），隐式 run 拒绝；`workflow.json` 的 `verification.status` 支持 `stopped`，用于 graph 导出中被停止的 reviewer/verifier 成员；该值是对既有三态的兼容扩展，旧包与既有 worker 导出仍合法。贡献者超时/异常与 zip 写入失败映射
@@ -523,9 +528,11 @@ Provider 校验通过 `Driver.query_for_worker_probe()` 启动 worker 探测。`
 
 `ProviderEnvBuilder.apply_provider_settings()` 把 provider 值写入本次查询的环境副本。`prepare_model_and_env()` 负责环境白名单、模型选择和覆盖顺序。会话查询先确定模型，再合并会话级环境覆盖。worker 探测从空环境开始，优先采用 provider 设置生成的模型。OpenCode 的路由与配置注入、Codex 的显式 provider 字段与 catalog 规则分别由对应 driver 实现。OpenCode 的端点协议发现和 Codex 的 catalog 校验仍先于 worker 探测。反馈评估和 Reviewer HTTP 仍使用原有环境入口。
 
-`CLIDriverBase._query_events()` 的调用结果可直接用 `async for` 消费。基类用 `def` 声明返回 `AsyncIterator[Event]`。四个驱动均将 `_query_events()` 实现为带 `yield` 的 `async def`，并用 `typing.override` 标记该覆写。
+`CLIDriverBase._query_events()` 的调用结果可直接用 `async for` 消费。基类用 `def` 声明返回 `AsyncIterator[Event]`。五个驱动均将 `_query_events()` 实现为带 `yield` 的 `async def`，并用 `typing.override` 标记该覆写。
 
-四个实现：
+`workflow_controller.driver` 按 agent 分为 `claude`、`codex`、`opencode` 和 `dsh` 四个子包。各子包导出对应的驱动类，CLI 实现在 `cli.py`，Claude SDK 实现在 `claude/sdk.py`。Claude 的两种入口共享事件、子代理关系、内容提取和权限处理。Reviewer、供应商探测和会话 API 使用 `claude/anthropic_http.py` 中的 `AnthropicHttpClient` 直接调用兼容 Anthropic Messages 的端点。Codex 的 hook 配置与转发归 `codex/hooks.py`，通用回调接口仍在 `driver/hooks.py`。原有顶层导出、工厂入口和 runtime 配置值保持不变。
+
+`Session.query()` 经 `_create_driver_for_query()` 将 runtime、CLI 包装器、权限模式和原生会话 ID 交给 `create_driver()`。工厂返回对应的驱动实例，Session 将提示词、模型、环境和 hooks 传给 `Driver.query()`，逐条处理并转发返回的事件。启动和恢复时的准备、逐轮只读复查、授权状态和失败重试仍遵循[执行准备与查询生命周期](specs/driver-execution-lifecycle.md)。
 
 | Driver | 方式 | 适用 |
 |--------|------|------|
@@ -533,12 +540,19 @@ Provider 校验通过 `Driver.query_for_worker_probe()` 启动 worker 探测。`
 | `ClaudeCLIDriver` | 子进程 `claude` 二进制 + JSON-stream I/O | GLM / 第三方端点（合并式 env） |
 | `OpenCodeDriver` | 子进程 `opencode` 二进制（`--format json`）+ JSON 事件流 | GLM / 第三方端点（provider-agnostic，GLM 经自定义 provider 成一等公民；自带 agent / MCP 抽象） |
 | `CodexCLIDriver` | 子进程 `codex exec --json` + JSONL 事件流 | OpenAI Codex CLI；prompt 走 argv，`resume <ID>` / `fork` 由 driver 压入 `Driver.query()` 参数 |
+| `DshDriver` | 子进程运行 DeepSeek Harness headless CLI | [DSH 运行时](specs/dsh-runtime.md) |
 
 > **root 用户的 Claude 权限模式**：Claude Code 会拒绝 root/sudo 进程使用 `bypassPermissions`（底层等价于 `--dangerously-skip-permissions`），子进程会立即退出。所有 driver 对 per-call `permission_mode` 采用同一短路优先级：非空 per-call 值优先，否则回退构造参数（`per_call or constructor_default`）。默认 runtime 的 `ClaudeSDKDriver` 与 `ClaudeCLIDriver` 随后经 `effective_permission_mode()` 检测到有效用户为 root 且请求该模式时，自动降级为 `acceptEdits` 并**每个进程只告警一次**，避免子进程立即退出；文件编辑仍自动批准，shell 等工具继续由 Claude Code 的权限规则控制。headless（`-p`）模式下无交互式批准路径，未被 `--allowed-tools` / settings allow 规则覆盖的工具（Bash、WebFetch 等）会被直接拒绝而非执行——仍严格优于之前子进程立即退出的硬失败。非 root 用户和显式指定的其他权限模式保持原样。若部署在**真正隔离的沙箱容器**中、确需在 root 下保留完整自主权，可设置 `WORKFLOW_CONTROLLER_CLAUDE_KEEP_BYPASS_PERMISSIONS=1` 跳过降级；默认不启用 Claude Code 的 `IS_SANDBOX=1` 逃生通道，以免在非沙箱环境下让 root 进程重新获得无限制的 shell 权限。
 
 > **CLI workspace 信任预置**：Claude Code headless（`claude -p`）在从未被交互式信任过的 workspace 里会忽略 `.claude/settings.json` 的 `permissions.allow` 条目与项目级 MCP 服务（"this workspace has not been trusted"），导致 allowedTools、hooks（reviewer 的 stop hook 通道）与 MCP 全部失效。worker 目录由用户显式选定，Claude CLI 驱动在 spawn 前把解析后的 cwd 以 `projects[<cwd>].hasTrustDialogAccepted: true` 预写入 `~/.claude.json`（等价于代用户接受一次信任弹窗），settings.json / hooks / MCP 立即生效；仅显式传入 cwd 时预写，cwd 为 None 或空串（auth 探活、feedback 评估等未选定 workspace 的调用）时跳过——若回退守护进程自身 cwd，Claude Code 的信任判定沿父目录继承，等效把该目录整棵子树静默写入用户全局信任配置。provider worker 探测通过 `create_driver(runtime, for_provider_probe=True)` 创建专用驱动实例。工厂仅为 Claude CLI 探测实例关闭信任预写，无论探测使用显式 cwd 还是内部 scratch 临时目录，均跳过该写入。预写策略在驱动构造时确定，Claude CLI 直接继承 `CLIDriverBase.query()`，探测和普通查询共用驱动接口。写入幂等且 best-effort：已有信任标记直接跳过；文件缺失则创建最小结构；JSON 损坏或读写失败只告警、不阻断会话启动；原子替换（同目录临时文件 + `os.replace`，保留原文件 mode）避免半写；并发会话写同一文件的最坏情况是某个标记丢失，由该会话下一轮 query 自愈重写。HOME 取子进程生效环境（env 可覆盖），`CLAUDE_CONFIG_DIR` 存在时配置文件改落该目录；相对的 `CLAUDE_CONFIG_DIR` 按解析后的 workspace cwd 拼接（子进程以该 cwd 运行、按同基准解析相对路径），预写才落在子进程实际读取的位置。该修复仅覆盖 claude_cli runtime，其他 runtime 无此文件语义。
 
-运行时通过 `driver/factory.py` 的 `create_driver(runtime=...)` 选择（支持 `claude_sdk` / `claude_cli` / `opencode` / `codex_cli`）。`WORKFLOW_CONTROLLER_DRIVER` env 可在启动时覆盖。`driver/` 之外的代码不直接 import `claude_agent_sdk` / spawn `claude` / spawn `opencode` / spawn `codex`。
+导入 `driver`、`Driver` 或 `create_driver` 不加载各 Agent 子包。直接访问 `driver.codex` 等属性时才导入对应子包，首次访问驱动类时再加载并缓存该类。Claude CLI 与 SDK 可以分别加载。`dir(driver)` 列出子包和公开导出，不触发加载。`inspect.getmembers(driver)` 会逐个读取属性，因此会加载列出的驱动类。
+
+例如，`python -m workflow_controller codex-hook Stop` 从 `driver.codex.hooks` 取得转发函数，无需加载 Codex CLI。Reviewer 从 `driver.claude.anthropic_http` 导入 HTTP 客户端也不会加载 Claude CLI 或 SDK。访问 `driver.CodexCLIDriver` 和 `driver.codex.CodexCLIDriver` 得到同一个类。
+
+导入 `SessionAPI` 时不加载 OpenCode CLI。需要查询 OpenCode 数据库时才导入原有的路径解析函数，沿用原有的探测顺序和缓存。
+
+运行时通过 `driver/factory.py` 的 `create_driver(runtime=...)` 选择（支持 `claude_sdk` 及其别名 `claude_code`、`claude_cli`、`opencode`、`codex_cli` 和 `dsh`）。`WORKFLOW_CONTROLLER_DRIVER` env 可在启动时覆盖。`driver/` 之外的代码不直接 import `claude_agent_sdk` / spawn `claude` / spawn `opencode` / spawn `codex`。
 
 > **`resolve_runtime` / `runtime_resolver` 的引用点由架构门禁固定**（`tests/architecture/test_resolve_runtime_call_sites.py`）：生产代码对它们的引用限定在批准清单（工厂、配置查询与回放入口），现有执行层引用按基线只减不增；执行行为请通过 Driver 接口。
 
@@ -548,7 +562,7 @@ Provider 校验通过 `Driver.query_for_worker_probe()` 启动 worker 探测。`
 
 > **Hook Server 启动**：启动时从命令运行目录下的 `workflow-controller-config.yaml` 读取 `hook_server` 的启用与监听地址配置；端口由 CLI `--hook-port` 指定，未指定时使用默认 `18765`，YAML 不再支持端口配置。`hook_server.enabled` 默认为 `true`，监听地址默认为 `localhost`。启用后首次绑定失败即终止 Workflow Controller 启动。`boot()` 在共享 API 边界把 Hook Server 绑定错误转换为 `BootError`，Web 和 headless 各自呈现启动失败；CLI `main()` 不感知 Hook Server 的底层异常。Web 和 headless 均以退出码 3 退出并报告监听地址和系统错误，headless 在标准输出写入 JSON 错误事件。显式设为 `false` 时可跳过监听，启动时也会跳过插件装载。Claude CLI 的 Stop 审核和工具提问经 HTTP 回调进入控制器。Claude SDK 和 OpenCode 的 reviewer 回调走进程内通道。
 
-> **overlay 注册表外溢剥离**（阶段 A）：opencode-only 的 overlay 状态（per-session + per-project 的 subagent hints + 全局 instructions）原活在 `orchestrator` 的 4 个 dict + 14 个方法里（SDK/CLI 永远空跑）。现抽到 `core/overlay_registry.py` 的 `OverlayRegistry`：orchestrator 持 `self._overlays`，公开方法降为一行转发、新增 `overlays` 属性供直接访问；`start_session_with_config` / `start_session_with_resume` 经 `transfer_project_overlays` / `transfer_session_overlays` 注入。opencode driver 的 session 标题更新（原 `orchestrator._update_opencode_title` 直接 `sqlite3.connect` opencode DB）下沉为 driver-agnostic 的 `Driver.update_session_title(sdk_id, name)`——orchestrator 只轮询 `session.native_session_id` 后委托 driver（SDK/CLI noop），不再触碰 opencode 的 sqlite3。opencode DB 路径解析（`_resolve_opencode_db_path`）随之归入 `driver/opencode.py`，`session_api` 的只读/导入 helper 改从 driver 包 import。
+> **overlay 注册表外溢剥离**（阶段 A）：opencode-only 的 overlay 状态（per-session + per-project 的 subagent hints + 全局 instructions）原活在 `orchestrator` 的 4 个 dict + 14 个方法里（SDK/CLI 永远空跑）。现抽到 `core/overlay_registry.py` 的 `OverlayRegistry`：orchestrator 持 `self._overlays`，公开方法降为一行转发、新增 `overlays` 属性供直接访问；`start_session_with_config` / `start_session_with_resume` 经 `transfer_project_overlays` / `transfer_session_overlays` 注入。opencode driver 的 session 标题更新（原 `orchestrator._update_opencode_title` 直接 `sqlite3.connect` opencode DB）下沉为 driver-agnostic 的 `Driver.update_session_title(sdk_id, name)`——orchestrator 只轮询 `session.native_session_id` 后委托 driver（SDK/CLI noop），不再触碰 opencode 的 sqlite3。opencode DB 路径解析（`_resolve_opencode_db_path`）随之归入 `driver/opencode/cli.py`，`session_api` 的只读/导入 helper 改从 driver 包 import。
 
 > **subagent 跟踪剥离**（阶段 B）：在途子代理追踪（`_subagent_status` dict）+ `_on_subagent_start/progress/stop` 三个 `DriverHooks` callback + `SUBAGENT_*` 事件发射 + WAITING_RETRY 精确唤醒（在途归零即 `wake_retry()` 提前唤醒，不等满 600s）原活在 `orchestrator`。现抽到 `core/subagent_tracker.py` 的 `SubagentTracker`（OverlayRegistry 风格：构造注入 `bus`/`pool`/`loop_getter`；`on_start/on_progress/on_stop` **即** `DriverHooks` 的 `on_subagent_*` callback——发射事件 + 维护在途状态，非 bus observer；`make_driver_hooks` 直接绑 tracker 方法）。reviewer 经 `in_flight(session_id)` 读在途状态：Stop 时在途子代理非空则直接放行本次暂停（`action="stop"`，不调 reviewer LLM），原查询继续等子代理结果；在途清空后下一次 Stop 才恢复 LLM 判定。CLI↔Workflow Controller session 解析器（`_cli_to_workflow_controller_session` / `_register_session` / `resolve_cli_session_id`）**留 orchestrator**——被 stop-hook、AUQ pre-tool-use 等非 subagent 路径共用，且 `_register_session` 缠 `native_session_id` 持久化 + 是 `ITERATION_START` 的 bus observer，非 subagent 专属。
 
@@ -583,7 +597,7 @@ CLI 子进程启动失败时按实际执行的第一个命令报错；配置了 
 
 > **交接检查与未知用量**：breather 在 subagent 全部返回、worker Stop hook（reviewer 之前）与 iteration 边界读取最新读数——`context_usage` 事件优先，`step_finish` 与历史 `result` 兼容读 `usage`；输入占用为 input、cache creation、cache read 三项之和，窗口依次取配置 `context_window`、事件 `modelUsage` 最大有效 `contextWindow`、200000。缺失或非法读数不是零（明确上报的全零输入仍是有效读数）：无有效读数时检查结果为未知（`percentage=null`），自动检查跳过本次判断、手动交接返回 `reason=context_usage_unknown`，不得声称低于阈值；强制交接不依赖用量。有快照即免 fork；无快照才回退探测——按原会话 runtime / cli_wrapper / cwd 起 `--resume` fork 查询，通过 `Session.prepare_model_and_env()` 沿用会话的模型和环境准备规则，以便 fork 使用同一个 provider，限时 15 秒并保证 driver 清理，探测失败或无有效结果同样返回未知。Stop hook 只读已记录快照，不启动探测子进程。
 
-> **opencode 的「问/拦截」窗口**：opencode 无 AskUserQuestion、且事件是 worker 跑完后才到（post-completion，无法中途 deny 工具）。Workflow Controller 经 driver 每次 query 拉起的**进程内 per-query MCP gate**（`driver/opencode_gate.py`，暴露 `workflow_controller_ask` 工具）当触发点——worker 调它即拦截，决策作 tool 返回值回流同 run；经 `DriverHooks.on_gate_question` 汇入与 SDK/CLI 同一套 `_resolve_gate_question`（auto→reviewer / manual→人工队列）。其余控制面（看 / 完成 / 暂停-继续）三 runtime 一致。
+> **opencode 的「问/拦截」窗口**：opencode 无 AskUserQuestion、且事件是 worker 跑完后才到（post-completion，无法中途 deny 工具）。Workflow Controller 经 driver 每次 query 拉起的**进程内 per-query MCP gate**（`driver/opencode/gate.py`，暴露 `workflow_controller_ask` 工具）当触发点——worker 调它即拦截，决策作 tool 返回值回流同 run；经 `DriverHooks.on_gate_question` 汇入与 SDK/CLI 同一套 `_resolve_gate_question`（auto→reviewer / manual→人工队列）。其余控制面（看 / 完成 / 暂停-继续）三 runtime 一致。
 
 > **hook 事件的 native id 路由**：HookServer 收到的是 CLI/SDK 侧的原生 session id，
 > 解析顺序为内存映射 dict → `run_sessions.native_session_id` 列（权威源）→ 池内
@@ -971,7 +985,7 @@ axcor/
 ├── packages/
 │   ├── kernel/                        # workflow-controller-kernel
 │   │   ├── src/workflow_controller/   # api core driver event hooks plugin(SDK) session
-│   │   │                              # store support transcript watchdog config resources
+│   │   │                              # store support watchdog config resources
 │   │   │                              # __main__.py headless.py logging_config.py
 │   │   │                              # api/http：内核 HTTP 路由、应用工厂与挂载层
 │   │   ├── kernel_tests/              # 内核测试（unit/integration/transcript/watchdog/

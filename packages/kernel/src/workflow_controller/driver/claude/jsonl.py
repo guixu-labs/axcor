@@ -27,7 +27,7 @@ from datetime import UTC
 from pathlib import Path
 from typing import Any, NamedTuple
 
-from .types import RawInteraction, TokenUsage, ToolCallInfo
+from workflow_controller.driver.transcript_types import RawInteraction, TokenUsage, ToolCallInfo
 
 logger = logging.getLogger(__name__)
 

@@ -61,7 +61,7 @@ def _to_event(raw: dict) -> Event:
     rate_limit_event lines produce exactly one Event; pull it out of the list
     returned by _cli_line_to_events.
     """
-    from workflow_controller.driver.claude_cli import _cli_line_to_events
+    from workflow_controller.driver.claude.cli import _cli_line_to_events
 
     return _cli_line_to_events(json.dumps(raw), session_id="ouro-test", iteration=1)[0]
 

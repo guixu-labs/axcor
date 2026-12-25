@@ -24,7 +24,7 @@ from workflow_controller.driver.authorization_history import (
     confirmed_authorizations,
     record_authorizations,
 )
-from workflow_controller.driver.hooks import CodexHookConfigWriter
+from workflow_controller.driver.codex.hooks import CodexHookConfigWriter
 
 if TYPE_CHECKING:
     from pathlib import Path

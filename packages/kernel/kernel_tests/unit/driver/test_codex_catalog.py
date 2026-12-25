@@ -17,7 +17,7 @@ from __future__ import annotations
 import json
 from typing import TYPE_CHECKING
 
-from workflow_controller.driver import codex_catalog
+from workflow_controller.driver.codex import catalog as codex_catalog
 
 if TYPE_CHECKING:
     from pathlib import Path

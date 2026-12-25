@@ -30,8 +30,8 @@ from workflow_controller.core.auth_rotator import (
     ProviderValidation,
     ValidationStatus,
 )
-from workflow_controller.driver.anthropic_http import AnthropicHttpClient, HttpResult
-from workflow_controller.driver.codex_cli import CodexCLIDriver
+from workflow_controller.driver.claude.anthropic_http import AnthropicHttpClient, HttpResult
+from workflow_controller.driver.codex import CodexCLIDriver
 from workflow_controller.driver.factory import get_provider_env_builder
 from workflow_controller.driver.protocol import Driver, SubscriptionBinding
 from workflow_controller.session.events import Event, EventType
@@ -172,7 +172,7 @@ def _codex_preset_probe_env(monkeypatch: pytest.MonkeyPatch) -> dict:
     """清空 bundled slugs 并注入 _CodexProbeDriver；返回 captured。"""
     captured: dict = {}
     monkeypatch.setattr(
-        "workflow_controller.driver.codex_catalog._bundled_model_slugs",
+        "workflow_controller.driver.codex.catalog._bundled_model_slugs",
         lambda: frozenset(),
     )
     monkeypatch.setattr(
@@ -272,8 +272,8 @@ async def test_claude_worker_probe_uses_probe_driver(
     """Claude worker 探测在构造驱动时指定探测用途，查询使用公共接口。"""
     captured: dict = {}
 
-    def fake_create(runtime, *, for_provider_probe=False):
-        captured["creation"] = (runtime, for_provider_probe)
+    def fake_create(runtime, *, driver_id=None, for_provider_probe=False):
+        captured["creation"] = (runtime, driver_id, for_provider_probe)
         return _ProbeDriver(captured, runtime=runtime)
 
     monkeypatch.setattr("workflow_controller.driver.factory.create_driver", fake_create)
@@ -285,7 +285,7 @@ async def test_claude_worker_probe_uses_probe_driver(
     )
 
     assert result["success"] is True
-    assert captured["creation"] == ("claude_cli", True)
+    assert captured["creation"] == ("claude_cli", "claude_cli", True)
     assert "pre_trust" not in captured["query"]
 
 
@@ -337,7 +337,7 @@ async def test_codex_worker_probe_waits_for_iteration_end(
     """Codex 探测等待子进程收尾，避免 scratch 目录与 rollout 写入竞争。"""
     captured: dict = {}
     monkeypatch.setattr(
-        "workflow_controller.driver.codex_catalog._bundled_model_slugs",
+        "workflow_controller.driver.codex.catalog._bundled_model_slugs",
         lambda: {"gpt-test"},
     )
 
@@ -478,7 +478,7 @@ async def test_unknown_codex_provider_requires_catalog_before_probe(
         raise AssertionError("unknown Codex provider must not spawn")
 
     monkeypatch.setattr(
-        "workflow_controller.driver.codex_catalog._bundled_model_slugs",
+        "workflow_controller.driver.codex.catalog._bundled_model_slugs",
         lambda: frozenset(),
     )
     monkeypatch.setattr("workflow_controller.driver.factory.create_driver", fail_create)
@@ -510,7 +510,7 @@ async def test_invalid_codex_catalog_fails_preflight_before_probe(
         raise AssertionError("invalid Codex catalog must not spawn")
 
     monkeypatch.setattr(
-        "workflow_controller.driver.codex_catalog._bundled_model_slugs",
+        "workflow_controller.driver.codex.catalog._bundled_model_slugs",
         lambda: frozenset(),
     )
     monkeypatch.setattr("workflow_controller.driver.factory.create_driver", fail_create)
@@ -538,7 +538,7 @@ async def test_codex_catalog_preflight_runs_off_event_loop_thread(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from workflow_controller.driver.codex_catalog import CodexCatalogResolution
+    from workflow_controller.driver.codex.catalog import CodexCatalogResolution
 
     resolver_thread: threading.Thread | None = None
 
@@ -548,7 +548,7 @@ async def test_codex_catalog_preflight_runs_off_event_loop_thread(
         return CodexCatalogResolution(status="custom_required")
 
     monkeypatch.setattr(
-        "workflow_controller.driver.codex_catalog.resolve_codex_catalog",
+        "workflow_controller.driver.codex.catalog.resolve_codex_catalog",
         fake_resolve,
     )
 
@@ -569,7 +569,7 @@ async def test_codex_gateway_model_conversion_failure_reaches_validation_payload
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from workflow_controller.driver.codex_cli import _codex_line_to_events
+    from workflow_controller.driver.codex.cli import _codex_line_to_events
 
     class GatewayUnsupportedDriver(_CodexProbeDriver):
         async def query(self, prompt: str, **kwargs):
@@ -638,7 +638,7 @@ async def test_codex_candidate_does_not_use_global_default_url(
         raise AssertionError("Codex without provider base_url must not spawn")
 
     monkeypatch.setattr(
-        "workflow_controller.driver.codex_catalog._bundled_model_slugs",
+        "workflow_controller.driver.codex.catalog._bundled_model_slugs",
         lambda: frozenset(),
     )
     monkeypatch.setattr("workflow_controller.driver.factory.create_driver", fail_create)
@@ -874,7 +874,9 @@ async def test_runtime_invalidation_evicts_successful_probe_cache(
     key = {"key": "sk", "model": "m", "runtime": "claude_sdk"}
 
     await rotator.set_keys_validated([key])
-    rotator.invalidate_provider_capability(0, "worker", "HTTP 401")
+    with monkeypatch.context() as env:
+        env.setenv("WORKFLOW_CONTROLLER_DRIVER", "opencode")
+        rotator.invalidate_provider_capability(0, "worker", "HTTP 401")
     result = await rotator.validate_candidate("sk", "m", "", "claude_sdk")
 
     assert result["success"] is True
@@ -891,7 +893,9 @@ async def test_runtime_auth_rotation_evicts_successful_probe_cache(
     key = {"key": "sk", "model": "m", "runtime": "claude_sdk"}
 
     await rotator.set_keys_validated([key])
-    rotator.rotate_bound_provider(0, scope="auth_error", runtime="claude_sdk")
+    with monkeypatch.context() as env:
+        env.setenv("WORKFLOW_CONTROLLER_DRIVER", "opencode")
+        rotator.rotate_bound_provider(0, scope="auth_error", runtime="claude_sdk")
     result = await rotator.validate_candidate("sk", "m", "", "claude_sdk")
 
     assert result["success"] is True
@@ -1709,19 +1713,19 @@ async def test_set_keys_rejects_codex_catalog_failure_when_reviewer_fails(
     status: str,
     message: str,
 ) -> None:
-    from workflow_controller.driver.anthropic_http import (
+    from workflow_controller.driver.claude.anthropic_http import (
         AnthropicHttpClient as ReviewerHttpClient,
     )
-    from workflow_controller.driver.anthropic_http import (
+    from workflow_controller.driver.claude.anthropic_http import (
         HttpResult as ReviewerHttpResult,
     )
-    from workflow_controller.driver.codex_catalog import CodexCatalogResolution
+    from workflow_controller.driver.codex.catalog import CodexCatalogResolution
 
     async def failed_http(self, prompt, **kwargs):
         return ReviewerHttpResult(text="", is_error=True, error="HTTP 403")
 
     monkeypatch.setattr(
-        "workflow_controller.driver.codex_catalog.resolve_codex_catalog",
+        "workflow_controller.driver.codex.catalog.resolve_codex_catalog",
         lambda **_kwargs: CodexCatalogResolution(status=status),
     )
     monkeypatch.setattr(ReviewerHttpClient, "request", failed_http)
@@ -1739,19 +1743,19 @@ async def test_set_keys_saves_reviewer_only_codex_catalog_failure(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from workflow_controller.driver.anthropic_http import (
+    from workflow_controller.driver.claude.anthropic_http import (
         AnthropicHttpClient as ReviewerHttpClient,
     )
-    from workflow_controller.driver.anthropic_http import (
+    from workflow_controller.driver.claude.anthropic_http import (
         HttpResult as ReviewerHttpResult,
     )
-    from workflow_controller.driver.codex_catalog import CodexCatalogResolution
+    from workflow_controller.driver.codex.catalog import CodexCatalogResolution
 
     async def successful_http(self, prompt, **kwargs):
         return ReviewerHttpResult(text="OK", is_error=False, error="")
 
     monkeypatch.setattr(
-        "workflow_controller.driver.codex_catalog.resolve_codex_catalog",
+        "workflow_controller.driver.codex.catalog.resolve_codex_catalog",
         lambda **_kwargs: CodexCatalogResolution(status="custom_required"),
     )
     monkeypatch.setattr(ReviewerHttpClient, "request", successful_http)
@@ -1772,7 +1776,7 @@ async def test_invalid_catalog_preserves_provider_fingerprint(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from workflow_controller.core.auth_rotator.settings import GlobalSettings
-    from workflow_controller.driver.codex_catalog import CodexCatalogResolution
+    from workflow_controller.driver.codex.catalog import CodexCatalogResolution
 
     catalog_path = "/invalid/models.json"
     GlobalSettings(
@@ -1787,7 +1791,7 @@ async def test_invalid_catalog_preserves_provider_fingerprint(
         ]
     ).save(tmp_path / "settings.conf")
     monkeypatch.setattr(
-        "workflow_controller.driver.codex_catalog.resolve_codex_catalog",
+        "workflow_controller.driver.codex.catalog.resolve_codex_catalog",
         lambda **_kwargs: CodexCatalogResolution(status="custom_invalid"),
     )
     rotator = AuthRotator(
@@ -2595,3 +2599,75 @@ async def test_stale_codex_probe_does_not_write_catalog_to_replacement(tmp_path,
 
     assert GlobalSettings.load(tmp_path / "settings.conf").api_keys == [subscription]
     assert _rotator(tmp_path).get_provider(0).provider_type == AuthProviderType.CHATGPT_SUBSCRIPTION
+
+
+@pytest.mark.parametrize(
+    ("configured", "override"),
+    [("claude_code", None), ("claude_sdk", "claude_code")],
+)
+async def test_claude_alias_reuses_provider_validation(tmp_path, monkeypatch, configured, override):
+    """别名来自配置或环境时，保存、激活和重新校验都复用同一次探测。"""
+    calls = _counting_probe_env(monkeypatch)
+    if override:
+        monkeypatch.setenv("WORKFLOW_CONTROLLER_DRIVER", override)
+    else:
+        monkeypatch.delenv("WORKFLOW_CONTROLLER_DRIVER", raising=False)
+    rotator = _rotator(tmp_path)
+    await rotator.set_keys_validated([{"key": "sk", "model": "m", "runtime": configured}])
+    saved = await rotator.validate_provider(0)
+    await rotator.ensure_provider_capability(0, "worker", runtime="claude_sdk")
+    await rotator.ensure_provider_capability(0, "reviewer", runtime="claude_code")
+    bound = await rotator.validate_provider(0, driver_id="claude_sdk")
+    checked = await rotator.validate_provider(0)
+    assert calls == {"worker": 1, "reviewer": 4}
+    assert saved["fingerprint"] == bound["fingerprint"] == checked["fingerprint"]
+    assert checked["worker"]["capability"] == "worker/claude_sdk"
+    assert rotator.get_provider(0).runtime == configured
+    with pytest.raises(ValueError, match="is bound to"):
+        await rotator.ensure_provider_capability(0, "reviewer", runtime="opencode")
+
+
+async def test_oauth_probe_ignores_worker_override(tmp_path, monkeypatch):
+    """Claude CLI 的 OAuth 检查不能发给环境覆盖的 Worker 驱动。"""
+    from workflow_controller.driver.claude import ClaudeCLIDriver
+    from workflow_controller.driver.factory import create_driver
+
+    rotator = _rotator(tmp_path)
+    rotator.set_keys([{"key": "sk", "runtime": "claude_cli", "model": "m"}])
+    _counting_probe_env(monkeypatch)
+    probes = []
+
+    def record_probe(*args, **kwargs):
+        """由真实工厂选出驱动，仅替换外部查询。"""
+        probes.append(type(create_driver(*args, **kwargs)))
+        return _ProbeDriver({})
+
+    monkeypatch.setattr("workflow_controller.driver.factory.create_driver", record_probe)
+    monkeypatch.setenv("WORKFLOW_CONTROLLER_DRIVER", "opencode")
+    await rotator.check_auth()
+    assert probes == [ClaudeCLIDriver]
+
+
+async def test_bound_provider_probe_uses_session_driver_after_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """已绑定 Worker 的探测、缓存和提供方筛选与同进程的新候选互不串用。"""
+    rotator = _rotator(tmp_path)
+    rotator.set_keys([{"key": "sk", "runtime": "claude_sdk", "model": "m"}])
+    probes = []
+
+    def record_probe(runtime, *, driver_id, for_provider_probe):
+        """记录工厂实际使用的探测驱动键。"""
+        assert for_provider_probe
+        probes.append(driver_id)
+        return _ProbeDriver({}, runtime=runtime)
+
+    monkeypatch.setattr("workflow_controller.driver.factory.create_driver", record_probe)
+    monkeypatch.setenv("WORKFLOW_CONTROLLER_DRIVER", "opencode")
+    await rotator.validate_candidate("sk", "m", "", "claude_sdk")
+    await rotator.ensure_provider_capability(0, "worker", runtime="claude_code")
+    await rotator.ensure_provider_capability(0, "reviewer", runtime="claude_sdk")
+    await rotator.ensure_provider_capability(0, "worker", runtime="claude_sdk")
+    assert rotator.resolve_available_provider(0, "claude_code") == 0
+    assert probes == ["opencode", "claude_sdk"]
+    assert rotator.get_provider(0).worker_validation.capability == "worker/claude_sdk"

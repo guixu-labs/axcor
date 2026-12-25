@@ -50,7 +50,7 @@ BASELINE: set[tuple[str, str]] = {
     ("core/orchestrator.py", "_reconcile_interval"),
     ("plugins/file_provenance/plugin.py", "_ctx"),
     ("plugins/agent_traceback/plugin.py", "_ctx"),
-    ("driver/claude_sdk.py", "_process"),
+    ("driver/claude/sdk.py", "_process"),
     ("api/session_api.py", "_error"),
     ("api/session_api.py", "_orch"),
 }

@@ -12,17 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""中性转录层：转录源定位与 claude-jsonl / opencode.db 编解码。
+"""保留 1.1.x 控制台使用的转录入口，解析和定位由各驱动实现。"""
 
-只依赖标准库，供内核 run 导出与领域上传面共同消费，不反向依赖其他
-workflow_controller 包。
-"""
-
-from workflow_controller.transcript.claude_jsonl_out import (
+from workflow_controller.driver.claude import jsonl as claude_jsonl
+from workflow_controller.driver.opencode import db_reader as opencode_db
+from workflow_controller.driver.opencode.claude_jsonl_out import (
     write_opencode_session,
     write_opencode_subagents,
 )
-from workflow_controller.transcript.opencode_store import (
+from workflow_controller.driver.opencode.store import (
     BUSY_TIMEOUT_MS,
     fetch_rows,
     normalize_part,
@@ -30,9 +28,9 @@ from workflow_controller.transcript.opencode_store import (
     opencode_db_path,
     parse_part,
 )
-from workflow_controller.transcript.sources import (
+from workflow_controller.driver.opencode.transcript import find_opencode_db
+from workflow_controller.driver.transcript import (
     TranscriptSource,
-    find_opencode_db,
     resolve_roster_source,
     resolve_transcript_source,
 )
@@ -50,10 +48,12 @@ __all__ = [
     "TokenUsage",
     "ToolCallInfo",
     "TranscriptSource",
+    "claude_jsonl",
     "fetch_rows",
     "find_opencode_db",
     "normalize_part",
     "open_ro_db",
+    "opencode_db",
     "opencode_db_path",
     "parse_part",
     "resolve_roster_source",

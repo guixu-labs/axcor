@@ -6,14 +6,14 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from workflow_controller.driver import codex_store
+from workflow_controller.driver.codex import store as codex_store
 from workflow_controller.driver.hooks import SubagentProgressBridge
 
 if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
-from workflow_controller.driver.codex_store import (
+from workflow_controller.driver.codex.store import (
     RolloutFileTail,
     RolloutProgressReader,
     SubagentProgressMonitor,

@@ -44,10 +44,20 @@ def resolve_runtime(runtime: str | None = None, *, default: str | None = None) -
     return resolved or "claude_sdk"
 
 
+def canonical_driver_id(runtime: str) -> str:
+    """将已选定的运行时别名转成稳定的工厂键，不读取环境。"""
+    return "claude_sdk" if runtime == "claude_code" else runtime
+
+
+def resolve_driver_id(runtime: str | None, *, driver_id: str | None = None) -> str:
+    """恢复沿用已保存的驱动键，只有新选择才读取运行时覆盖。"""
+    return canonical_driver_id(driver_id if driver_id is not None else resolve_runtime(runtime))
+
+
 def get_provider_env_builder(runtime: str) -> ProviderEnvBuilder:
     """Get the driver's policy for an already resolved runtime without creating a driver."""
     if runtime == "codex_cli":
-        from workflow_controller.driver.codex_cli import CodexCLIDriver
+        from workflow_controller.driver.codex import CodexCLIDriver
 
         return CodexCLIDriver.provider_env_builder
     if runtime == "opencode":
@@ -64,11 +74,15 @@ def get_provider_env_builder(runtime: str) -> ProviderEnvBuilder:
 
 
 def create_driver(
-    runtime: str | None = None, *, for_provider_probe: bool = False, **kwargs: Any
+    runtime: str | None = None,
+    *,
+    driver_id: str | None = None,
+    for_provider_probe: bool = False,
+    **kwargs: Any,
 ) -> Driver:
     """Create a Driver instance for the given runtime.
 
-    Priority: WORKFLOW_CONTROLLER_DRIVER env var > config runtime > default.
+    Priority: bound driver_id > WORKFLOW_CONTROLLER_DRIVER > requested runtime > default.
 
     ``for_provider_probe`` 将 Claude CLI 查询限制为凭证和模型探测。
 
@@ -79,16 +93,16 @@ def create_driver(
     - codex_cli: OpenAI Codex CLI (subprocess `codex exec --json`)
     - dsh: DeepSeek Harness headless CLI (subprocess, optional runtime binary)
     """
-    resolved = resolve_runtime(runtime)
+    resolved = resolve_driver_id(runtime, driver_id=driver_id)
     cli_wrapper = kwargs.pop("cli_wrapper", "")
     if cli_wrapper not in ("", "cpx"):
         raise ValueError(f"Unsupported CLI wrapper: {cli_wrapper!r}")
-    if resolved in ("claude_sdk", "claude_code"):
-        from workflow_controller.driver.claude_sdk import ClaudeSDKDriver
+    if resolved == "claude_sdk":
+        from workflow_controller.driver.claude import ClaudeSDKDriver
 
         return ClaudeSDKDriver(**kwargs)
     if resolved == "claude_cli":
-        from workflow_controller.driver.claude_cli import ClaudeCLIDriver
+        from workflow_controller.driver.claude import ClaudeCLIDriver
 
         if cli_wrapper == "cpx":
             kwargs["command_prefix"] = ["cpx"]
@@ -100,7 +114,7 @@ def create_driver(
             kwargs["command_prefix"] = ["cpx"]
         return OpenCodeDriver(**kwargs)
     if resolved == "codex_cli":
-        from workflow_controller.driver.codex_cli import CodexCLIDriver
+        from workflow_controller.driver.codex import CodexCLIDriver
 
         if cli_wrapper == "cpx":
             kwargs["command_prefix"] = ["cpx"]

@@ -53,7 +53,6 @@ KERNEL_DIRS = (
     "support",
     "watchdog",
     "config",
-    "transcript",
 )
 KERNEL_FILES = ("__main__.py", "headless.py", "logging_config.py")
 
@@ -65,7 +64,7 @@ DOMAIN_TERM_WHITELIST = {
     # 跨系统格式标识（meta 包装行键），转录编码中立化后仅剩此一处
     "src/workflow_controller/core/run_export.py": 1,
     # 跨系统格式标识 x_context_bay（docstring + 行键），claude-jsonl 写出轨的元数据键
-    "src/workflow_controller/transcript/claude_jsonl_out.py": 2,
+    "src/workflow_controller/driver/opencode/claude_jsonl_out.py": 2,
     # agent_traceback 读 cannbot session db 的外部格式标识（插件成包入扫描面后生效）
     "src/workflow_controller/plugins/agent_traceback/claude_session_seed.py": 1,
     "src/workflow_controller/plugins/agent_traceback/plugin.py": 1,

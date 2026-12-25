@@ -1728,7 +1728,7 @@ class TestSubagentReturnHandoff:
 
 def _live_usage_event(tokens=150000):
     """真实 CLI 解析产物：主会话 assistant 用量即时事件。"""
-    from workflow_controller.driver.claude_cli import _cli_line_to_events
+    from workflow_controller.driver.claude.cli import _cli_line_to_events
 
     return _cli_line_to_events(
         json.dumps(
@@ -1923,9 +1923,10 @@ async def test_context_probe_uses_worker_probe_for_subscription(tmp_path, monkey
 
 
 async def test_context_probe_uses_worker_probe_for_api_key_codex(tmp_path):
-    """使用 API Key 的 Codex 会话通过 Worker 探测读取上下文用量。"""
+    """按实际绑定的 Codex 探测上下文，保留请求的 runtime。"""
     session = _make_session(cwd=str(tmp_path))
-    session.config.runtime = "codex_cli"
+    session.config.runtime = "claude_cli"
+    session.driver_id = "codex_cli"
     # API-key codex 会话的 resolve_query_binding 返回 None
     driver = MagicMock(prepare_model_and_env=MagicMock(return_value=("test-model", {})))
     driver.stop = AsyncMock()
@@ -1934,12 +1935,12 @@ async def test_context_probe_uses_worker_probe_for_api_key_codex(tmp_path):
         yield _live_usage_event()
 
     driver.query_for_worker_probe.return_value = usage_events()
-    tracker = ContextTracker(
-        lambda _: [], session, "auto", 70, driver_factory=lambda *a, **kw: driver
-    )
+    factory = MagicMock(return_value=driver)
+    tracker = ContextTracker(lambda _: [], session, "auto", 70, driver_factory=factory)
 
     result = await tracker.check()
 
+    assert factory.call_args.kwargs["driver_id"] == "codex_cli"
     assert result.percentage == 80.0
     driver.query_for_worker_probe.assert_called_once_with(
         "hi", model="test-model", cwd=str(tmp_path), env={}, provider_binding=None

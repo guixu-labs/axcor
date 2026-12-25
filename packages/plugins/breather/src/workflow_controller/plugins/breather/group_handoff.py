@@ -30,6 +30,7 @@ from workflow_controller.plugins.breather.handoff import (
     HANDOFF_AGENT_PROMPT,
     HandoffGenerator,
     build_birth_handoff_doc_section,
+    handoff_runtime,
     handoff_template_for_mode,
     handoff_template_is_sectioned,
     handoff_template_section,
@@ -186,7 +187,7 @@ def _monitor_targets(
     agents = dict(plugin.services.in_flight_subagents(session_id))
     if not agents:
         return None
-    runtime = session.config.runtime or plugin.services.default_runtime()
+    runtime = handoff_runtime(session) or plugin.services.default_runtime()
     if runtime not in {"opencode", "claude_sdk", "claude_cli", "claude_code"}:
         return None
     env = {**os.environ, **session.config.env_overrides}
@@ -547,7 +548,7 @@ def _handoff_agent_config(session: Any, batch: str, prompt_file: Path) -> Any:
         max_turns=100,
         model=session.config.model,
         provider_index=session.config.provider_index,
-        runtime=session.config.runtime,
+        runtime=handoff_runtime(session),
         run_id=session.run_id,
         cli_wrapper=getattr(session.config, "cli_wrapper", ""),
         reviewer=(

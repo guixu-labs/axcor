@@ -31,6 +31,7 @@ from workflow_controller.driver.opencode import OpenCodeDriver
 from workflow_controller.event.event_bus import EventBus
 from workflow_controller.event.type_registry import EventTypeRegistry
 from workflow_controller.plugin.file_changes import FileChangeContext
+from workflow_controller.session.session import Session
 
 
 async def _none():
@@ -38,7 +39,7 @@ async def _none():
 
 
 async def test_opencode_injects_provenance_plugin_per_process(tmp_path, monkeypatch):
-    from workflow_controller.driver import opencode as module
+    from workflow_controller.driver.opencode import cli as module
 
     captured = {}
 
@@ -68,7 +69,7 @@ async def test_opencode_injects_provenance_plugin_per_process(tmp_path, monkeypa
 
 
 async def test_opencode_without_provenance_does_not_inject_plugin(tmp_path, monkeypatch):
-    from workflow_controller.driver import opencode as module
+    from workflow_controller.driver.opencode import cli as module
 
     called = []
     original = module.build_config_content
@@ -90,7 +91,7 @@ async def test_opencode_without_provenance_does_not_inject_plugin(tmp_path, monk
 
 
 def test_opencode_adapter_uses_capture_routes_and_canonical_tool_names():
-    from workflow_controller.driver import opencode as module
+    from workflow_controller.driver.opencode import cli as module
 
     adapter = Path(module.__file__).with_name("opencode_file_changes.ts").read_text()
     assert 'post("/hooks/file-changes/pre"' in adapter
@@ -140,23 +141,15 @@ async def test_pre_tool_capture_stamps_run_dimension(tmp_path):
     """SO 捕获点：捕获上下文按归属缓存带上 run 维度。"""
     from workflow_controller.core.session_run_affiliation import SessionRunAffiliation
 
-    session = SimpleNamespace(
-        native_session_id="native-1",
-        current_prompt="working",
-        config=SimpleNamespace(
-            runtime=None,
-            model=None,
-            agent_name=None,
-            cwd=None,
-            initial_prompt="prompt",
-            system_prompt="",
-        ),
-    )
+    session = Session()
+    session.native_session_id = "native-1"
+    session.config.runtime = "claude_code"
+    session.current_prompt = "working"
     bus = SimpleNamespace(emit=AsyncMock())
     orchestrator = SimpleNamespace(
         file_changes=SimpleNamespace(has_subscribers=True),
         pool=SimpleNamespace(get=lambda sid: session),
-        config=SimpleNamespace(runtime="claude_sdk", project_dir=str(tmp_path)),
+        config=SimpleNamespace(runtime="opencode", project_dir=str(tmp_path)),
         _affiliation=SimpleNamespace(
             resolve=lambda sid: SessionRunAffiliation(
                 run_id="run-1",
@@ -176,6 +169,7 @@ async def test_pre_tool_capture_stamps_run_dimension(tmp_path):
     )
 
     context_payload = bus.emit.await_args.args[0].data["context"]
+    assert context_payload["runtime"] == "claude_sdk"
     assert context_payload["run_id"] == "run-1"
     assert context_payload["run_context"] == "node=A"
     assert context_payload["workflow_controller_session_id"] == "session-1"

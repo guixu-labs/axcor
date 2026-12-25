@@ -23,13 +23,12 @@ from pathlib import Path
 
 import pytest
 
-from workflow_controller.transcript import (
-    resolve_roster_source,
-    resolve_transcript_source,
+from workflow_controller.driver.claude.transcript import resolve_claude_session_path
+from workflow_controller.driver.opencode.claude_jsonl_out import (
     write_opencode_session,
     write_opencode_subagents,
 )
-from workflow_controller.transcript.sources import resolve_claude_session_path
+from workflow_controller.driver.transcript import resolve_roster_source, resolve_transcript_source
 
 
 def _create_v1_tables(conn: sqlite3.Connection) -> None:
@@ -370,6 +369,8 @@ def test_resolve_roster_source_runtime_matrix(tmp_path: Path, monkeypatch) -> No
     # per-session runtime 缺省回落全局默认
     opencode = resolve_roster_source(row, default_runtime="opencode")
     assert (opencode.kind, opencode.framework) == ("opencode-db", "opencode")
+    bound = {"runtime": "claude_code", "driver_id": "opencode", "cwd": "/w/x"}
+    assert resolve_roster_source(row | {"config_json": json.dumps(bound)}) == opencode
     claude = resolve_roster_source(
         row | {"config_json": json.dumps({"runtime": "claude_code", "cwd": "/w/x"})},
         default_runtime="opencode",
@@ -379,6 +380,16 @@ def test_resolve_roster_source_runtime_matrix(tmp_path: Path, monkeypatch) -> No
     direct = resolve_transcript_source("ses_m", runtime="claude_cli", cwd="/a")
     assert direct.path.name == "ses_m.jsonl"
     assert resolve_transcript_source(None, runtime="opencode") is None
+
+
+@pytest.mark.parametrize("invalid", [None, "", "  ", 7, False])
+def test_damaged_binding_has_no_export_source(invalid) -> None:
+    """不能按请求或默认驱动给损坏的绑定寻找转录。"""
+    row = {
+        "native_session_id": "ses_original",
+        "config_json": json.dumps({"driver_id": invalid, "runtime": "claude_code"}),
+    }
+    assert resolve_roster_source(row, default_runtime="opencode") is None
 
 
 def test_codex_source_uses_newest_main_rollout(tmp_path: Path) -> None:
@@ -477,7 +488,7 @@ def test_codex_source_skips_rollout_removed_before_stat(
 
 
 def test_claude_source_prefers_config_and_requested_project(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.setattr("workflow_controller.transcript.sources._USER_HOME_ROOTS", ())
+    monkeypatch.setattr("workflow_controller.driver.claude.transcript._USER_HOME_ROOTS", ())
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     custom = tmp_path / "custom"
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(custom))
@@ -496,7 +507,7 @@ def test_claude_source_fallback_uses_project_key(tmp_path: Path, monkeypatch) ->
     """transcript 未命中时 fallback 仍用 claude_project_key（非字母数字 → "-"），
     与 CLI 实际的 projects/ 布局一致，含 `.`/`_` 的 cwd 也不例外。
     """
-    monkeypatch.setattr("workflow_controller.transcript.sources._USER_HOME_ROOTS", ())
+    monkeypatch.setattr("workflow_controller.driver.claude.transcript._USER_HOME_ROOTS", ())
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
     src = resolve_transcript_source("ses_9", runtime="claude_cli", cwd="/a.b_c")
@@ -505,7 +516,7 @@ def test_claude_source_fallback_uses_project_key(tmp_path: Path, monkeypatch) ->
 
 
 def test_claude_legacy_fallback_requires_unique_match(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.setattr("workflow_controller.transcript.sources._USER_HOME_ROOTS", ())
+    monkeypatch.setattr("workflow_controller.driver.claude.transcript._USER_HOME_ROOTS", ())
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "custom"))
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     first = tmp_path / "custom" / "projects" / "-old" / "ses_2.jsonl"
@@ -521,7 +532,7 @@ def test_claude_legacy_fallback_requires_unique_match(tmp_path: Path, monkeypatc
 
 def test_claude_session_id_rejects_glob_metacharacters(tmp_path: Path, monkeypatch) -> None:
     """session_id 含通配符时不得进入兜底 glob，避免命中非目标会话。"""
-    monkeypatch.setattr("workflow_controller.transcript.sources._USER_HOME_ROOTS", ())
+    monkeypatch.setattr("workflow_controller.driver.claude.transcript._USER_HOME_ROOTS", ())
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "custom"))
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     only = tmp_path / "custom" / "projects" / "-work" / "only.jsonl"
@@ -556,7 +567,7 @@ def test_cpx_capture_uses_session_home_for_tilde(tmp_path: Path, monkeypatch) ->
 
 
 def test_claude_roster_uses_session_environment(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.setattr("workflow_controller.transcript.sources._USER_HOME_ROOTS", ())
+    monkeypatch.setattr("workflow_controller.driver.claude.transcript._USER_HOME_ROOTS", ())
     path = tmp_path / "custom" / "projects" / "-work" / "ses_3.jsonl"
     path.parent.mkdir(parents=True)
     path.write_text("{}\n")
@@ -585,7 +596,7 @@ def test_resolve_claude_session_path_tolerates_unreadable_home(tmp_path: Path, m
     blocked = users / "blocked"
     blocked.mkdir(parents=True)
     blocked.chmod(0)
-    monkeypatch.setattr("workflow_controller.transcript.sources._USER_HOME_ROOTS", (users,))
+    monkeypatch.setattr("workflow_controller.driver.claude.transcript._USER_HOME_ROOTS", (users,))
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
 

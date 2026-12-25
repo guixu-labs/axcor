@@ -36,7 +36,7 @@ import json
 import sqlite3
 from typing import Any
 
-from workflow_controller.transcript.opencode_store import (
+from workflow_controller.driver.opencode.store import (
     BUSY_TIMEOUT_MS,
     normalize_part,
     open_ro_db,

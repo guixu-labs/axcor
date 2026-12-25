@@ -38,6 +38,11 @@ import jsonschema
 
 from workflow_controller.core.runs import RunKind, RunStatus
 from workflow_controller.core.schemas import WORKFLOW_BUNDLE_SCHEMA, WORKFLOW_BUNDLE_SCHEMA_TEXT
+from workflow_controller.driver.opencode.claude_jsonl_out import (
+    write_opencode_session,
+    write_opencode_subagents,
+)
+from workflow_controller.driver.transcript import resolve_roster_source
 from workflow_controller.plugin.run_export import (
     RunExportContribution,
     RunExportRequest,
@@ -46,19 +51,14 @@ from workflow_controller.plugin.run_export import (
     synthetic_member_id,
 )
 from workflow_controller.store.run_events_cursor import RunEventsCursor
-from workflow_controller.transcript import (
-    resolve_roster_source,
-    write_opencode_session,
-    write_opencode_subagents,
-)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
     from pathlib import Path
 
     from workflow_controller.core.runs import RunRecord, RunStore
+    from workflow_controller.driver.transcript import TranscriptSource
     from workflow_controller.store.event_store import EventStore
-    from workflow_controller.transcript import TranscriptSource
 
 logger = logging.getLogger(__name__)
 

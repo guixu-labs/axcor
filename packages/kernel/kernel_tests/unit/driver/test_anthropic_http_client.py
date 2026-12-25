@@ -22,7 +22,7 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
-from workflow_controller.driver.anthropic_http import (
+from workflow_controller.driver.claude.anthropic_http import (
     AnthropicHttpClient,
     HttpResult,
     _parse_response,

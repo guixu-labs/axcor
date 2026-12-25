@@ -41,13 +41,13 @@ from workflow_controller.core.run_export import (
 )
 from workflow_controller.core.runs import RunKind, RunStatus, RunStore
 from workflow_controller.core.schemas import WORKFLOW_BUNDLE_SCHEMA, WORKFLOW_BUNDLE_SCHEMA_TEXT
+from workflow_controller.driver.transcript import TranscriptSource
 from workflow_controller.plugin.run_export import (
     RunExportContribution,
     RunExportRequest,
     WorkflowMemberContribution,
     WorkflowRelationContribution,
 )
-from workflow_controller.transcript import TranscriptSource
 
 from tests.support import find_upward
 

@@ -79,7 +79,7 @@ class TestClaudeCLIKill:
     @staticmethod
     def test_kill_invokes_kill_proc(monkeypatch) -> None:
         from workflow_controller.driver import cli_base
-        from workflow_controller.driver.claude_cli import ClaudeCLIDriver
+        from workflow_controller.driver.claude import ClaudeCLIDriver
 
         d = ClaudeCLIDriver.__new__(ClaudeCLIDriver)  # 跳过 __init__
         proc = MagicMock(returncode=None, pid=12345)
@@ -93,7 +93,7 @@ class TestClaudeCLIKill:
 
     @staticmethod
     def test_kill_no_proc_safe(monkeypatch) -> None:
-        from workflow_controller.driver.claude_cli import ClaudeCLIDriver
+        from workflow_controller.driver.claude import ClaudeCLIDriver
 
         d = ClaudeCLIDriver.__new__(ClaudeCLIDriver)
         monkeypatch.setattr(d, "_proc", None, raising=False)
@@ -104,7 +104,7 @@ class TestClaudeSDKKill:
     @staticmethod
     def test_kill_kills_process_group(monkeypatch) -> None:
         """有 transport + _process 时,kill 整个进程组(SIGKILL 孙进程)。"""
-        from workflow_controller.driver.claude_sdk import ClaudeSDKDriver
+        from workflow_controller.driver.claude import ClaudeSDKDriver
 
         d = ClaudeSDKDriver.__new__(ClaudeSDKDriver)
         proc = MagicMock(returncode=None, pid=999)
@@ -121,7 +121,7 @@ class TestClaudeSDKKill:
 
     @staticmethod
     def test_kill_no_transport_safe(monkeypatch) -> None:
-        from workflow_controller.driver.claude_sdk import ClaudeSDKDriver
+        from workflow_controller.driver.claude import ClaudeSDKDriver
 
         d = ClaudeSDKDriver.__new__(ClaudeSDKDriver)
         monkeypatch.setattr(d, "_transport", None, raising=False)
@@ -129,7 +129,7 @@ class TestClaudeSDKKill:
 
     @staticmethod
     def test_kill_dead_process_safe(monkeypatch) -> None:
-        from workflow_controller.driver.claude_sdk import ClaudeSDKDriver
+        from workflow_controller.driver.claude import ClaudeSDKDriver
 
         d = ClaudeSDKDriver.__new__(ClaudeSDKDriver)
         proc = MagicMock(returncode=0, pid=999)  # 已退出

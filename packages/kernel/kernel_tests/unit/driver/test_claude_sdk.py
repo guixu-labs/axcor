@@ -21,7 +21,7 @@ from datetime import datetime, timedelta
 import pytest
 from claude_agent_sdk.types import SystemMessage
 
-from workflow_controller.driver.claude_sdk import _sdk_to_events
+from workflow_controller.driver.claude.sdk import _sdk_to_events
 from workflow_controller.session.events import EventType
 
 
@@ -180,7 +180,7 @@ def test_notification_without_session_id_stays_notification() -> None:
 
 
 class TestSdkToolEventAlignment:
-    """claude_sdk._sdk_to_events 从 AssistantMessage 的 ToolUseBlock /
+    """claude.sdk._sdk_to_events 从 AssistantMessage 的 ToolUseBlock /
     ToolResultBlock 配对发独立 TOOL_USE / TOOL_RESULT / TOOL_CALL 事件。
     ASSISTANT_MESSAGE.content 只保留 text/thinking 块。
     """
@@ -330,7 +330,7 @@ class TestSdkLimitEvents:
 
     @staticmethod
     def test_5h_limit_string_emits_rejected_signal():
-        from workflow_controller.driver.claude_sdk import _sdk_limit_events
+        from workflow_controller.driver.claude.sdk import _sdk_limit_events
 
         events = _sdk_limit_events(
             "sid",
@@ -349,7 +349,7 @@ class TestSdkLimitEvents:
 
     @staticmethod
     def test_weekly_limit_string_emits_rejected_weekly():
-        from workflow_controller.driver.claude_sdk import _sdk_limit_events
+        from workflow_controller.driver.claude.sdk import _sdk_limit_events
 
         events = _sdk_limit_events(
             "sid",
@@ -364,7 +364,7 @@ class TestSdkLimitEvents:
 
     @staticmethod
     def test_auth_error_string_emits_auth_error():
-        from workflow_controller.driver.claude_sdk import _sdk_limit_events
+        from workflow_controller.driver.claude.sdk import _sdk_limit_events
 
         events = _sdk_limit_events(
             "sid",
@@ -382,7 +382,7 @@ class TestSdkLimitEvents:
         only an ERROR is emitted upstream (observability; the detector does
         not act on it).
         """
-        from workflow_controller.driver.claude_sdk import _sdk_limit_events
+        from workflow_controller.driver.claude.sdk import _sdk_limit_events
 
         assert _sdk_limit_events("sid", 1, RuntimeError("node: command not found")) == []
 
@@ -394,7 +394,7 @@ class TestSdkLimitTextMatching:
 
     @staticmethod
     def test_parse_limit_error_extracts_reset_hhmm() -> None:
-        from workflow_controller.driver.claude_sdk import _parse_limit_error
+        from workflow_controller.driver.claude.sdk import _parse_limit_error
 
         match = _parse_limit_error("5-hour usage limit reached. Try again at 18:45")
         assert match is not None
@@ -403,7 +403,7 @@ class TestSdkLimitTextMatching:
 
     @staticmethod
     def test_parse_limit_error_no_hhmm_when_pattern_lacks_time() -> None:
-        from workflow_controller.driver.claude_sdk import _parse_limit_error
+        from workflow_controller.driver.claude.sdk import _parse_limit_error
 
         match = _parse_limit_error("Usage limit reached")
         assert match is not None
@@ -411,7 +411,7 @@ class TestSdkLimitTextMatching:
 
     @staticmethod
     def test_resolve_reset_at_future_hour_today() -> None:
-        from workflow_controller.driver.claude_sdk import _resolve_reset_at
+        from workflow_controller.driver.claude.sdk import _resolve_reset_at
 
         now = datetime(2026, 5, 25, 10, 0)
         reset = _resolve_reset_at("14:30", now=now)
@@ -419,7 +419,7 @@ class TestSdkLimitTextMatching:
 
     @staticmethod
     def test_resolve_reset_at_past_hour_means_tomorrow() -> None:
-        from workflow_controller.driver.claude_sdk import _resolve_reset_at
+        from workflow_controller.driver.claude.sdk import _resolve_reset_at
 
         now = datetime(2026, 5, 25, 22, 0)
         reset = _resolve_reset_at("03:00", now=now)
@@ -429,7 +429,7 @@ class TestSdkLimitTextMatching:
 
     @staticmethod
     def test_resolve_reset_at_none_returns_now_plus_5h() -> None:
-        from workflow_controller.driver.claude_sdk import _resolve_reset_at
+        from workflow_controller.driver.claude.sdk import _resolve_reset_at
 
         now = datetime(2026, 5, 25, 10, 0)
         reset = _resolve_reset_at(None, now=now)
@@ -451,7 +451,7 @@ class TestSdkLimitTextMatching:
     def test_parse_limit_error_recognises_known_patterns(
         self, text: str, expected_scope: str
     ) -> None:
-        from workflow_controller.driver.claude_sdk import _parse_limit_error
+        from workflow_controller.driver.claude.sdk import _parse_limit_error
 
         match = _parse_limit_error(text)
         assert match is not None, f"expected match for {text!r}"
@@ -467,7 +467,7 @@ class TestSdkLimitTextMatching:
         ],
     )
     def test_parse_limit_error_returns_none_for_unrelated_text(self, text: str) -> None:
-        from workflow_controller.driver.claude_sdk import _parse_limit_error
+        from workflow_controller.driver.claude.sdk import _parse_limit_error
 
         assert _parse_limit_error(text) is None
 
@@ -501,7 +501,7 @@ class TestSdkPermissionDowngrade:
         monkeypatch.setattr(claude_agent_sdk, "query", _raise_query)
         monkeypatch.setattr(sdk_types, "ClaudeAgentOptions", _FakeOptions)
 
-        from workflow_controller.driver.claude_sdk import ClaudeSDKDriver
+        from workflow_controller.driver.claude import ClaudeSDKDriver
 
         async def _run() -> list:
             driver = ClaudeSDKDriver()
@@ -522,7 +522,7 @@ class TestSdkPermissionDowngrade:
 
         monkeypatch.setitem(sys.modules, "claude_agent_sdk", None)
 
-        from workflow_controller.driver.claude_sdk import ClaudeSDKDriver
+        from workflow_controller.driver.claude import ClaudeSDKDriver
 
         async def _run() -> list:
             driver = ClaudeSDKDriver()
@@ -558,16 +558,18 @@ class TestSdkPermissionDowngrade:
                 yield None
 
         monkeypatch.setattr(
-            "workflow_controller.driver._permission._is_root",
+            "workflow_controller.driver.claude._permission._is_root",
             lambda: is_root,
         )
-        monkeypatch.setattr("workflow_controller.driver._permission._warned_root_downgrade", False)
+        monkeypatch.setattr(
+            "workflow_controller.driver.claude._permission._warned_root_downgrade", False
+        )
         monkeypatch.setattr(claude_agent_sdk, "query", _fake_query)
         monkeypatch.setattr(sdk_types, "ClaudeAgentOptions", RecordingOptions)
         if keep_bypass:
             monkeypatch.setenv("WORKFLOW_CONTROLLER_CLAUDE_KEEP_BYPASS_PERMISSIONS", "1")
 
-        from workflow_controller.driver.claude_sdk import ClaudeSDKDriver
+        from workflow_controller.driver.claude import ClaudeSDKDriver
 
         async def _run() -> None:
             driver = ClaudeSDKDriver(permission_mode=constructor_mode)

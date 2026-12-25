@@ -48,7 +48,7 @@ from workflow_controller.plugins.agent_traceback.session_reconstructor.db_reader
     _iso_to_ms,
     _lookup_bridge_sub,
 )
-from workflow_controller.transcript.opencode_store import BUSY_TIMEOUT_MS, opencode_db_path
+from workflow_controller.support.transcript import BUSY_TIMEOUT_MS, opencode_db_path
 
 logger = logging.getLogger(__name__)
 
