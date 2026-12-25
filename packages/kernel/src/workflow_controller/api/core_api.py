@@ -21,11 +21,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from workflow_controller.api.auth_api import AuthAPI
+from workflow_controller.api.btw_api import BtwAPI
 from workflow_controller.api.config_api import ConfigAPI
 from workflow_controller.api.event_api import EventAPI
 from workflow_controller.api.pipeline_api import PipelineAPI
@@ -57,6 +58,7 @@ class BootError(RuntimeError):
 class CoreAPI:
     """Web 和 Headless 共用的统一 API 入口。"""
 
+    btw: BtwAPI = field(init=False)
     session: SessionAPI
     event: EventAPI
     config: ConfigAPI
@@ -67,6 +69,10 @@ class CoreAPI:
     plugin: PluginAPI
     watchdog: WatchdogAPI
     plugin_by_name: Callable[[str], Plugin | None]
+
+    def __post_init__(self) -> None:
+        """侧会话与当前服务共用同一来源查询入口。"""
+        self.btw = BtwAPI(self.session)
 
 
 def create_core_api(
@@ -167,6 +173,7 @@ async def boot(
         # run 平面关停接入 orchestrator 关停序（session 运行时与池停止之前）
         orch.register_shutdown_step(coordinator.shutdown)
         api = create_core_api(orch, config_path, coordinator)
+        orch.register_shutdown_step(api.btw.shutdown)
         # 把 ConfigAPI 注入 orchestrator，供插件按需取用（如删除重建 session 时
         # 同步 recent_dirs.json），注入方式与 cfg_dir、auth_rotator 相同。
         orch.config_api = api.config  # type: ignore[attr-defined]
