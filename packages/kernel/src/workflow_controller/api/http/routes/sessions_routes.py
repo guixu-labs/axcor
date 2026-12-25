@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Annotated, Any, Literal
 from fastapi import APIRouter, HTTPException, Path, Request
 from pydantic import BaseModel, Field
 
+from workflow_controller.api.http.routes import btw_routes
 from workflow_controller.api.http.routes.common import get_core_api
 from workflow_controller.api.session_api import (
     ReviewerStartOverrides,
@@ -33,6 +34,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 router = APIRouter()
+router.include_router(btw_routes.router)
 
 
 def _session_op(route: Callable[..., Any]) -> Callable[..., Any]:

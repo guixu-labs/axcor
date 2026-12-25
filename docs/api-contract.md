@@ -71,10 +71,16 @@
 | GET | `/api/v1/events` | — |
 | GET | `/api/v1/events/stream` | — |
 
-## Experimental API — 较新或后续迁移/删除的面，不承诺兼容（24 条）
+## Experimental API — 较新或后续迁移/删除的面，不承诺兼容（30 条）
 
 | 方法 | 路径 | 登记状态码 |
 |---|---|---|
+| POST | `/api/v1/sessions/{sid}/btw` | — |
+| GET | `/api/v1/btw/{bid}` | — |
+| POST | `/api/v1/btw/{bid}/turns` | — |
+| POST | `/api/v1/btw/{bid}/turns/{tid}/cancel` | — |
+| POST | `/api/v1/btw/{bid}/heartbeat` | — |
+| DELETE | `/api/v1/btw/{bid}` | — |
 | GET | `/api/v1/sessions/{session_id}/subagent-hint` | — |
 | POST | `/api/v1/sessions/{session_id}/subagent-hint` | — |
 | DELETE | `/api/v1/sessions/{session_id}/subagent-hint/{subagent_type}` | — |
