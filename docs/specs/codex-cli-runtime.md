@@ -92,7 +92,15 @@ A Codex worker runtime
 
   `plan` 并不等价于 Codex `read-only`：Claude 的 `plan` 是产品级“规划模式”，而 Codex `read-only` 是本地命令沙箱。`read-only` 能阻止模型生成命令对本地文件写入，但依赖沙箱 runtime 可用；它不是“无副作用”的普适保证，MCP / app 工具仍可能按自身配置产生外部副作用，session rollout 也可能落盘。需要更强隔离时可叠加 `--ephemeral` 避免持久化 session 文件。
 - 事件翻译：`thread.started` → `ITERATION_START`；`turn.completed` → `STEP_FINISH`（usage 归一）；`turn.failed` / `error` → `ERROR`；`item.completed` 展开为 `ASSISTANT_MESSAGE / TOOL_USE / TOOL_RESULT / TOOL_CALL / NOTIFICATION`。`codex exec --json` 顶层没有 `thread.completed`；本次 one-shot invocation 以首个 `turn.completed` 为终态，不再等待后续 stdout。
-- 参数兜底：非空 `max_turns`、`allowed_tools` / `disallowed_tools` 直接 `ValueError` fail-closed——当前 `codex exec` 没有稳定的 turn-cap 等价 flag（`--num-turns` 不存在；`--max-turns` 与 `--max-steps` / `--max-agent-turns` 分别停留在 openai/codex#12336、#33294，均未合入），且 Workflow Controller 工具名集合无法与 Codex 工具集一一映射（Codex 仅有 MCP `enabled_tools` 与 execpolicy shell 前缀规则，无通用工具名 allow/deny flag），因此拒绝而不是悄悄放宽；若目标版本合入可映射的 turn-cap flag，再改为透传并验证计数口径。
+- 非空 `max_turns`、`disallowed_tools` 仍拒绝。非空 `allowed_tools` 允许 `Read`、`List`、`Glob`、`Grep` 的任意子集，要求显式项目目录。空列表和未指定沿用既有查询行为。
+
+#### 只读工具白名单
+
+`Session.query` 把配置交给 `CodexCLIDriver.query`。新建、恢复和 fork 共用同一次查询的参数校验，在启动门禁或创建子进程前拒绝未知工具、混合写工具及缺失的项目目录。有效白名单强制使用只读沙箱，关闭原生 shell、图片、联网搜索、子代理和插件，忽略用户配置，不挂载提问门禁。模型仍可使用 Codex 的消息通道。请求不改变来源配置、凭证归属和后续轮次的默认值。
+
+模型目录也可能声明补丁工具。受限查询从供应商目录或 CLI 内置目录生成单次使用的临时副本，移除补丁能力及实验工具，退出后回收，不覆盖原文件。
+
+驱动通过本次调用的 `-c` 参数注册必需的本地 stdio MCP 服务，仅注册请求的工具，仅为这些只读工具设置非交互批准。读取和检索均相对项目目录，不跟随符号链接，不访问隐藏路径或设备。Grep 按字面量搜索，结果和扫描量有界。服务随 CLI 退出，失败、取消或重试复用已有进程清理流程。CLI 不识别必要选项或 MCP 启动失败时终止查询，不降级运行。端到端验证使用 Codex 0.180.0。旧版 0.146.1 缺少必要开关，测试显式报告跳过，驱动仍拒绝受限查询。
 - 错误/限流归一：`turn.failed` 与顶层 `error` 均只有 `error.message` 文本（无结构化 statusCode），driver 从文本识别——`401` / `403` 用词边界匹配，或 `authentication failed` → `RATE_LIMIT(kind=auth_error)` + `ERROR`；`429` 用词边界匹配，或 `rate limit` / `too many requests` → `RATE_LIMIT(kind=rejected, scope=rate_limit)` + `ERROR`。限流文本可解析 `resets at HH:MM` / `try again at HH:MM` 时按当日或次日时间写入 `reset_at`；无恢复提示则写入当前时间加 5 小时的保守回退窗口，供 AuthRotator 的 per-provider 自动恢复调度使用；其余只 `ERROR`。
 - 进程管理：`setsid` 建进程组，`stop()/kill()` 用 `killpg(SIGKILL)`，`weakref.finalize` 兜底；未收到 `turn.completed` 且 `returncode != 0` 时仅在流内无 `ERROR` 时补一条兜底 `ERROR`，失败路径末尾仍发 `ITERATION_END`。
 - stderr 语义：stdout JSONL 仍是唯一 Codex 协议事件来源；stderr 只作诊断 / 状态流，不按物理流推断 query 终态。`cpx` 的状态日志用 `console.error()` 输出（Node.js 中写 stderr 的常规做法，不是错误），Codex 也可能输出 `Reading additional input from stdin...` 与 multiline 诊断 continuation。driver 只把明确的错误标记行记为日志 `ERROR`：行首或空白后的 `ERROR` 后接空白/冒号/等号、行首或单个前缀词后的 `Error:` / `error:`、行首或空白后的 `[ERROR]`、`level=ERROR`。hook trust、`Reading additional input...`、`[cpx-cli]` 状态行和未分类普通行降为 `DEBUG`；本分类不使用 `INFO` / `WARNING`。兜底 `ERROR` 的 stderr 尾部采用「错误行优先 + 普通行限量」两段保留，避免长段正常输出淹没早期真实错误。完整消息形态、日志级别与 tail 映射见 [CLI stderr 观测语义统一设计](./cli-stderr-observability.md)。

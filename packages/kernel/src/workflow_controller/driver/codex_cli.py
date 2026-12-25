@@ -23,6 +23,8 @@ import logging
 import os
 import re
 import sqlite3
+import sys
+import tempfile
 from collections import deque
 from datetime import UTC, datetime, timedelta
 from enum import Enum
@@ -30,6 +32,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple, override
 from urllib.parse import urlsplit, urlunsplit
 
+from workflow_controller.driver import codex_read_tools as read_tools
 from workflow_controller.driver.cli_base import (
     CLIDriverBase,
     QueryOptions,
@@ -303,12 +306,17 @@ def _validate_codex_run(opts: QueryOptions) -> _CodexRun:
     # 待官方提供该 flag 或验证 instructions 注入语义后再支持转发（届时再进入 _build_args）。
     if opts.system_prompt:
         raise ValueError("codex_cli does not yet support system_prompt")
-    # Codex 无稳定 turn-cap flag，也没有通用工具名 allow/deny 等价物，
-    # 非空即显式拒绝（fail-closed），避免悄悄放宽；待目标版本提供可映射 flag 再透传。
     if opts.max_turns:
         raise ValueError("codex_cli does not yet support max_turns")
     if opts.allowed_tools:
-        raise ValueError("codex_cli does not yet support allowed_tools")
+        if any(name not in read_tools.TOOLS for name in opts.allowed_tools):
+            raise ValueError("codex_cli allowed_tools supports only Read, List, Glob and Grep")
+        if (
+            not opts.cwd
+            or not Path(opts.cwd).is_dir()
+            or Path(opts.cwd).resolve().parent == Path(opts.cwd).resolve()
+        ):
+            raise ValueError("codex_cli allowed_tools requires a project directory")
     if opts.disallowed_tools:
         raise ValueError("codex_cli does not yet support disallowed_tools")
     if not opts.model:
@@ -347,7 +355,7 @@ def _validated_codex_run(
 
 def _create_codex_gate(opts: QueryOptions, session_id: str) -> PerQueryGate | None:
     hooks = opts.hooks
-    if hooks is None or hooks.on_gate_question is None:
+    if opts.allowed_tools or hooks is None or hooks.on_gate_question is None:
         return None
 
     from workflow_controller.driver.runtime_gate import PerQueryGate
@@ -379,6 +387,34 @@ async def _start_codex_gate(
     return []
 
 
+def _read_tool_overrides(cwd: str, names: list[str]) -> list[str]:
+    """强制禁用原生执行工具，按次注册只读 MCP 子集。"""
+    allowed = list(dict.fromkeys(names))
+    server = {
+        "command": sys.executable,
+        "args": ["-I", str(Path(read_tools.__file__).resolve()), *allowed],
+        "cwd": str(Path(cwd).resolve()),
+        "required": True,
+        "enabled_tools": allowed,
+    }
+    args = ["--ignore-user-config", "--ignore-rules", "--no-subagents", "--web-search", "disabled"]
+    for feature in (
+        "shell_tool",
+        "unified_exec",
+        "view_image",
+        "goals",
+        "image_generation",
+        "apps",
+        "plugins",
+    ):
+        args.extend(["--disable", feature])
+    for key, value in server.items():
+        args.extend(["-c", f"mcp_servers.project.{key}={json.dumps(value)}"])
+    for name in allowed:
+        args.extend(["-c", f'mcp_servers.project.tools.{name}.approval_mode="approve"'])
+    return args
+
+
 def _prepare_codex_run(
     prompt: str,
     opts: QueryOptions,
@@ -390,13 +426,18 @@ def _prepare_codex_run(
     config_overrides = _codex_config_overrides(
         prepared.base_url, prepared.model_catalog, gate_url, subscription=prepared.subscription
     )
+    if opts.allowed_tools:
+        assert opts.cwd
+        config_overrides.extend(_read_tool_overrides(opts.cwd, opts.allowed_tools))
     return _build_args(
         bin_path=driver.codex_bin,
         prompt=prompt,
         model=opts.model,
         cwd=opts.cwd,
-        permission_mode=opts.permission_mode or driver.permission_mode,
-        add_dirs=driver.add_dirs,
+        permission_mode="read-only"
+        if opts.allowed_tools
+        else opts.permission_mode or driver.permission_mode,
+        add_dirs=[] if opts.allowed_tools else driver.add_dirs,
         resume=driver.resume_ref,
         fork_session=driver.fork_session,
         config_overrides=config_overrides,
@@ -637,6 +678,7 @@ class CodexCLIDriver(CLIDriverBase):
             )
 
         gate = None
+        catalog_dir = None
         try:
             if opts.provider_binding is not None and self.command_prefix:
                 for event in error_end_events(
@@ -652,6 +694,25 @@ class CodexCLIDriver(CLIDriverBase):
                 for event in prepared:
                     yield event
                 return
+
+            if opts.allowed_tools:
+                catalog_dir = tempfile.TemporaryDirectory(prefix="codex-read-")
+                try:
+                    catalog = await asyncio.to_thread(
+                        read_tools.catalog, self.codex_bin, prepared.model_catalog
+                    )
+                    path = Path(catalog_dir.name) / "models.json"
+                    path.write_text(catalog, encoding="utf-8")
+                    prepared = prepared._replace(model_catalog=path)
+                except (OSError, ValueError) as exc:
+                    for event in error_end_events(
+                        str(exc),
+                        session_id=session_id,
+                        iteration=iteration,
+                        end_reason="rejected_params",
+                    ):
+                        yield event
+                    return
 
             if prepared.managed_hooks:
                 trust_error = None
@@ -708,6 +769,8 @@ class CodexCLIDriver(CLIDriverBase):
             ):
                 yield event
         finally:
+            if catalog_dir is not None:
+                catalog_dir.cleanup()
             if gate is not None:
                 await gate.stop()
 
