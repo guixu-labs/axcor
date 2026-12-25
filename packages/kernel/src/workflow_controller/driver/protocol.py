@@ -161,6 +161,10 @@ class Driver(ABC):
             hooks is not None and hooks.runtime_hook_config_valid is not None,
         )
         if scope != self._prepared_execution:
+            if allowed_tools is not None:
+                allowed_tools = allowed_tools.copy()
+            if disallowed_tools is not None:
+                disallowed_tools = disallowed_tools.copy()
             try:
                 await self.prepare_execution(
                     project, provider_binding=provider_binding, env=preparation_env, hooks=hooks

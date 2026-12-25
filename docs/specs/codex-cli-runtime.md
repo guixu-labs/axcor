@@ -96,11 +96,11 @@ A Codex worker runtime
 
 #### 只读工具白名单
 
-`Session.query` 把配置交给 `CodexCLIDriver.query`。新建、恢复和 fork 共用同一次查询的参数校验，在启动门禁或创建子进程前拒绝未知工具、混合写工具及缺失的项目目录。有效白名单强制使用只读沙箱，关闭原生 shell、图片、联网搜索、子代理和插件，忽略用户配置，不挂载提问门禁。模型仍可使用 Codex 的消息通道。请求不改变来源配置、凭证归属和后续轮次的默认值。
+`Session.query` 把配置交给 `CodexCLIDriver.query`。CLI 的 `query` 在返回事件流前复制允许和禁止的工具列表。`prepare_and_query` 在首次等待执行准备之前也保存一份快照。调用方随后修改原列表，不影响本次校验、沙箱选择和 MCP 注册。新建、恢复和 fork 共用同一次查询的参数校验，在启动门禁或创建子进程前拒绝未知工具、混合写工具及缺失的项目目录。有效白名单强制使用只读沙箱，关闭原生 shell、图片、联网搜索、子代理和插件，忽略用户配置，不挂载提问门禁。模型仍可使用 Codex 的消息通道。请求不改变来源配置、凭证归属和后续轮次的默认值。
 
 模型目录也可能声明补丁工具。受限查询从供应商目录或 CLI 内置目录生成单次使用的临时副本，移除补丁能力及实验工具，退出后回收，不覆盖原文件。
 
-驱动通过本次调用的 `-c` 参数注册必需的本地 stdio MCP 服务，仅注册请求的工具，仅为这些只读工具设置非交互批准。读取和检索均相对项目目录，不跟随符号链接，不访问隐藏路径或设备。Grep 按字面量搜索，结果和扫描量有界。服务随 CLI 退出，失败、取消或重试复用已有进程清理流程。CLI 不识别必要选项或 MCP 启动失败时终止查询，不降级运行。端到端验证使用 Codex 0.180.0。旧版 0.146.1 缺少必要开关，测试显式报告跳过，驱动仍拒绝受限查询。
+驱动通过本次调用的 `-c` 参数注册必需的本地 stdio MCP 服务，仅注册请求的工具，仅为这些只读工具设置非交互批准。读取和检索均相对项目目录，不跟随符号链接，不访问隐藏路径或设备。Read 和 Grep 在读取前确认目标是单链接普通文件，拒绝设备、管道和链接。List、Glob 和 Grep 每次最多检查 3000 个目录项，空目录和隐藏项同样计数。Glob 和 Grep 在子目录间共用额度，最多返回 100 个匹配项，达到限制时标明截断。Grep 按字面量搜索每个文件的前 16 KiB。服务随 CLI 退出，失败、取消或重试复用已有进程清理流程。CLI 不识别必要选项或 MCP 启动失败时终止查询，不降级运行。端到端验证使用 Codex 0.180.0。旧版 0.146.1 缺少必要开关，测试显式报告跳过，驱动仍拒绝受限查询。
 - 错误/限流归一：`turn.failed` 与顶层 `error` 均只有 `error.message` 文本（无结构化 statusCode），driver 从文本识别——`401` / `403` 用词边界匹配，或 `authentication failed` → `RATE_LIMIT(kind=auth_error)` + `ERROR`；`429` 用词边界匹配，或 `rate limit` / `too many requests` → `RATE_LIMIT(kind=rejected, scope=rate_limit)` + `ERROR`。限流文本可解析 `resets at HH:MM` / `try again at HH:MM` 时按当日或次日时间写入 `reset_at`；无恢复提示则写入当前时间加 5 小时的保守回退窗口，供 AuthRotator 的 per-provider 自动恢复调度使用；其余只 `ERROR`。
 - 进程管理：`setsid` 建进程组，`stop()/kill()` 用 `killpg(SIGKILL)`，`weakref.finalize` 兜底；未收到 `turn.completed` 且 `returncode != 0` 时仅在流内无 `ERROR` 时补一条兜底 `ERROR`，失败路径末尾仍发 `ITERATION_END`。
 - stderr 语义：stdout JSONL 仍是唯一 Codex 协议事件来源；stderr 只作诊断 / 状态流，不按物理流推断 query 终态。`cpx` 的状态日志用 `console.error()` 输出（Node.js 中写 stderr 的常规做法，不是错误），Codex 也可能输出 `Reading additional input from stdin...` 与 multiline 诊断 continuation。driver 只把明确的错误标记行记为日志 `ERROR`：行首或空白后的 `ERROR` 后接空白/冒号/等号、行首或单个前缀词后的 `Error:` / `error:`、行首或空白后的 `[ERROR]`、`level=ERROR`。hook trust、`Reading additional input...`、`[cpx-cli]` 状态行和未分类普通行降为 `DEBUG`；本分类不使用 `INFO` / `WARNING`。兜底 `ERROR` 的 stderr 尾部采用「错误行优先 + 普通行限量」两段保留，避免长段正常输出淹没早期真实错误。完整消息形态、日志级别与 tail 映射见 [CLI stderr 观测语义统一设计](./cli-stderr-observability.md)。

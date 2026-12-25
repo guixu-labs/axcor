@@ -2555,3 +2555,75 @@ async def test_restricted_codex_query_is_scoped_to_one_call(tmp_path, monkeypatc
     assert "--ignore-user-config" not in normal and "--add-dir" in normal
     assert not catalog_paths[0].exists() and catalog_paths[1] == source
     assert "apply_patch_tool_type" in source.read_text()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prepare", [False, True])
+async def test_codex_keeps_allowlist_when_caller_clears_it_during_setup(
+    tmp_path, monkeypatch, prepare
+):
+    """异步准备时清空调用方列表，本次查询仍应只允许 Read。"""
+    from workflow_controller.driver import codex_read_tools as read_tools
+
+    allowed = ["Read"]
+
+    def build_catalog(binary, path):
+        """在参数校验与进程启动之间模拟调用方复用列表。"""
+        allowed.clear()
+        return '{"models":[{"slug":"gpt-test"}]}'
+
+    driver = CodexCLIDriver()
+    spawn = AsyncMock(return_value=(None, []))
+    monkeypatch.setattr(read_tools, "catalog", build_catalog)
+    monkeypatch.setattr(driver, "_spawn_codex_proc", spawn)
+    query = driver.query
+    if prepare:
+        monkeypatch.setattr(
+            driver, "prepare_execution", AsyncMock(side_effect=lambda *a, **kw: allowed.clear())
+        )
+        query = driver.prepare_and_query
+    async for _ in query(
+        "hi", cwd=str(tmp_path), env=_QUERY_ENV, model="gpt-test", allowed_tools=allowed
+    ):
+        pass
+
+    spawn.assert_awaited_once()
+    args = spawn.await_args.args[0]
+    assert args[args.index("--sandbox") + 1] == "read-only"
+    assert 'mcp_servers.project.enabled_tools=["Read"]' in args
+
+
+def test_read_and_grep_reject_fifo_before_open(tmp_path, monkeypatch):
+    """特殊文件不能以读模式打开，即使随后会检查文件类型。"""
+    import os
+
+    from workflow_controller.driver import codex_read_tools as read_tools
+
+    monkeypatch.chdir(tmp_path)
+    os.mkfifo("pipe")
+    original_open = os.open
+
+    def checked_open(path, flags, *args, **kwargs):
+        """允许只取路径描述符，禁止打开管道读取。"""
+        if path == "pipe" and not flags & getattr(os, "O_PATH", 0):
+            pytest.fail("opened FIFO for reading")
+        return original_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", checked_open)
+    with pytest.raises(ValueError):
+        read_tools.read("pipe")
+    assert read_tools.grep("needle") == ""
+
+
+def test_search_budget_counts_empty_directories(tmp_path, monkeypatch):
+    """遍历子目录和空目录也要消耗同一份扫描额度。"""
+    from workflow_controller.driver import codex_read_tools as read_tools
+
+    monkeypatch.chdir(tmp_path)
+    for i in range(3):
+        (tmp_path / str(i) / "empty").mkdir(parents=True)
+    monkeypatch.setattr(read_tools, "_ENTRY_LIMIT", 4)
+    assert read_tools.glob("*.txt") == "Search truncated"
+    assert read_tools.grep("needle") == "Search truncated"
+    monkeypatch.setattr(read_tools, "_ENTRY_LIMIT", 2)
+    assert read_tools.list_files().splitlines()[-1] == "Search truncated"

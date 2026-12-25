@@ -23,10 +23,15 @@ import os
 import stat
 import subprocess
 import sys
-from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+    from pathlib import Path
 
 TOOLS = ("Read", "List", "Glob", "Grep")
 _LIMIT = 16384
+_ENTRY_LIMIT = 3000
 
 
 def catalog(binary: str, path: Path | None) -> str:
@@ -71,13 +76,31 @@ def _visible(name: str) -> bool:
     )
 
 
+def _directory(name: str, parent: int | None = None) -> int:
+    """相对父目录打开子目录，拒绝符号链接。"""
+    return os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+
+
 def _text(parent: int, name: str, offset: int = 0) -> str:
     """从目录描述符读取普通文件，拒绝链接和特殊文件。"""
-    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
-    with os.fdopen(fd, "rb") as stream:
-        info = os.fstat(fd)
+    with contextlib.ExitStack() as stack:
+        if hasattr(os, "O_PATH"):
+            # 固定 inode 后再检查类型，路径被替换也只会读取已检查的文件。
+            handle = os.open(name, os.O_PATH | os.O_NOFOLLOW, dir_fd=parent)
+            stack.callback(os.close, handle)
+            info = os.fstat(handle)
+            name = f"/proc/self/fd/{handle}"
+            flags = os.O_RDONLY
+        else:
+            info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise ValueError("Not a regular project file")
+        fd = os.open(name, flags, dir_fd=parent)
+        stream = stack.enter_context(os.fdopen(fd, "rb"))
+        opened = os.fstat(stream.fileno())
+        if not os.path.samestat(info, opened) or opened.st_nlink != 1:
+            raise ValueError("Project file changed")
         stream.seek(offset)
         data = stream.read(_LIMIT)
         if b"\0" in data:
@@ -93,44 +116,75 @@ def read(path: str, offset: int = 0) -> str:
     with contextlib.ExitStack() as stack:
         parent = None
         for directory in [".", *dirs]:
-            parent = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+            parent = _directory(directory, parent)
             stack.callback(os.close, parent)
         return _text(parent, name, offset)
 
 
 def list_files() -> str:
     """List visible entries in the project root."""
-    with os.scandir() as entries:
-        return "\n".join(e.name for e in entries if _visible(e.name) and not e.is_symlink())[
-            :_LIMIT
-        ]
+    return _search(None, contents=False)
 
 
-def _search(pattern: str, *, contents: bool) -> str:
-    """遍历项目目录，不执行命令或用户提供的正则。"""
-    if not pattern or len(pattern) > 256:
+def _entries(
+    fd: int, recursive: bool, prefix: str = ""
+) -> Iterator[tuple[int, os.DirEntry[str], str]]:
+    """逐项返回目录内容，先计入扫描额度再判断是否下钻。"""
+    with os.scandir(fd) as entries:
+        for entry in entries:
+            path = prefix + entry.name
+            yield fd, entry, path
+            if (
+                not recursive
+                or prefix.count("/") >= 24
+                or not _visible(entry.name)
+                or entry.name == "node_modules"
+            ):
+                continue
+            with contextlib.suppress(OSError):
+                if entry.is_dir(follow_symlinks=False):
+                    child = _directory(entry.name, fd)
+                    try:
+                        yield from _entries(child, True, path + "/")
+                    finally:
+                        os.close(child)
+
+
+def _match(
+    fd: int, entry: os.DirEntry[str], path: str, pattern: str | None, contents: bool
+) -> str | None:
+    """返回当前条目的列表项、路径或首个文本匹配。"""
+    if not _visible(entry.name) or entry.is_symlink():
+        return None
+    if pattern is None:
+        return entry.name
+    if not entry.is_file(follow_symlinks=False):
+        return None
+    if not contents:
+        return path if fnmatch.fnmatchcase(path, pattern) else None
+    for number, line in enumerate(_text(fd, entry.name).splitlines(), 1):
+        if pattern in line:
+            return f"{path}:{number}: {line[:240]}"
+    return None
+
+
+def _search(pattern: str | None, *, contents: bool) -> str:
+    """按目录项限制整个查询的遍历量，包括隐藏项和空目录。"""
+    if pattern is not None and not 1 <= len(pattern) <= 256:
         raise ValueError("Expected a pattern of 1 to 256 characters")
     found = []
-    scanned = 0
-    for base, dirs, files, fd in os.fwalk("."):
-        dirs[:] = [d for d in dirs if _visible(d) and d != "node_modules" and base.count("/") < 24]
-        for name in files:
-            scanned += 1
-            if scanned > 3000 or len(found) >= 100:
-                return "\n".join([*found, "Search truncated"])[:_LIMIT]
-            if not _visible(name):
-                continue
-            path = str(Path(base) / name)
+    with contextlib.ExitStack() as stack:
+        root = _directory(".")
+        stack.callback(os.close, root)
+        entries = stack.enter_context(contextlib.closing(_entries(root, pattern is not None)))
+        for scanned, (fd, entry, path) in enumerate(entries, 1):
             with contextlib.suppress(OSError, ValueError):
-                if contents:
-                    for number, line in enumerate(_text(fd, name).splitlines(), 1):
-                        if pattern in line:
-                            found.append(f"{path}:{number}: {line[:240]}")
-                            break
-                elif fnmatch.fnmatchcase(path, pattern) and stat.S_ISREG(
-                    os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode
-                ):
-                    found.append(path)
+                result = _match(fd, entry, path, pattern, contents)
+                if result is not None:
+                    found.append(result)
+            if scanned >= _ENTRY_LIMIT or (pattern is not None and len(found) >= 100):
+                marker = "Search truncated"
+                return ("\n".join(found)[: _LIMIT - len(marker) - 1] + "\n" + marker).lstrip("\n")
     return "\n".join(found)[:_LIMIT]
 
 
