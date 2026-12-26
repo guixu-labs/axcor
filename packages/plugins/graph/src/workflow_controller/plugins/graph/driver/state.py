@@ -344,6 +344,25 @@ class GraphState:
                 self._data["nodes"].pop(nid, None)
         self._checkpoint()
 
+    def apply_reloaded_definition(
+        self,
+        removed: list[str],
+        added: list[str],
+        gen: int,
+        subgraphs: Mapping[str, list[dict]],
+    ) -> None:
+        """一次落盘更新生效节点和子图拓扑，保留已归档的旧代节点。"""
+        with self._lock:
+            nodes = self._data["nodes"]
+            for node_id in removed:
+                nodes.pop(node_id, None)
+            for node_id in added:
+                nodes[node_id] = {**default_node(), "gen": gen}
+            for node_id, topology in subgraphs.items():
+                nodes[node_id]["subgraph_nodes"] = topology
+            self._data["gen_high_water"] = max(self._data.get("gen_high_water", 0), gen)
+        self._checkpoint()
+
     def append_output(self, node_id: str, line: str) -> None:
         with self._lock:
             info = self._data["nodes"][node_id]
@@ -368,8 +387,13 @@ class GraphState:
         self._checkpoint()
 
     def max_gen(self) -> int:
-        """当前所有实例（含 retired）的最大 gen，即全局回滚代。"""
-        max_gen = 0
+        """当前所有实例（含 retired）的最大 gen，即全局回滚代。
+
+        单调不回退：以 `gen_high_water` 历史峰值作为下限——凭回执重载删光当前代的
+        全部节点时，已用过的代次不会因活跃节点清空而回落到低位，后续回滚
+        分配的 `max_gen() + 1` 不会复用旧代次（归档键也不会碰撞）。
+        """
+        max_gen = int(self._data.get("gen_high_water", 0))
         for info in self._data["nodes"].values():
             max_gen = max(max_gen, info.get("gen", 0))
         for info in self._data.get("retired_instances", {}).values():
@@ -388,6 +412,7 @@ class GraphState:
             archived["id"] = node_id
             retired[f"{node_id}#{old_gen}"] = archived
             info["gen"] = new_gen
+            self._data["gen_high_water"] = max(self._data.get("gen_high_water", 0), new_gen)
             info["status"] = "pending"
             info["attempts"] = 0
             info["retries"] = 0

@@ -653,6 +653,26 @@ class GraphRollbackController:
             raise LookupError(f"操作不存在：{operation_id}")
         return _operation_view(record)
 
+    def reload_receipt(self, operation_id: str) -> dict[str, Any]:
+        """换装使用本 Run 的回滚回执，等待其他回滚落账后再受理。
+
+        不要求回执是「当前代」：顺序回滚（分多次请求回滚不同节点）是正常操作，
+        旧回执仍可作为其 reset 节点的删点凭据；只要求该回滚成功、且所有回滚操作
+        均已终态。
+        """
+        try:
+            receipt = self.operation_status(operation_id)
+        except LookupError as e:
+            raise ValueError(f"回滚操作不存在：{operation_id}") from e
+        if receipt["phase"] != _OP_SUCCEEDED:
+            raise ValueError(f"回滚操作尚无成功回执：{operation_id}")
+        if not receipt["new_gen"]:
+            raise ValueError(f"该回滚未重置任何节点，不能作为删点凭据：{operation_id}")
+        state = self._host.state
+        if any(op["phase"] not in _TERMINAL_PHASES for op in state.operations().values()):
+            raise ValueError("还有回滚操作未完成，请等待后再重载定义")
+        return receipt
+
     def claimed_nodes(self) -> set[str]:
         """进行中的回滚链尚未落账的显式未合并目标：其作用域由链废弃，调度不得抢跑。
 

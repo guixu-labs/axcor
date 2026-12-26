@@ -34,6 +34,8 @@ from workflow_controller.plugin.run_driver import (
 )
 from workflow_controller.plugin.workspace import PrepareScopeWorkspace
 from workflow_controller.plugins.graph import translator
+from workflow_controller.plugins.graph.driver.state import GraphState
+from workflow_controller.plugins.graph.plugin import _state_payload
 
 from .test_engine import _RUN, build_driver, decide, pick
 
@@ -142,6 +144,41 @@ def test_reload_rejects_removed_existing_node(tmp_path: Path) -> None:
     assert driver.state.status("a") == "passed"
 
 
+def test_reload_removes_untouched_node_without_receipt(tmp_path: Path) -> None:
+    """从未执行的节点（pending/零尝试/无作用域）无需回执即可删除。"""
+    driver = build_driver(tmp_path, [_bash("a", "echo old"), _bash("z", "echo never-run")])
+    driver.state.set_node_status("a", "passed")
+    _pause(driver)
+    program = _translate(tmp_path, "wf-new.yaml", [_bash("a", "echo old")])  # 删除从未执行的 z
+
+    result = driver.handle_op("reload_definition", _payload(program))
+
+    assert result["removed_nodes"] == ["z"]
+    assert "z" not in driver.dag.all_ids()
+
+
+def test_reload_accepts_older_receipt_after_sequential_rollbacks(tmp_path: Path) -> None:
+    """顺序回滚不同节点后，旧回执仍可作删点凭据：不再要求回执是「当前代」。"""
+    driver = build_driver(tmp_path, [_bash("a", "echo old"), _bash("b", "echo other")])
+    driver.state.set_node_status("a", "passed")
+    driver.state.set_node_status("b", "passed")
+    driver.state.reset_rollback("a", 1)  # 第一次回滚：a → 第 1 代
+    driver.state.reset_rollback("b", 2)  # 第二次回滚：b → 第 2 代（max_gen=2）
+    driver.state.upsert_operation(
+        {"operation_id": "rb-1", "client_op_id": "co-1", "phase": "succeeded", "new_gen": 1}
+    )
+    driver.state.upsert_operation(
+        {"operation_id": "rb-2", "client_op_id": "co-2", "phase": "succeeded", "new_gen": 2}
+    )
+    _pause(driver)
+    program = _translate(tmp_path, "wf-new.yaml", [_bash("b", "echo other")])  # 删除 a
+
+    result = driver.handle_op("reload_definition", _payload(program, rollback_operation_id="rb-1"))
+
+    assert result["removed_nodes"] == ["a"]
+    assert "a" not in driver.dag.all_ids()
+
+
 def test_reload_rejected_while_running(tmp_path: Path) -> None:
     """运行中（未暂停）换装被拒。"""
     driver = build_driver(tmp_path, [_bash("a", "echo old")])
@@ -149,6 +186,47 @@ def test_reload_rejected_while_running(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="仅暂停态受理"):
         driver.handle_op("reload_definition", _payload(program))
+
+
+def test_reload_rejected_during_resume_pending(tmp_path: Path) -> None:
+    """暂停态已收到恢复通知、尚未复位（恢复待定窗口）时换装被拒，文案区分「正在恢复」。"""
+    driver = build_driver(tmp_path, [_bash("a", "echo old")])
+    _pause(driver)
+    driver.on_control(ControlNotification(kind=ControlKind.RESUMED))
+    program = _translate(tmp_path, "wf-new.yaml", [_bash("a", "echo new")])
+
+    with pytest.raises(ValueError, match="正在恢复"):
+        driver.handle_op("reload_definition", _payload(program))
+
+
+def test_gen_high_water_survives_driver_snapshot_roundtrip(tmp_path: Path) -> None:
+    """回滚代历史峰值经驱动快照持久化：删光当前代节点后重建，代次仍不回退。"""
+    driver = build_driver(tmp_path, [_bash("a", "echo old")])
+    driver.state.reset_rollback("a", 1)  # a: gen 0 -> 1，归档 a#0，历史峰值推进到 1
+    driver.state.apply_reloaded_definition(removed=["a"], added=[], gen=1, subgraphs={})
+    assert driver.state.max_gen() == 1  # 活跃节点清空，只剩历史峰值记 1
+
+    blob = driver.snapshot()
+    assert blob["state"]["gen_high_water"] == 1
+
+    restored = GraphState("g1", "wf", set(), initial_data=_state_payload("g1", blob))
+    assert restored.max_gen() == 1
+
+
+def test_reload_without_receipt_adds_node_at_current_gen(tmp_path: Path) -> None:
+    """无回执重载新增节点继承当前回滚代（非回落 gen 0），避免归档键碰撞。"""
+    driver = build_driver(tmp_path, [_bash("a", "echo old")])
+    driver.state.set_node_status("a", "passed")
+    driver.state.reset_rollback("a", 1)  # a: gen 0 -> 1，当前代 = 1
+    _pause(driver)
+    program = _translate(
+        tmp_path, "wf-new.yaml", [_bash("a", "echo old"), _bash("b", "echo new", depends_on=["a"])]
+    )
+
+    result = driver.handle_op("reload_definition", _payload(program))
+
+    assert result["added_nodes"] == ["b"]
+    assert driver.state.gen("b") == 1
 
 
 def test_reload_rejects_workspace_config_change_after_workspace_actions(

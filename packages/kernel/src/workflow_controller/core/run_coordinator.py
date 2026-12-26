@@ -766,7 +766,11 @@ class RunCoordinator:
         return await self.get_run(run_id)
 
     async def reload_run_definition(
-        self, run_id: str, program_path: Path | str | None = None
+        self,
+        run_id: str,
+        program_path: Path | str | None = None,
+        *,
+        rollback_operation_id: str | None = None,
     ) -> dict[str, Any]:
         """重读当前工作流定义并换装到现有 run（不新建 run，仅暂停态受理）。
 
@@ -794,6 +798,8 @@ class RunCoordinator:
             )
             payload["yaml_path"] = str(entry)
             payload["agents_dir_base"] = str(source.parent)
+            if rollback_operation_id is not None:
+                payload["rollback_operation_id"] = rollback_operation_id
             result = await self.request_driver_op(run_id, "reload_definition", payload)
             # 换装失败不删新冻结面：超时等未知结局下迟到成功的快照仍指向它；
             # 陈旧面统一由下次成功重载的清单推进清走

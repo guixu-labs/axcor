@@ -347,8 +347,20 @@ async def driver_op(request: Request, run_id: str) -> dict[str, Any]:
     if op == "__projection__":
         raise HTTPException(422, "保留操作名，驱动投影经 GET /state 读取")
     args = _nonempty_dict_value(body, "args")
+    reload_with_receipt = op == "reload_definition" and "rollback_operation_id" in args
+    rollback_id = _nonempty_str(args, "rollback_operation_id") if reload_with_receipt else None
+    if reload_with_receipt and rollback_id is None:
+        raise HTTPException(422, "需要非空字符串字段：rollback_operation_id")
+    program_path = _nonempty_str(args, "program_path") if reload_with_receipt else None
+    if reload_with_receipt and "program_path" in args and program_path is None:
+        raise HTTPException(422, "program_path 需为非空字符串")
+    run_api = get_core_api(request).run
     try:
-        return await get_core_api(request).run.request_driver_op(run_id, op, args)
+        if rollback_id is not None:
+            return await run_api.reload_run_definition(
+                run_id, program_path, rollback_operation_id=rollback_id
+            )
+        return await run_api.request_driver_op(run_id, op, args)
     except RunApiNotFoundError as e:
         raise HTTPException(404, f"run 不存在：{run_id}") from e
     except Exception as e:  # 应答通道回退：驱动侧任意异常不以 500 暴露
