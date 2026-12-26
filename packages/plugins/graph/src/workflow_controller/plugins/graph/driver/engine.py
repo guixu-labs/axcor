@@ -81,7 +81,7 @@ from workflow_controller.plugin.workspace import (
     WorkspaceTreeConfig,
 )
 from workflow_controller.plugins.graph import translator
-from workflow_controller.plugins.graph.driver import activity, gates, prompts, scheduler
+from workflow_controller.plugins.graph.driver import activity, gates, prompts, scheduler, verdicts
 from workflow_controller.plugins.graph.driver.activity import (
     PHASE_CONTINUE,
     PHASE_EXEC_PROC,
@@ -289,6 +289,11 @@ class GraphDriver:
             "verify_type": (act.verify or {}).get("verify_type"),
             "verify_session_id": act.verify_sid,
             "verify_reason": reason or "",
+            **(
+                {"verify_receipt": act.verify["verify_receipt"]}
+                if act.verify and "verify_receipt" in act.verify
+                else {}
+            ),
         }
 
     def decide(self, world: RunWorld, notifications: Sequence[RunNotification]) -> list[RunAction]:
@@ -1180,6 +1185,10 @@ class GraphDriver:
             if act.phase == PHASE_VERIFY_RUNNING
             else prompts.CONTINUE_PROMPT
         )
+        if act.phase == PHASE_VERIFY_RUNNING and self._json_verdict(act):
+            continue_prompt = "请继续上次验收。\n" + verdicts.instructions(
+                self._verdict_binding(act)
+            )
         act.phase = PHASE_VERIFY_CONTINUE if act.phase == PHASE_VERIFY_RUNNING else PHASE_CONTINUE
         actions.append(
             RestartSession(
@@ -1694,15 +1703,16 @@ class GraphDriver:
         """agent 验收起步：起验收成员（提示词按节点与验收配置组装）。"""
         act.phase = PHASE_VERIFY_SPAWN
         act.verify = {"verify_type": "agent"}
+        prompt = prompts.build_verifier_prompt(
+            node, ctx, workflow_system_prompt=self._program.config.get("system_prompt", "")
+        )
+        if self._json_verdict(act):
+            prompt += "\n\n" + verdicts.instructions(self._verdict_binding(act))
         actions.append(
             StartSession(
                 spec=self._member_spec(
                     name=f"graph:verify:{act.node_id}",
-                    prompt=prompts.build_verifier_prompt(
-                        node,
-                        ctx,
-                        workflow_system_prompt=self._program.config.get("system_prompt", ""),
-                    ),
+                    prompt=prompt,
                     agent_name=acc.get("verifier", ""),
                     loop_max_iter=self._options.get("max_iterations")
                     or node.get("max_iterations", 10),
@@ -1737,9 +1747,94 @@ class GraphDriver:
             )
         )
 
+    def _json_verdict(self, act: NodeActivity) -> bool:
+        """仅在显式启用结构化验收时切换判定协议。"""
+        node = self._dag_node(act.node_id) or {}
+        return (node.get("acceptance") or {}).get("verdict_format") == "json"
+
+    def _verdict_binding(self, act: NodeActivity) -> dict[str, Any]:
+        """绑定当前图、节点代次和具体尝试。"""
+        return verdicts.binding(
+            self._graph_id, self._state.gen(act.node_id), act.node_id, act.attempt
+        )
+
+    def _judge_receipt(self, act: NodeActivity, text: str, actions: list[RunAction]) -> None:
+        """校验本次裁决，在相同验收会话内请求补正。"""
+        expected = self._verdict_binding(act)
+        receipt, errors = verdicts.parse(text, expected)
+        protocol = self._state.verdict_protocol(act.node_id)
+        if protocol.get("binding") != expected:
+            protocol = {"binding": expected, "corrections": 0}
+        act.verify = {**(act.verify or {}), "verify_type": "agent"}
+        if errors:
+            corrections = int(protocol.get("corrections", 0))
+            sid = act.verify_sid or act.session_id
+            retry = bool(sid) and corrections < verdicts.MAX_CORRECTIONS
+            self._state.set_verdict_protocol(
+                act.node_id,
+                {
+                    **protocol,
+                    "errors": errors,
+                    "corrections": corrections + int(retry),
+                },
+            )
+            actions.append(
+                EmitEvent(
+                    event_type="verifier_verdict_rejected",
+                    data={
+                        **expected,
+                        "verify_session_id": sid,
+                        "errors": errors,
+                        "correction": corrections + int(retry),
+                        "will_continue": retry,
+                    },
+                )
+            )
+            if retry:
+                self.cancel_timer(act, actions)
+                act.phase = PHASE_VERIFY_CONTINUE
+                act.session_id = sid
+                act.verify_sid = sid
+                actions.append(
+                    RestartSession(
+                        session_id=sid,
+                        policy=RestartPolicy.CONTINUE,
+                        spec_override=SessionSpec(
+                            name=f"graph:verify:{act.node_id}",
+                            prompt=verdicts.correction_prompt(expected, errors),
+                            cwd=self.node_workspace(act.node_id) or str(self._work_dir),
+                        ),
+                        context_override=f"node={act.node_id}/verify",
+                    )
+                )
+                return
+            self._conclude_verify(
+                act, False, "结构化验收裁决无效，格式补正次数已耗尽：" + "; ".join(errors), actions
+            )
+            return
+        self._state.set_verdict_protocol(
+            act.node_id,
+            {
+                **protocol,
+                "receipt": receipt,
+                "errors": [],
+                "verify_session_id": act.verify_sid,
+            },
+        )
+        act.verify["verify_receipt"] = receipt
+        self._conclude_verify(
+            act,
+            receipt["verdict"] == "pass",
+            receipt["reason"] if receipt["verdict"] == "fail" else "",
+            actions,
+        )
+
     def _judge_verify(self, act: NodeActivity, text: str, actions: list[RunAction]) -> None:
         """三级判定前两级在此；无结论起二次判定 agent 分析全文（undetermined 按失败）。"""
         act.verify_text = text
+        if self._json_verdict(act):
+            self._judge_receipt(act, text, actions)
+            return
         verdict = gates.judge_verify_output(text)
         if verdict is None:
             act.phase = PHASE_VERDICT_SPAWN

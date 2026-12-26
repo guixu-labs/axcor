@@ -155,6 +155,15 @@ class GraphState:
     def status(self, node_id: str) -> str:
         return self._data["nodes"][node_id]["status"]
 
+    def verdict_protocol(self, node_id: str) -> dict[str, Any]:
+        """从快照读取当前尝试的裁决和补正次数。"""
+        with self._lock:
+            return copy.deepcopy(self._data["nodes"][node_id].get("verdict_protocol", {}))
+
+    def set_verdict_protocol(self, node_id: str, value: dict[str, Any]) -> None:
+        """和节点状态一起持久化，重启不重置预算。"""
+        self._set_node_field(node_id, "verdict_protocol", copy.deepcopy(value))
+
     def attempts(self, node_id: str) -> int:
         return self._data["nodes"][node_id].get("attempts", 0)
 
