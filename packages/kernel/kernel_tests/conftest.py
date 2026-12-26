@@ -22,6 +22,7 @@ import pytest
 
 if TYPE_CHECKING:
     from workflow_controller.core.orchestrator import Orchestrator
+    from workflow_controller.session.session import Session
 
 # 裸 pytest 直跑（未安装包）时回退包内 src（向上探测内核包根）
 _src_root = next(
@@ -68,6 +69,37 @@ def mock_session():
 
     session = Session(name="test-worker", role="worker")
     session.query = AsyncMock()
+    return session
+
+
+@pytest.fixture
+def failing_subscription_session(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Session:
+    """模拟订阅 CLI 报错后退出，让真实驱动解析事件并判断查询结果。"""
+    import asyncio
+    from unittest.mock import AsyncMock, MagicMock
+
+    from workflow_controller.config.settings import SessionConfig
+    from workflow_controller.driver.protocol import SubscriptionBinding
+    from workflow_controller.session.session import Session
+
+    binding = SubscriptionBinding(tmp_path / "subscription")
+    session = Session(
+        config=SessionConfig(
+            name="worker",
+            cwd=str(tmp_path),
+            runtime="codex_cli",
+            model="gpt-test",
+            codex_subscription_home=str(binding.home),
+        )
+    )
+    proc = MagicMock(returncode=1, wait=AsyncMock(return_value=1))
+    proc.stdout.read = AsyncMock(
+        side_effect=[b'{"type":"error","message":"subscription unavailable"}\n', b""]
+    )
+    proc.stderr.read = AsyncMock(return_value=b"")
+    monkeypatch.setenv("WORKFLOW_CONTROLLER_DRIVER", "codex_cli")
+    monkeypatch.setattr(session, "resolve_query_binding", lambda: binding)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=proc))
     return session
 
 

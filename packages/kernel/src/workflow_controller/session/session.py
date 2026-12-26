@@ -27,7 +27,12 @@ from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from workflow_controller.config.settings import SessionConfig
-from workflow_controller.driver.factory import canonical_driver_id, resolve_driver_id
+from workflow_controller.driver.factory import (
+    canonical_driver_id,
+    get_driver_class,
+    resolve_driver_id,
+    subscription_binding_error,
+)
 from workflow_controller.session.events import Event, EventType, outcome_kind_for_reason
 from workflow_controller.support.tasks import finish_before_cancel, spawn
 
@@ -37,7 +42,7 @@ if TYPE_CHECKING:
     from workflow_controller.core.auth_rotator import AuthRotator
     from workflow_controller.core.loop import LoopStatus
     from workflow_controller.driver.hooks import DriverHooks
-    from workflow_controller.driver.protocol import Driver, SubscriptionBinding
+    from workflow_controller.driver.protocol import Driver, InterruptReason, SubscriptionBinding
 
 logger = logging.getLogger(__name__)
 
@@ -337,7 +342,7 @@ class Session:
                 **({"provider_binding": binding} if binding is not None else {}),
             )
             async for event in stream:
-                driver_error = await self._process_query_event(event, driver_error)
+                driver_error = await self._process_query_event(driver, event, driver_error)
                 yield event
         except GeneratorExit:
             # 外层在 yield 处关闭查询。由 spawn 记录清理异常，避免覆盖原错误或取消。
@@ -366,10 +371,7 @@ class Session:
         self.loop_status = "no"
         self.stop_reason = "user_pause" if reason == "user_stop" else reason
         self.loop_hold = None
-        driver = self._driver
-        if driver is not None:
-            await driver.stop()
-            await driver.kill()
+        await self.interrupt_query("stop")
         # 显式停止始终发结局（STOPPED 是独立事实）；kind 按停止意图消歧
         await self.emit_outcome(outcome_kind_for_reason(reason))
 
@@ -380,16 +382,16 @@ class Session:
         set STOPPED, ``loop_status=no`` or the user-stop flag.
         """
         self.last_stop_reason = "auth_switch"
-        # Capture now: the coroutine may run after the next iteration has
-        # already installed a new driver, which must never be interrupted.
+        return self.interrupt_query("auth_switch")
+
+    def interrupt_query(self, reason: InterruptReason) -> Coroutine[Any, Any, None]:
+        """同步捕获本轮驱动，延后执行的中断不能影响下一轮。"""
         driver = self._driver
 
         async def interrupt_driver() -> None:
+            """只中断请求发出时仍在执行的查询。"""
             if driver is not None:
-                try:
-                    await driver.stop()
-                finally:
-                    await driver.kill()
+                await driver.interrupt(reason)
 
         return interrupt_driver()
 
@@ -423,10 +425,7 @@ class Session:
         self.loop_status = "no"
         self.stop_reason = "user_pause"
         self.loop_hold = None
-        driver = self._driver
-        if driver is not None:
-            await driver.stop()
-            await driver.kill()
+        await self.interrupt_query("pause")
         # 已终态再暂停不重复发（loop 侧已发过同类结局）
         if not was_terminal:
             await self.emit_outcome("paused")
@@ -553,9 +552,8 @@ class Session:
             if self._auth_rotator is not None and self.config.provider_index is not None
             else None
         )
-        home = str(binding.home) if binding is not None else None
-        if home != self.config.codex_subscription_home:
-            raise ValueError("Codex session belongs to a different authentication configuration")
+        if error := subscription_binding_error(binding, self.config.codex_subscription_home):
+            raise ValueError(error)
         return binding
 
     def _reset_execution_segment(self, *, state: SessionState = SessionState.RUNNING) -> None:
@@ -572,38 +570,23 @@ class Session:
         self.state = state
 
     def _create_driver_for_query(self, iteration: int, driver_id: str) -> Driver:
+        """首轮默认新建，显式恢复或后续轮次传入原生 ID。"""
         from workflow_controller.driver.factory import create_driver
 
-        # iteration 2+ 默认续同一原生会话（保留上下文，让 loop 多轮无缝 +
-        # handoff 有累积前提）；iteration 1 冷启动；_resume_next（用户点 Resume）强制续。
-        should_resume = self._resume_next or (iteration > 1 and self.native_session_id is not None)
-        resume_id = self.native_session_id if should_resume else None
         return create_driver(
-            driver_id,
             driver_id=driver_id,
-            cli_wrapper=getattr(self.config, "cli_wrapper", ""),
-            permission_mode=getattr(self.config, "permission_mode", "bypassPermissions"),
-            resume=resume_id,
+            resume=self.native_session_id if self._resume_next or iteration > 1 else None,
+            cli_wrapper=self.config.cli_wrapper,
+            permission_mode=self.config.permission_mode,
         )
 
-    async def _process_query_event(self, event: Event, driver_error: str) -> str:
+    async def _process_query_event(self, driver: Driver, event: Event, driver_error: str) -> str:
         self.last_activity = datetime.now(tz=UTC)
-        if event.event_type == EventType.ERROR:
-            driver_error = str(event.data.get("error", ""))
-        elif (
-            self.config.codex_subscription_home
-            and event.event_type == EventType.STEP_FINISH
-            and not event.data.get("is_error")
-        ):
-            driver_error = ""
-        reason = event.data.get("reason")
-        # 用户主动暂停/停止已拥有结局：被它杀掉的 driver 尾部残留的
-        # proc_exit 不得再改写成 failed（否则暂停会话无法按 paused 恢复）。
-        codex_proc_failed = (
-            reason == "proc_exit" and driver_error and bool(self.config.codex_subscription_home)
+        driver_error, reason = driver.query_status(
+            event,
+            driver_error,
+            interrupted=self.pause_requested or self.stop_requested,
         )
-        if codex_proc_failed and not self.pause_requested and not self.stop_requested:
-            reason = "error"
         if event.event_type == EventType.ITERATION_END and reason in ("gate_failed", "error"):
             self.state = SessionState.IDLE if reason == "gate_failed" else SessionState.FAILED
             self.loop_status = "no"
@@ -624,16 +607,19 @@ class Session:
         if provider_index is None:
             raise RuntimeError("No available provider for session")
         provider = self._auth_rotator.get_provider(provider_index)
+        clear_model = (
+            not provider.model and get_driver_class(runtime).clear_model_if_provider_omits_it
+        )
         model_stale = not self.config.model_pinned and (
             (bool(provider.model) and provider.model != self.config.model)
-            or (runtime == "codex_cli" and not provider.model and bool(self.config.model))
+            or (clear_model and bool(self.config.model))
         )
         if provider_index != self.config.provider_index or model_stale:
             self.config.provider_index = provider_index
             if provider.model:
                 self.config.model = provider.model
                 self.config.model_pinned = False
-            elif runtime == "codex_cli" and not self.config.model_pinned:
+            elif clear_model and not self.config.model_pinned:
                 self.config.model = ""
                 self.config.model_pinned = False
             if self._provider_change_callback is not None:

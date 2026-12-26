@@ -37,33 +37,6 @@ class _QueryDriver(Driver):
         """Stop the fake driver."""
 
 
-class _NonFatalProcExitDriver(_QueryDriver):
-    """产出一次非致命错误并以 proc_exit 结束的假驱动。"""
-
-    def __init__(self, session_id: str) -> None:
-        super().__init__()
-        self._session_id = session_id
-
-    async def kill(self):
-        """No-op kill for the fake driver."""
-
-    async def query(self, *args, **kwargs):
-        from workflow_controller.session.events import Event, EventType
-
-        yield Event.create(
-            session_id=self._session_id,
-            iteration=1,
-            event_type=EventType.ERROR,
-            data={"error": "non-fatal stream error"},
-        )
-        yield Event.create(
-            session_id=self._session_id,
-            iteration=1,
-            event_type=EventType.ITERATION_END,
-            data={"reason": "proc_exit"},
-        )
-
-
 async def test_codex_query_refuses_authentication_change_on_resume(monkeypatch, tmp_path):
     """A stored subscription session cannot continue under an API provider."""
     from workflow_controller.session.events import EventType
@@ -221,7 +194,7 @@ class TestSession:
 
     @pytest.mark.parametrize("user_action", ["pause", "stop"])
     async def test_codex_subscription_proc_exit_keeps_user_pause_or_stop(
-        self, monkeypatch, user_action
+        self, failing_subscription_session, user_action
     ):
         """用户主动暂停/停止后，订阅会话尾部 proc_exit 不得改写成 failed。
 
@@ -236,27 +209,19 @@ class TestSession:
         async def emit_outcome(_session, kind):
             outcomes.append(kind)
 
-        session = Session(
-            config=SessionConfig(
-                name="worker",
-                runtime="codex_cli",
-                codex_subscription_home="/subscription",
-            )
-        )
+        session = failing_subscription_session
         session.set_outcome_emitter(emit_outcome)
-        monkeypatch.setattr(session, "resolve_query_binding", lambda: None)
-        monkeypatch.setattr(
-            "workflow_controller.driver.factory.create_driver",
-            lambda *args, **kwargs: _NonFatalProcExitDriver(session.id),
-        )
 
         async for event in session.query("work"):
             if event.event_type == EventType.ERROR:
+                assert event.data["error"] == "subscription unavailable"
                 if user_action == "pause":
                     await session.pause()
                 else:
                     await session.stop()
 
+        assert event.event_type == EventType.ITERATION_END
+        assert event.data["reason"] == "proc_exit"
         assert "failed" not in outcomes
         assert session.loop_status == "no"
         assert session.stop_reason == "user_pause"
@@ -321,15 +286,17 @@ class TestSession:
             pass
         assert captured["resume"] == native_session_id
 
-    async def test_query_passes_cli_wrapper_to_driver(self, monkeypatch):
-        """验证 Session 向驱动传递 wrapper。"""
+    @pytest.mark.parametrize("cli_wrapper", ["", "cpx"])
+    async def test_query_passes_driver_id_and_options(self, monkeypatch, cli_wrapper):
+        """按会话选定的驱动创建实例，保留命令包装和权限配置。"""
         from workflow_controller.session.events import Event, EventType
 
         session = Session(
             config=SessionConfig(
                 name="worker",
                 runtime="claude_cli",
-                cli_wrapper="cpx",
+                cli_wrapper=cli_wrapper,
+                permission_mode="acceptEdits",
             )
         )
         captured: dict = {}
@@ -340,16 +307,16 @@ class TestSession:
                     session_id=session.id, iteration=1, event_type=EventType.STEP_FINISH, data={}
                 )
 
-        def fake_create_driver(runtime=None, **kwargs):
-            captured["runtime"] = runtime
+        def fake_create_driver(**kwargs):
             captured.update(kwargs)
             return _FakeDriver()
 
-        monkeypatch.setattr("workflow_controller.driver.factory.create_driver", fake_create_driver)
+        monkeypatch.setattr(factory, "create_driver", fake_create_driver)
         async for _ in session.query("prompt"):
             pass
-        assert captured["runtime"] == "claude_cli"
-        assert captured["cli_wrapper"] == "cpx"
+        assert captured["driver_id"] == "claude_cli"
+        assert captured["cli_wrapper"] == cli_wrapper
+        assert captured["permission_mode"] == "acceptEdits"
 
     async def test_driver_exception_emits_iteration_end(self, monkeypatch):
         """driver 异常（如 CLI 非零退出）由 session 层接住：ERROR 后补
@@ -426,45 +393,20 @@ class TestSession:
         session = Session(name="test", role="worker")
         killed: list[bool] = []
 
-        class _FakeDriver:
+        class _FakeDriver(_QueryDriver):
+            query = AsyncMock()
+
             async def stop(self):
-                # 复刻真实 query 的 finally：driver.stop() cancel query → finally 清 _driver
+                # 模拟 query 在 finally 中释放驱动。
                 monkeypatch.setattr(session, "_driver", None)
 
             async def kill(self):
                 killed.append(True)
 
-        monkeypatch.setattr(session, "_driver", _FakeDriver())  # type: ignore[assignment]
+        monkeypatch.setattr(session, "_driver", _FakeDriver())
         await session.stop()  # 不应抛 AttributeError
         assert session.state == SessionState.STOPPED
         assert killed == [True]  # kill 被调 → worker 进程组被 reap
-
-    async def test_query_passes_session_runtime_to_driver(self, monkeypatch):
-        """session.query 把 config.runtime 传给 create_driver，让 per-session runtime
-        生效（web 选目录后用该目录 workflow-controller.yaml 的 runtime，例如 multi-iteration 的
-        claude_cli AUQ gate）。
-        """
-        from workflow_controller.session.events import Event, EventType
-
-        session = Session(
-            name="test", role="worker", config=SessionConfig(name="test", runtime="claude_cli")
-        )
-        captured: dict = {}
-
-        class _FakeDriver(_QueryDriver):
-            async def query(self, *a, **kw):
-                yield Event.create(
-                    session_id=session.id, iteration=1, event_type=EventType.STEP_FINISH, data={}
-                )
-
-        def fake_create_driver(runtime=None, **kwargs):
-            captured["runtime"] = runtime
-            return _FakeDriver()
-
-        monkeypatch.setattr("workflow_controller.driver.factory.create_driver", fake_create_driver)
-        async for _ in session.query("prompt"):
-            pass
-        assert captured["runtime"] == "claude_cli"
 
     @pytest.mark.parametrize(
         "pinned,expected",

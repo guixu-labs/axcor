@@ -352,18 +352,16 @@ async def test_auth_switch_interrupt_captures_old_driver_without_stopping_sessio
     session = Session(config=SessionConfig(name="worker", role="worker"))
     session.state = SessionState.RUNNING
     session.loop_status = "yes"
-    old_driver = MagicMock(stop=AsyncMock(), kill=AsyncMock())
-    new_driver = MagicMock(stop=AsyncMock(), kill=AsyncMock())
+    old_driver = MagicMock(interrupt=AsyncMock())
+    new_driver = MagicMock(interrupt=AsyncMock())
     monkeypatch.setattr(session, "_driver", old_driver)
 
     interrupt = session.interrupt_for_auth_switch()
     monkeypatch.setattr(session, "_driver", new_driver)
     await interrupt
 
-    old_driver.stop.assert_awaited_once()
-    old_driver.kill.assert_awaited_once()
-    new_driver.stop.assert_not_awaited()
-    new_driver.kill.assert_not_awaited()
+    old_driver.interrupt.assert_awaited_once_with("auth_switch")
+    new_driver.interrupt.assert_not_awaited()
     assert session.state is SessionState.RUNNING
     assert session.loop_status == "yes"
 
@@ -524,6 +522,24 @@ async def test_provider_exhaustion_drains_runtime_and_persists_failed(
     assert session.id not in getattr(orchestrator, "_loop_tasks")
 
 
+async def test_unknown_driver_fails_before_default_provider_selection(
+    tmp_path, monkeypatch
+) -> None:
+    """未知驱动应在读取会话规则时失败，避免按默认规则选择供应商。"""
+    rotator = MagicMock()
+    rotator.get_default_provider_index.return_value = None
+    rotator.get_provider_count.return_value = 0
+    orchestrator = _blocking_loop_orchestrator(tmp_path, monkeypatch, auth_rotator=rotator)
+
+    with pytest.raises(ValueError, match="Unknown runtime: 'unknown'"):
+        await orchestrator.start_session_with_config(
+            SessionConfig(name="worker", cwd=str(tmp_path), runtime="unknown")
+        )
+
+    rotator.get_default_provider_index.assert_not_called()
+    assert orchestrator.pool.list_sessions() == []
+
+
 @pytest.mark.asyncio
 async def test_session_start_fails_when_no_provider_matches_runtime(
     tmp_path,
@@ -673,6 +689,31 @@ async def _assert_resume_failure_keeps_session_stopped(
         await orchestrator.resume_session(session.id)
     assert session.state is SessionState.STOPPED
     assert session.config.reviewer.provider_index is None
+
+
+@pytest.mark.parametrize(
+    "kind,raw,expected",
+    [
+        ("auth_error", "login expired", "login expired"),
+        ("auth_error", "", "Run codex login for the configured ChatGPT subscription"),
+        ("rejected", "", "ChatGPT subscription usage limit reached"),
+    ],
+)
+async def test_subscription_limit_uses_bound_driver(
+    tmp_path, monkeypatch, kind, raw, expected
+) -> None:
+    """切换全局默认驱动后，限额提示仍由会话绑定的驱动生成。"""
+    orchestrator, rotator, _, session = await _start_codex_subscription_session(
+        tmp_path, monkeypatch, home=tmp_path / "subscription"
+    )
+    rotator.rotate_bound_provider.return_value = None
+    monkeypatch.setenv("WORKFLOW_CONTROLLER_DRIVER", "claude_sdk")
+    event = Event.create(
+        session.id, 1, EventType.RATE_LIMIT, {"limit_signal": {"kind": kind}, "raw": raw}
+    )
+    assert await getattr(orchestrator, "_handle_session_limit")(event)
+    assert session.state is SessionState.FAILED
+    assert session.last_error == expected
 
 
 async def test_codex_subscription_activation_pins_home_for_resume(tmp_path, monkeypatch) -> None:

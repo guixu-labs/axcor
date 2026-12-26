@@ -20,17 +20,21 @@ import os
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal, Protocol
 
 from workflow_controller.driver.provider_env_builder import DEFAULT_PROVIDER_ENV_BUILDER
+from workflow_controller.session.events import EventType
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Callable
 
-    from workflow_controller.driver.hooks import DriverHooks
+    from workflow_controller.driver.hooks import DriverHooks, HookTarget
     from workflow_controller.driver.provider_env_builder import ProviderSettings
     from workflow_controller.driver.transcript_types import RawInteraction, TranscriptContext
     from workflow_controller.session.events import Event
+
+
+type InterruptReason = Literal["pause", "stop", "auth_switch", "registration_failed"]
 
 
 # 只读评估/探测禁用的工具基表：驱动默认评估查询与 auth 探测共用。
@@ -57,6 +61,20 @@ class SubscriptionBinding:
     home: Path
 
 
+class ProviderBindings(Protocol):
+    """驱动校验会话身份需要的只读供应商接口。"""
+
+    def get_provider_count(self) -> int:
+        """返回可选的供应商数量。"""
+        ...
+
+    def resolve_provider_binding(
+        self, provider_index: int | None, *, recorded_home: str | None = None
+    ) -> SubscriptionBinding | None:
+        """按已记录的身份查询供应商绑定。"""
+        ...
+
+
 class Driver(ABC):
     """Abstract driver for running an AI coding agent."""
 
@@ -64,6 +82,8 @@ class Driver(ABC):
     #: Claude 驱动覆写为各自默认模型，opencode 走其配置默认。
     evaluation_default_model: str = ""
     provider_env_builder = DEFAULT_PROVIDER_ENV_BUILDER
+    requires_explicit_provider = False
+    clear_model_if_provider_omits_it = False
 
     #: Stop 判 block 时 worker 是否在当前这一轮内继续。丢弃 Stop 返回值的运行时保持 False，
     #: reviewer 的反馈改由下一轮 prompt 送达。
@@ -87,6 +107,26 @@ class Driver(ABC):
     def is_running(self) -> bool:
         """True while agent is active."""
         ...
+
+    @classmethod
+    def limit_error(
+        cls, event: Event, scope: str, provider_binding: SubscriptionBinding | None
+    ) -> str:
+        """供应商无法轮换时返回会话的失败原因。"""
+        return "No available provider after rate limit"
+
+    @classmethod
+    def session_binding(
+        cls,
+        providers: ProviderBindings | None,
+        provider_index: int | None,
+        *,
+        recorded_home: str | None,
+        resuming: bool,
+        cli_wrapper: str,
+    ) -> SubscriptionBinding | None:
+        """在启动和恢复前检查供应商，默认不需要额外的认证绑定。"""
+        return None
 
     def prepare_model_and_env(
         self,
@@ -256,6 +296,28 @@ class Driver(ABC):
             ):
                 return
 
+    def query_status(
+        self, event: Event, error: str, *, interrupted: bool
+    ) -> tuple[str, str | None]:
+        """解释本轮错误和结束原因，保留原始事件供调用方转发。"""
+        if event.event_type == EventType.ERROR:
+            error = str(event.data.get("error", ""))
+        return error, event.data.get("reason")
+
+    async def interrupt(self, reason: InterruptReason) -> None:
+        """按会话控制意图结束本轮查询，保留各路径的清理顺序。"""
+        if reason == "registration_failed":
+            # 登记失败由查询任务自身处理，SDK 的 stop() 会等待该任务。
+            await self.kill()
+        elif reason == "auth_switch":
+            try:
+                await self.stop()
+            finally:
+                await self.kill()
+        else:
+            await self.stop()
+            await self.kill()
+
     @abstractmethod
     async def stop(self) -> None:
         """Kill the running agent."""
@@ -280,6 +342,13 @@ class Driver(ABC):
         access). Returns False if no row was renamed (no DB / not written yet).
         """
         return False
+
+    @staticmethod
+    def prepare_hook_validator(
+        current: Callable[[], HookTarget | None],
+    ) -> Callable[[], bool] | None:
+        """按需准备托管配置并返回只读校验回调。无需校验的驱动返回 None。"""
+        return None
 
     def refresh_hooks(  # noqa: B027
         self,

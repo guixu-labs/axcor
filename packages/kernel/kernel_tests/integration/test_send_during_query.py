@@ -18,6 +18,9 @@ from __future__ import annotations
 
 import asyncio
 
+import pytest
+from claude_agent_sdk.types import SystemMessage
+
 from workflow_controller.api.session_api import SessionAPI
 from workflow_controller.config.settings import (
     AppConfig,
@@ -27,11 +30,15 @@ from workflow_controller.config.settings import (
     SessionConfig,
 )
 from workflow_controller.core.orchestrator import Orchestrator
+from workflow_controller.driver.claude import ClaudeSDKDriver
 from workflow_controller.session.events import Event, EventType
 
 
-async def test_send_during_query_drains_before_inject_and_keeps_iteration(tmp_path) -> None:
-    """The resumed runtime consumes the new input without rewinding its counter."""
+@pytest.mark.parametrize("native_id", [None, "native"])
+async def test_send_during_query_drains_before_inject_and_keeps_iteration(
+    tmp_path, monkeypatch, native_id
+) -> None:
+    """发送新消息时，前一轮 SDK 查询应在清理完成后才被续接。"""
     config = AppConfig(
         project_dir=str(tmp_path),
         hook_server=HookServerConfig(enabled=False),
@@ -40,39 +47,65 @@ async def test_send_during_query_drains_before_inject_and_keeps_iteration(tmp_pa
     orch = Orchestrator(config, default_project_dir=tmp_path)
     first_started = asyncio.Event()
     second_started = asyncio.Event()
-    events: list[tuple[str, int, bool]] = []
-    await orch.start()
-    session = await orch.pool.create(
-        SessionConfig(name="worker", role="worker", cwd=str(tmp_path), initial_prompt="initial")
-    )
+    events = []
+    api = SessionAPI(orch)
 
-    async def query(prompt: str, iteration: int = 1):
-        events.append(("start", iteration, "User intervention: check old process" in prompt))
-        (first_started if not first_started.is_set() else second_started).set()
+    async def query(*, prompt, options, transport):
+        """只模拟 SDK 消息源，保留驱动的查询、中断和回收流程。"""
+        started = second_started if first_started.is_set() else first_started
+        events.append(("start", options.resume or None, prompt))
+        if native_id:
+            yield SystemMessage(subtype="init", data={"session_id": native_id})
+        started.set()
         try:
             await asyncio.Event().wait()
         finally:
-            events.append(("exit", iteration, False))
-        if False:
-            yield
+            events.append("exit")
 
-    session.query = query
+    interrupt = ClaudeSDKDriver.interrupt
+    kill = ClaudeSDKDriver.kill
+
+    async def record_interrupt(driver, reason):
+        """记录上层传入的中断意图。"""
+        events.append(("interrupt", reason))
+        await interrupt(driver, reason)
+
+    async def record_kill(driver):
+        """记录真实驱动完成回收的时机。"""
+        await kill(driver)
+        events.append("kill")
+
+    monkeypatch.setenv("WORKFLOW_CONTROLLER_DRIVER", "claude_sdk")
+    monkeypatch.setattr("claude_agent_sdk.query", query)
+    monkeypatch.setattr(ClaudeSDKDriver, "interrupt", record_interrupt)
+    monkeypatch.setattr(ClaudeSDKDriver, "kill", record_kill)
+    await orch.start()
     try:
-        await orch.play_session(session.id)
+        started = await api.start(str(tmp_path), prompt="initial")
+        session = orch.pool.get(str(started["session_id"]))
+        assert session is not None
         await asyncio.wait_for(first_started.wait(), timeout=5)
         assert session.is_query_active
 
         resumed = await asyncio.wait_for(
-            SessionAPI(orch).send_message(session.id, "check old process"), timeout=10
+            api.send_message(session.id, "check old process"), timeout=10
         )
         await asyncio.wait_for(second_started.wait(), timeout=5)
 
         assert resumed is True
-        assert events[:3] == [("start", 1, False), ("exit", 1, False), ("start", 2, True)]
+        expected = "User intervention: check old process"
+        assert events == [
+            ("start", None, "initial"),
+            ("interrupt", "pause"),
+            "exit",
+            "kill",
+            ("start", native_id, expected if native_id else f"initial\n\n{expected}"),
+        ]
         assert session.current_iteration == 2
         assert session.is_query_active
+        await api.stop(session.id)
+        assert events[-3:] == [("interrupt", "stop"), "exit", "kill"]
     finally:
-        await orch.stop_session(session.id)
         await orch.shutdown()
 
 
