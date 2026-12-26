@@ -227,3 +227,27 @@ def test_reload_world_op_emits_event_and_marks_changed(tmp_path: Path) -> None:
     assert result["reloaded"] is True
     assert changed is True
     assert pick(events, EmitEvent)[0].event_type == "definition_reloaded"
+
+
+def test_projection_and_checkpoint_preserve_previous_generation(tmp_path: Path) -> None:
+    """按代保留替换前的主图，重复读取不污染历史。"""
+    driver = build_driver(tmp_path, [_bash("a", "true"), _bash("b", "true", depends_on=["a"])])
+    driver.state.reset_rollback("b", 1)
+    _pause(driver)
+    program = _translate(
+        tmp_path, "new.yaml", [_bash("a", "true"), _bash("b", "true"), _bash("c", "true")]
+    )
+    driver.handle_op("reload_definition", _payload(program))
+    expected = {
+        "0": {"nodeIds": ["a", "b"], "edges": [{"from": "a", "to": "b"}]},
+        "1": {"nodeIds": ["a", "b", "c"], "edges": []},
+    }
+    projection = driver.projection()
+    assert projection["active_generation"] == 1
+    assert projection["main_topologies"] == expected
+    blob = driver.snapshot()
+    from workflow_controller.plugins.graph.plugin import _state_payload
+
+    assert _state_payload("g1", blob)["main_topologies"] == expected
+    projection["main_topologies"]["0"]["nodeIds"].clear()
+    assert driver.snapshot()["state"]["main_topologies"] == expected
