@@ -121,12 +121,14 @@ def test_recover_interrupted_cleanup_once(tmp_path: Path, cleared: bool) -> None
 
 
 def test_reject_different_workspaces_on_recovery(tmp_path: Path) -> None:
-    """回执少了一个工作区时不得把原回滚登记为成功。"""
+    """回执少了一个工作区时不得把原回滚登记为成功，原因指向证据核对。"""
     driver, action = _interrupted(tmp_path)
     assert pick(decide(driver), RetractIntegrationLine) == [action]
     note = replace(_retracted_note(INVALIDATED[:-1]), context=action.context)
     assert not pick(decide(driver, (note,)), RestoreCommitted)
-    assert _op_record(driver)["phase"] == "failed"
+    record = _op_record(driver)
+    assert record["phase"] == "failed"
+    assert record["error"] == "中断的回滚无法接续：回执失效清单与归档工作区不一致"
     assert driver.state.gen("gen") == 1
 
 
@@ -146,5 +148,7 @@ def test_recovery_does_not_clear_reassigned_workspace(tmp_path: Path) -> None:
     driver.state.set_node_workspace("gen", "gen-w1", 2, str(tmp_path))
     note = replace(_retracted_note(INVALIDATED), context=action.context)
     assert not pick(decide(driver, (note,)), RestoreCommitted)
-    assert _op_record(driver)["phase"] == "failed"
+    record = _op_record(driver)
+    assert record["phase"] == "failed"
+    assert record["error"] == "中断的回滚无法接续：当前映射与归档工作区不一致：gen"
     assert driver.state.node_workspace("gen") == ("gen-w1", 2, str(tmp_path))

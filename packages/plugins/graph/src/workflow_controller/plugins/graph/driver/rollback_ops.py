@@ -588,29 +588,31 @@ def _pending_reset(row: Mapping[str, Any]) -> bool:
     )
 
 
-def _matches_archived_workspaces(
+def _archived_workspace_mismatch(
     nodes: Mapping[str, Any],
     previous: Mapping[str, Any],
     reset: set[str],
     note: IntegrationLineRetracted | None,
-) -> bool:
-    """逐项核对旧映射和失效后的代次，允许中断前已清空部分映射。"""
+) -> str | None:
+    """逐项核对归档工作区、当前映射与回执失效清单，允许中断前已清空部分映射。"""
     expected = set()
     for node_id in reset:
         archived = previous.get(node_id, {})
         scope, epoch = archived.get("workspace_scope_id"), archived.get("workspace_scope_epoch")
         if not scope or not isinstance(epoch, int) or epoch < 1:
-            return False
+            return f"归档工作区记录不完整：{node_id}"
         current = nodes.get(node_id, {})
         mapping = current.get("workspace_scope_id"), current.get("workspace_scope_epoch", 0)
         if mapping not in ((None, 0), (scope, epoch)):
-            return False
+            return f"当前映射与归档工作区不一致：{node_id}"
         expected.add((scope, epoch + 1))
     if len(expected) != len(reset):
-        return False
-    return note is None or (
-        len(note.invalidated) == len(reset) and set(note.invalidated) == expected
-    )
+        return "归档工作区标识重复"
+    if note is not None and (
+        len(note.invalidated) != len(reset) or set(note.invalidated) != expected
+    ):
+        return "回执失效清单与归档工作区不一致"
+    return None
 
 
 class GraphRollbackController:
@@ -789,8 +791,10 @@ class GraphRollbackController:
             or self._host.state.gen(target) != record["expected_gen"]
         ):
             recovered = self._interrupted_reset(record, note)
-            if recovered is not None:
+            if isinstance(recovered, scheduler.RollbackPlan):
                 self._finish_integrated_restore(record, recovered, note, actions)
+            elif recovered is not None:
+                self._fail(record, recovered)
             elif target not in invalidated_nodes:
                 self._fail(record, "回退回执的失效集不含目标作用域（谱系对不上账）")
             else:
@@ -1016,8 +1020,13 @@ class GraphRollbackController:
 
     def _interrupted_reset(
         self, record: Mapping[str, Any], note: IntegrationLineRetracted | None = None
-    ) -> scheduler.RollbackPlan | None:
-        """识别暂停恢复时已完成换代、却在清理旧子图时中断的单目标回滚。"""
+    ) -> scheduler.RollbackPlan | str | None:
+        """识别暂停恢复时已完成换代、却在清理旧子图时中断的单目标回滚。
+
+        返回可补完的回滚计划；已确认是中断换代、但证据核对不通过时
+        返回接续失败的具体原因；未确认是中断换代的情形返回 None，调
+        用方沿用既有的失败文案。
+        """
         if (
             not self._host.maintenance_paused
             or not record.get("retract_op_id")
@@ -1058,12 +1067,14 @@ class GraphRollbackController:
         }
         children = {child for ids in discarded.values() for child in ids}
         reset = active | children
-        if (
-            not children
-            or children.intersection(nodes)
-            or not _matches_archived_workspaces(nodes, previous, reset, note)
-        ):
+        if not children:
             return None
+        overlap = children.intersection(nodes)
+        if overlap:
+            return f"中断的回滚无法接续：被丢弃的子节点仍在活动图中（{', '.join(sorted(overlap))}）"
+        mismatch = _archived_workspace_mismatch(nodes, previous, reset, note)
+        if mismatch is not None:
+            return f"中断的回滚无法接续：{mismatch}"
         return scheduler.RollbackPlan(
             target=target,
             trigger_node=target,
@@ -1080,9 +1091,11 @@ class GraphRollbackController:
     def _advance_integrated(self, record: dict[str, Any], actions: list[RunAction]) -> None:
         """已合并链的登记态推进：核验映射与代次后发集成线回退动作。"""
         drift = _target_drift(record, self._host.state)
-        if drift is not None and self._interrupted_reset(record) is None:
-            self._fail(record, drift)
-            return
+        if drift is not None:
+            recovered = self._interrupted_reset(record)
+            if not isinstance(recovered, scheduler.RollbackPlan):
+                self._fail(record, recovered if isinstance(recovered, str) else drift)
+                return
         targets = (
             RetractTarget(scope_id=record["scope_id"], checkpoint_id=record["checkpoint_id"]),
         )
