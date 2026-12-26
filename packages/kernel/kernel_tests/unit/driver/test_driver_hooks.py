@@ -19,7 +19,7 @@ import asyncio
 import pytest
 
 from workflow_controller.driver.claude import ClaudeSDKDriver
-from workflow_controller.driver.factory import get_session_policy
+from workflow_controller.driver.factory import get_driver_class
 from workflow_controller.driver.hooks import DriverHooks
 
 # ── SDK adapter: native SDK hook payload -> orchestrator handler -> back ──
@@ -101,7 +101,7 @@ def test_sdk_hooks_omits_unset_callbacks():
 @pytest.mark.parametrize("driver_id", ["claude_cli", "codex_cli"])
 def test_managed_hooks_reject_missing_target(driver_id):
     """装配时目标已消失也不能跳过校验。"""
-    validate = get_session_policy(driver_id).prepare_hook_validator(lambda: None)
+    validate = get_driver_class(driver_id).prepare_hook_validator(lambda: None)
     assert validate is not None
     assert not validate()
 

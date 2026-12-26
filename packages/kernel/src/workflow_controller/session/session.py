@@ -29,8 +29,7 @@ from uuid import uuid4
 from workflow_controller.config.settings import SessionConfig
 from workflow_controller.driver.factory import (
     canonical_driver_id,
-    create_session_driver,
-    get_session_policy,
+    get_driver_class,
     resolve_driver_id,
     subscription_binding_error,
 )
@@ -572,10 +571,11 @@ class Session:
 
     def _create_driver_for_query(self, iteration: int, driver_id: str) -> Driver:
         """首轮默认新建，显式恢复或后续轮次传入原生 ID。"""
-        resume = self._resume_next or iteration > 1
-        return create_session_driver(
-            driver_id,
-            native_session_id=self.native_session_id if resume else None,
+        from workflow_controller.driver.factory import create_driver
+
+        return create_driver(
+            driver_id=driver_id,
+            resume=self.native_session_id if self._resume_next or iteration > 1 else None,
             cli_wrapper=self.config.cli_wrapper,
             permission_mode=self.config.permission_mode,
         )
@@ -608,7 +608,7 @@ class Session:
             raise RuntimeError("No available provider for session")
         provider = self._auth_rotator.get_provider(provider_index)
         clear_model = (
-            not provider.model and get_session_policy(runtime).clear_model_if_provider_omits_it
+            not provider.model and get_driver_class(runtime).clear_model_if_provider_omits_it
         )
         model_stale = not self.config.model_pinned and (
             (bool(provider.model) and provider.model != self.config.model)

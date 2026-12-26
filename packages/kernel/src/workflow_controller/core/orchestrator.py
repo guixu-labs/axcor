@@ -104,7 +104,7 @@ from workflow_controller.core.runs import RunKind, RunNotFoundError, RunStore
 from workflow_controller.core.session_run_affiliation import SessionRunAffiliationService
 from workflow_controller.core.subagent_tracker import SubagentTracker
 from workflow_controller.driver.factory import (
-    get_session_policy,
+    get_driver_class,
     resolve_driver_id,
     subscription_binding_error,
     validate_resume,
@@ -685,7 +685,7 @@ class Orchestrator:
                 driver_id = resolve_driver_id(
                     session.config.runtime or self.config.runtime, driver_id=session.bound_driver_id
                 )
-            runtime_hook_config_valid = get_session_policy(driver_id).prepare_hook_validator(
+            runtime_hook_config_valid = get_driver_class(driver_id).prepare_hook_validator(
                 partial(self._active_hook_target, mig_session_id)
             )
         return DriverHooks(
@@ -1587,7 +1587,7 @@ class Orchestrator:
     ) -> SubscriptionBinding | None:
         """按已选驱动校验准备副本上的供应商绑定。"""
         rotator = self.auth_rotator
-        binding = get_session_policy(driver_id).session_binding(
+        binding = get_driver_class(driver_id).session_binding(
             rotator,
             config.provider_index,
             recorded_home=None if fresh else config.codex_subscription_home,
@@ -1722,9 +1722,7 @@ class Orchestrator:
             replacement = await self._ensure_replacement_provider(rotator, session, replacement)
         if replacement is None:
             driver_id = session.bound_driver_id or session.config.runtime or self.config.runtime
-            error = binding_error or get_session_policy(driver_id).limit_error(
-                event, scope, binding
-            )
+            error = binding_error or get_driver_class(driver_id).limit_error(event, scope, binding)
             await self._fail_session_after_limit(session, error)
             return True
         await self._apply_session_provider_replacement(

@@ -286,15 +286,17 @@ class TestSession:
             pass
         assert captured["resume"] == native_session_id
 
-    async def test_query_passes_cli_wrapper_to_driver(self, monkeypatch):
-        """验证 Session 向驱动传递 wrapper。"""
+    @pytest.mark.parametrize("cli_wrapper", ["", "cpx"])
+    async def test_query_passes_driver_id_and_options(self, monkeypatch, cli_wrapper):
+        """按会话选定的驱动创建实例，保留命令包装和权限配置。"""
         from workflow_controller.session.events import Event, EventType
 
         session = Session(
             config=SessionConfig(
                 name="worker",
                 runtime="claude_cli",
-                cli_wrapper="cpx",
+                cli_wrapper=cli_wrapper,
+                permission_mode="acceptEdits",
             )
         )
         captured: dict = {}
@@ -305,16 +307,16 @@ class TestSession:
                     session_id=session.id, iteration=1, event_type=EventType.STEP_FINISH, data={}
                 )
 
-        def fake_create_driver(runtime=None, **kwargs):
-            captured["runtime"] = runtime
+        def fake_create_driver(**kwargs):
             captured.update(kwargs)
             return _FakeDriver()
 
-        monkeypatch.setattr("workflow_controller.driver.factory.create_driver", fake_create_driver)
+        monkeypatch.setattr(factory, "create_driver", fake_create_driver)
         async for _ in session.query("prompt"):
             pass
-        assert captured["runtime"] == "claude_cli"
-        assert captured["cli_wrapper"] == "cpx"
+        assert captured["driver_id"] == "claude_cli"
+        assert captured["cli_wrapper"] == cli_wrapper
+        assert captured["permission_mode"] == "acceptEdits"
 
     async def test_driver_exception_emits_iteration_end(self, monkeypatch):
         """driver 异常（如 CLI 非零退出）由 session 层接住：ERROR 后补
@@ -405,33 +407,6 @@ class TestSession:
         await session.stop()  # 不应抛 AttributeError
         assert session.state == SessionState.STOPPED
         assert killed == [True]  # kill 被调 → worker 进程组被 reap
-
-    async def test_query_passes_session_runtime_to_driver(self, monkeypatch):
-        """session.query 把 config.runtime 传给 create_driver，让 per-session runtime
-        生效（web 选目录后用该目录 workflow-controller.yaml 的 runtime，例如 multi-iteration 的
-        claude_cli AUQ gate）。
-        """
-        from workflow_controller.session.events import Event, EventType
-
-        session = Session(
-            name="test", role="worker", config=SessionConfig(name="test", runtime="claude_cli")
-        )
-        captured: dict = {}
-
-        class _FakeDriver(_QueryDriver):
-            async def query(self, *a, **kw):
-                yield Event.create(
-                    session_id=session.id, iteration=1, event_type=EventType.STEP_FINISH, data={}
-                )
-
-        def fake_create_driver(runtime=None, **kwargs):
-            captured["runtime"] = runtime
-            return _FakeDriver()
-
-        monkeypatch.setattr("workflow_controller.driver.factory.create_driver", fake_create_driver)
-        async for _ in session.query("prompt"):
-            pass
-        assert captured["runtime"] == "claude_cli"
 
     @pytest.mark.parametrize(
         "pinned,expected",

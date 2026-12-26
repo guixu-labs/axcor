@@ -33,7 +33,7 @@ from workflow_controller.core.evaluator import (
 from workflow_controller.core.feedback_evaluator import FeedbackEvaluator
 from workflow_controller.core.file_changes import path_hints
 from workflow_controller.core.reviewer_service import ReviewerRuntimeConfig
-from workflow_controller.driver.factory import get_session_policy
+from workflow_controller.driver.factory import get_driver_class
 from workflow_controller.plugin.base import IterationGateResult
 from workflow_controller.plugin.file_changes import (
     FileChangeContext,
@@ -866,7 +866,7 @@ def _fill_worker_snapshot(
     if (
         config.provider_index is not None
         or auth_rotator is None
-        or get_session_policy(runtime).requires_explicit_provider
+        or get_driver_class(runtime).requires_explicit_provider
     ):
         return False
     config.provider_index = auth_rotator.get_default_provider_index(runtime)

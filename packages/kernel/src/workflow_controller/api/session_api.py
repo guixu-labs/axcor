@@ -40,7 +40,7 @@ from workflow_controller.driver.claude.transcript import (
 from workflow_controller.driver.factory import (
     SUPPORTED_CLI_WRAPPERS,
     canonical_driver_id,
-    get_session_policy,
+    get_driver_class,
     resolve_driver_id,
 )
 from workflow_controller.driver.transcript import resolve_transcript_source
@@ -1269,7 +1269,7 @@ class SessionAPI:
         rotator = getattr(self._orch, "auth_rotator", None)
         provider_index = (
             rotator.get_default_provider_index(driver_id)
-            if rotator is not None and not get_session_policy(driver_id).requires_explicit_provider
+            if rotator is not None and not get_driver_class(driver_id).requires_explicit_provider
             else None
         )
         reviewer_provider_index = (

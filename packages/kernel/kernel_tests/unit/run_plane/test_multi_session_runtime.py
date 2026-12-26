@@ -522,6 +522,24 @@ async def test_provider_exhaustion_drains_runtime_and_persists_failed(
     assert session.id not in getattr(orchestrator, "_loop_tasks")
 
 
+async def test_unknown_driver_fails_before_default_provider_selection(
+    tmp_path, monkeypatch
+) -> None:
+    """未知驱动应在读取会话规则时失败，避免按默认规则选择供应商。"""
+    rotator = MagicMock()
+    rotator.get_default_provider_index.return_value = None
+    rotator.get_provider_count.return_value = 0
+    orchestrator = _blocking_loop_orchestrator(tmp_path, monkeypatch, auth_rotator=rotator)
+
+    with pytest.raises(ValueError, match="Unknown runtime: 'unknown'"):
+        await orchestrator.start_session_with_config(
+            SessionConfig(name="worker", cwd=str(tmp_path), runtime="unknown")
+        )
+
+    rotator.get_default_provider_index.assert_not_called()
+    assert orchestrator.pool.list_sessions() == []
+
+
 @pytest.mark.asyncio
 async def test_session_start_fails_when_no_provider_matches_runtime(
     tmp_path,
