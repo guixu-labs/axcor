@@ -279,7 +279,12 @@ async def get_run_state(request: Request, run_id: str) -> dict[str, Any]:
 
 
 async def _control(
-    request: Request, run_id: str, action: str, *, payload: dict[str, Any] | None = None
+    request: Request,
+    run_id: str,
+    action: str,
+    *,
+    payload: dict[str, Any] | None = None,
+    paused: bool = False,
 ) -> dict[str, Any]:
     """组控端点公共体：受理即返回（202）；payload 仅 resume 消费（随 RESUMED 递驱动）。"""
     api = get_core_api(request)
@@ -289,7 +294,7 @@ async def _control(
         elif action == "resume":
             record = await api.run.resume(run_id, payload)
         elif action == "restart":
-            record = await api.run.restart(run_id)
+            record = await api.run.restart(run_id, paused=paused)
         else:
             record = await api.run.stop(run_id)
     except RunApiNotFoundError as e:
@@ -321,7 +326,12 @@ async def stop_run(request: Request, run_id: str) -> dict[str, Any]:
 
 @router.post("/{run_id}/restart", status_code=202)
 async def restart_run(request: Request, run_id: str) -> dict[str, Any]:
-    return await _control(request, run_id, "restart")
+    """终态工作流按需停在可编辑状态，缺省直接续跑。"""
+    body = await _read_json_object(request, optional=True)
+    paused = body.get("paused", False)
+    if not isinstance(paused, bool):
+        raise HTTPException(422, "paused 必须为布尔值")
+    return await _control(request, run_id, "restart", paused=paused)
 
 
 @router.post("/{run_id}/steer", status_code=202)
