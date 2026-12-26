@@ -480,9 +480,9 @@ class RunStore:
         """成员 session 组暂停归属记账（NULL/'user'/'run'）。"""
         await asyncio.to_thread(self._set_session_paused_by_locked, run_id, session_id, paused_by)
 
-    async def reopen(self, run_id: str) -> RunRecord:
-        """终态 run 重开：清 finished_at/error，留 reopened_at 审计，回 running。"""
-        return await asyncio.to_thread(self._reopen_locked, run_id)
+    async def reopen(self, run_id: str, *, paused: bool = False) -> RunRecord:
+        """终态 run 重开：原子写入用户暂停态或运行态，并保留重开时间。"""
+        return await asyncio.to_thread(self._reopen_locked, run_id, paused)
 
     async def attach_session(
         self,
@@ -866,8 +866,8 @@ class RunStore:
                 (paused_by, run_id, session_id),
             )
 
-    def _reopen_locked(self, run_id: str) -> RunRecord:
-        """同步面：仅终态且非 implicit 可重开，回 running 并留 reopened_at 审计。"""
+    def _reopen_locked(self, run_id: str, paused: bool) -> RunRecord:
+        """同步面：仅终态且非 implicit 可重开，按选项回到运行或用户暂停态。"""
         with self._lock, self._connect() as conn:
             row = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
             if row is None:
@@ -879,10 +879,17 @@ class RunStore:
                 )
             if current.status not in TERMINAL_STATUSES:
                 raise ValueError(f"run {run_id} 非终态（{current.status}），无从 reopen")
+            if paused and current.kind != RunKind.WORKFLOW:
+                raise ValueError("Only a workflow Run can reopen paused")
             conn.execute(
                 "UPDATE runs SET status = ?, finished_at = NULL, error = NULL,"
-                " pause_reason = NULL, reopened_at = ? WHERE run_id = ?",
-                (RunStatus.RUNNING, datetime.now(tz=UTC).isoformat(), run_id),
+                " pause_reason = ?, reopened_at = ? WHERE run_id = ?",
+                (
+                    RunStatus.PAUSED if paused else RunStatus.RUNNING,
+                    "user" if paused else None,
+                    datetime.now(tz=UTC).isoformat(),
+                    run_id,
+                ),
             )
             row = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
             return _to_record(row)

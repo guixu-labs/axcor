@@ -379,6 +379,23 @@ class TestStartAndQuery:
 
 
 class TestControlEndpoints:
+    async def test_reopen_paused_waits_for_explicit_resume(self, tmp_path):
+        """暂停重开不触发首轮执行，显式 resume 才解除派发限制。"""
+        h = Harness(tmp_path)
+        rid = await h.start_workflow()
+        await h.eventually(lambda: h.so.started)
+        root = f"/api/v1/runs/{rid}"
+        await h.client.post(root + "/stop")
+        url = root + "/restart"
+        assert (await h.client.post(url, json={"paused": "false"})).status_code == 422
+        r = await h.client.post(url, json={"paused": True})
+        assert r.status_code == 202 and r.json()["status"] == "paused"
+        assert (await h.store.get(rid)).pause_reason == "user"
+        assert (await h.client.get(root + "/state")).json()["status"] == "paused"
+        assert (await h.client.post(url, json={"paused": True})).status_code == 409
+        assert (await h.client.post(root + "/resume")).json()["status"] == "running"
+        await h.client.post(root + "/stop")
+
     async def test_full_control_cycle(self, tmp_path):
         h = Harness(tmp_path)
         run_id = await h.start_workflow()

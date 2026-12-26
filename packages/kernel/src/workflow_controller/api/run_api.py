@@ -252,10 +252,10 @@ class RunAPI:
         except RunNotFoundError as e:
             raise RunApiNotFoundError(run_id) from e
 
-    async def restart(self, run_id: str) -> RunRecord:
+    async def restart(self, run_id: str, *, paused: bool = False) -> RunRecord:
         """终态 run 重开续跑（非终态/隐式以 ValueError 拒）。"""
         try:
-            return await self._coord.restart_run(run_id)
+            return await self._coord.restart_run(run_id, paused=paused)
         except RunNotFoundError as e:
             raise RunApiNotFoundError(run_id) from e
 
