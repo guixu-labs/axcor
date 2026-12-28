@@ -39,6 +39,7 @@ REGISTERED_TOP_LEVEL_PACKAGES = frozenset(
         "core",
         "driver",
         "event",
+        "events",
         "hooks",
         "plugin",
         "plugins",
@@ -195,6 +196,7 @@ def _runtime_layer_rule(source: str, target: str) -> str | None:
         (
             "workflow_controller.driver",
             "workflow_controller.event",
+            "workflow_controller.events",
             "workflow_controller.hooks",
             "workflow_controller.store",
             "workflow_controller.watchdog",

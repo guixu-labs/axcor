@@ -137,6 +137,7 @@ type = "forbidden"
 source_modules = [
     "workflow_controller.driver",
     "workflow_controller.event",
+    "workflow_controller.events",
     "workflow_controller.hooks",
     "workflow_controller.store",
     "workflow_controller.watchdog",
