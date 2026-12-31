@@ -522,6 +522,8 @@ def build_node_history_payload(
         "verify_reason": (verify or {}).get("verify_reason"),
         "gen": info.get("gen", 0),
     }
+    if verify and verify.get("verify_receipt"):
+        payload["verify_receipt"] = verify["verify_receipt"]
     if status == "running" and (checkpoint := state.node_scope_start_checkpoint(node_id)):
         payload["checkpoint"] = checkpoint
     return payload
