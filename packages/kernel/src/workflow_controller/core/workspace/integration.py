@@ -40,7 +40,10 @@ __all__ = [
     "WorkspaceTarget",
 ]
 
+import asyncio
+import os
 import re
+import stat
 import uuid
 from dataclasses import dataclass
 from enum import StrEnum
@@ -55,7 +58,6 @@ from workflow_controller.core.workspace.repository import (
 )
 
 if TYPE_CHECKING:
-    import asyncio
     from collections.abc import Sequence
     from pathlib import Path
 
@@ -384,6 +386,12 @@ class IntegrationCoordinator:
 
     async def release_worktree(self, workspace_path: Path) -> None:
         """释放作用域工作区：移除工作树与登记元数据，分支保留。"""
+        # Git 删除失败也可能已经注销登记，因此在第一次删除前处理只读目录。
+        if (
+            workspace_path.parent == self._repository.workspaces_dir
+            and workspace_path.resolve() == workspace_path
+        ):
+            await asyncio.to_thread(_enable_cleanup, workspace_path)
         await self._run_repo_git(["worktree", "remove", "--force", str(workspace_path)])
 
     async def _first_parent_subjects(self, head: str) -> list[tuple[str, str]]:
@@ -400,17 +408,38 @@ class IntegrationCoordinator:
         self, *, base_commit: str, head: str, merge_pathspecs: Sequence[str], message: str
     ) -> str:
         """构造只含限定路径变更的提交：基准树应用限定 diff 后落提交对象。"""
-        patch = await self._run_repo_git_bytes(
-            ["diff", "--binary", base_commit, head, "--", *merge_pathspecs]
+        delta = await self._run_repo_git_bytes(
+            [
+                "diff",
+                "--raw",
+                "-z",
+                "--no-abbrev",
+                "--no-renames",
+                base_commit,
+                head,
+                "--",
+                *merge_pathspecs,
+            ]
         )
+        # 先移除旧叶子，再写入新树上的对象。文件和目录互换时，补丁的路径顺序
+        # 可能让旧文件挡住同名目录。-z 让名字中的换行、制表符仍是普通字节。
+        fields = iter(delta.removesuffix(b"\0").split(b"\0") if delta else ())
+        deletions, additions = [], []
+        for header, name in zip(fields, fields, strict=True):
+            _, mode, _, oid, _ = header[1:].split()
+            if mode == b"000000":
+                deletions.append(b"0 " + oid + b"\t" + name + b"\0")
+            else:
+                additions.append(mode + b" " + oid + b"\t" + name + b"\0")
         temp_index = self._repository.repo_dir / f"index.restrict-{uuid.uuid4().hex}"
         try:
             await self._run_repo_git(["read-tree", base_commit], index_file=temp_index)
-            await self._run_repo_git(
-                ["apply", "--cached", "--binary", "-"],
-                index_file=temp_index,
-                input_bytes=patch,
-            )
+            if delta:
+                await self._run_repo_git(
+                    ["update-index", "-z", "--index-info"],
+                    index_file=temp_index,
+                    input_bytes=b"".join(deletions + additions),
+                )
             tree = (await self._run_repo_git(["write-tree"], index_file=temp_index)).strip()
         finally:
             temp_index.unlink(missing_ok=True)
@@ -540,3 +569,11 @@ class IntegrationCoordinator:
             )
         except WorkspaceRepositoryError as exc:
             raise IntegrationCoordinatorError(str(exc)) from exc
+
+
+def _enable_cleanup(path: Path) -> None:
+    """只给私有工作树中属于当前用户的只读目录补写权限，不跟随符号链接。"""
+    for _, _, _, fd in os.fwalk(path, follow_symlinks=False):
+        info = os.fstat(fd)
+        if info.st_uid == os.geteuid() and not info.st_mode & stat.S_IWUSR:
+            os.fchmod(fd, stat.S_IMODE(info.st_mode) | stat.S_IWUSR)

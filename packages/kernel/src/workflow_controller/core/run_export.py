@@ -520,9 +520,11 @@ class RunExportService:
                 native_of[m.session_id] = m.native_session_id
         for sid, row in request.roster.items():
             if row.get("native_session_id"):
-                native_of[sid] = row["native_session_id"]
+                native_of.setdefault(sid, row["native_session_id"])
         native_roster = {
-            native_of[sid]: row for sid, row in request.roster.items() if sid in native_of
+            native_of[sid]: {**row, "native_session_id": native_of[sid]}
+            for sid, row in request.roster.items()
+            if sid in native_of and row.get("native_session_id") in (None, "", native_of[sid])
         }
         unresolved = _has_unresolved_sessions(contribution, native_of)
         run = request.run

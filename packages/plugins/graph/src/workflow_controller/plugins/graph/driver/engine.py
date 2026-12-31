@@ -1828,6 +1828,7 @@ class GraphDriver:
             actions,
             act.node_id,
             "failed",
+            attempt=act.attempt,
             failure_reason=act.executor_error,
             verify=verify_extra,
         )

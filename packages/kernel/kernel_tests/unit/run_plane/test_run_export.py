@@ -931,3 +931,14 @@ def test_tree_counts_sessions() -> None:
     assert members == 5  # workflow 成员自身也计入（s1/p1/w1/s2/s3）
     assert relations == 1
     assert sessions == 3
+
+
+async def test_export_keeps_native_binding_after_roster_changes(tmp_path: Path) -> None:
+    """会话切换时保留原 Run 的原生会话标识，不串用后来的对话。"""
+    service, store, event_store = _make_service(tmp_path)
+    run = await store.create("", "", kind=RunKind.CONTAINER)
+    await store.attach_session(run.run_id, "s1", native_session_id="original")
+    await _add_session_roster(event_store, "s1", "replacement")
+    result = await service.export_run(run.run_id)
+    doc = json.loads((Path(result["path"]) / "workflow.json").read_text())
+    assert doc["data"]["members"][0]["sessionId"] == "original"

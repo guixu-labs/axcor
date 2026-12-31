@@ -355,6 +355,24 @@ class WorkspaceRepository:
             base_commit=base_commit_after_materialize,
         )
 
+    async def recover_writer(self, path: Path, branch: str) -> None:
+        """仅修复本树登记仍指向同一分支、同一位置的已删除检出。"""
+        if path.parent != self.workspaces_dir or path.parent.resolve() != path.parent:
+            raise WorkspaceRepositoryError("工作区不是本树的直接子目录")
+        if path.is_symlink() or path.exists():
+            raise WorkspaceRepositoryError("工作区路径被占用")
+        entries = await self._run_repo_git(["worktree", "list", "--porcelain", "-z"])
+        for entry in entries.split("\0\0"):
+            fields = entry.split("\0")
+            if fields[0] != f"worktree {path}" or f"branch refs/heads/{branch}" not in fields:
+                continue
+            if any(field.startswith("locked") for field in fields):
+                raise WorkspaceRepositoryError("原工作树已锁定")
+            # 单次 --force 只放行同位置丢失的旧登记；不清除其他写者的登记。
+            await self._run_repo_git(["worktree", "add", "--quiet", "--force", str(path), branch])
+            return
+        raise WorkspaceRepositoryError("缺少与作用域一致的工作树登记")
+
     async def commit_workspace_state(self, workspace_path: Path, message: str) -> str:
         """全量暂存并提交工作区当前状态，返回提交号。"""
         await self._run_workspace_git(workspace_path, ["add", "-A", "--force"])

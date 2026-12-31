@@ -528,3 +528,47 @@ async def test_commit_pending_state_commits_gitignored_checkpointed_file(tmp_pat
     )
     assert committed_head != ws.base_commit
     assert await coordinator.changed_paths(ws.base_commit, committed_head, ()) == ["model.artifact"]
+
+
+async def test_release_readonly_directories_preserves_external_links(tmp_path: Path) -> None:
+    """释放只读产物时不改变链接指向的外部目录权限和文件。"""
+    root, repository, coordinator, refs = await _setup(tmp_path, policy=ConflictPolicy.GIT_MERGE)
+    writer = await repository.create_scope_workspace("frozen", base_commit=refs.integration_head)
+    frozen = writer.path / "cache"
+    frozen.mkdir()
+    (frozen / "file").write_text("cached")
+    (frozen / "external").symlink_to(root / "design", target_is_directory=True)
+    mode = (root / "design").stat().st_mode
+    frozen.chmod(0o555)
+    await coordinator.release_worktree(writer.path)
+    assert not writer.path.exists()
+    assert (root / "design").stat().st_mode == mode
+    assert (root / "design/base.md").is_file()
+    assert await repository.resolve_ref("refs/heads/" + writer.branch) is not None
+
+
+async def test_restricted_merge_allows_file_directory_swaps(tmp_path: Path) -> None:
+    """同一份提交同时有文件变目录和目录变文件，并排除写者本地产物。"""
+    root, repository, coordinator, _refs = await _setup(tmp_path, policy=ConflictPolicy.GIT_MERGE)
+    (root / "swap-dir").mkdir()
+    (root / "swap-dir" / "old").write_text("original")
+    base = await coordinator.commit_pending_state(
+        WorkspaceTarget(path=root, separated_env=True),
+        exclude_pathspecs=WorkspaceManifest().git_line_commit_exclude_specs(),
+        message="baseline",
+    )
+    ws = await repository.create_scope_workspace("swap", base_commit=base)
+    leaf = ws.path / "design/base.md"
+    leaf.unlink()
+    _write(leaf / "data", "new")
+    shutil.rmtree(ws.path / "swap-dir")
+    _write(ws.path / "swap-dir", "now a file")
+    _write(ws.path / "run.log", "not for integration")
+    head = await _commit_writer(coordinator, repository, ws)
+    result = await _integrate(
+        coordinator, repository, root, scope_key="swap", base=base, writer_head=head
+    )
+    assert isinstance(result, IntegrationSuccess)
+    assert (root / "design/base.md" / "data").read_text() == "new"
+    assert (root / "swap-dir").read_text() == "now a file"
+    assert (root / "run.log").read_text() == "root-log\n"

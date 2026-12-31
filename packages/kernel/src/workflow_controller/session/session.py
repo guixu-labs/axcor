@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import sqlite3
 import time
 import traceback
 from contextlib import asynccontextmanager
@@ -302,12 +303,26 @@ class Session:
     ) -> None:
         """Prepare the same project and effective provider environment used by queries."""
         _, env = self.prepare_model_and_env(driver, config=config)
-        await driver.prepare_execution(
-            Path(config.cwd) if config.cwd else None,
-            provider_binding=binding,
-            env=env,
-            hooks=hooks if hooks is not None else self._driver_hooks,
-        )
+        # 仅准备阶段重试；真正发送查询后即使丢失响应也不得重复派发。
+        for attempt in range(3):
+            try:
+                await driver.prepare_execution(
+                    Path(config.cwd) if config.cwd else None,
+                    provider_binding=binding,
+                    env=env,
+                    hooks=hooks if hooks is not None else self._driver_hooks,
+                )
+                return
+            except (ConnectionRefusedError, ConnectionResetError, sqlite3.OperationalError) as exc:
+                if isinstance(exc, sqlite3.OperationalError) and not (
+                    getattr(exc, "sqlite_errorcode", 0) & 0xFF
+                    in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}
+                    or str(exc).lower() in {"database is locked", "database table is locked"}
+                ):
+                    raise
+                if attempt == 2:
+                    raise
+                await asyncio.sleep(0.25 * (2**attempt))
 
     async def query(self, prompt: str, iteration: int = 1) -> AsyncGenerator[Event, None]:
         if self.pause_requested:

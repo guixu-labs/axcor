@@ -24,6 +24,7 @@ import json
 import logging
 import shlex
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 from workflow_controller.config.bootstrap import DEFAULT_TASK_GOAL
@@ -507,6 +508,10 @@ def build_node_history_payload(
 ) -> dict[str, Any]:
     """节点尝试档案事件数据（运行中事件附本代 scope_start 检查点引用）。"""
     info = state.snapshot()["nodes"].get(node_id, {})
+    # 验收会在选择重试分支前写历史。此刻活动节点还没进入终态，不能改动它的结束时间。
+    finished = info.get("finished_at")
+    if status == "failed" and finished is None and info.get("started_at"):
+        finished = datetime.now(tz=UTC).isoformat()
     payload: dict[str, Any] = {
         "graph_id": graph_id,
         "node_id": node_id,
@@ -516,7 +521,7 @@ def build_node_history_payload(
         "failure_reason": failure_reason,
         "output": info.get("output"),
         "started_at": info.get("started_at"),
-        "finished_at": info.get("finished_at"),
+        "finished_at": finished,
         "verify_type": (verify or {}).get("verify_type"),
         "verify_session_id": (verify or {}).get("verify_session_id"),
         "verify_reason": (verify or {}).get("verify_reason"),

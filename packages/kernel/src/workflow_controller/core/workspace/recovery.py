@@ -45,6 +45,7 @@ from workflow_controller.core.workspace.oplog import (
 from workflow_controller.core.workspace.repository import (
     ROOT_INTEGRATION_REF,
     ROOT_SEED_REF,
+    WorkspaceRepositoryError,
 )
 from workflow_controller.core.workspace.scope_tree import (
     INITIAL_EPOCH,
@@ -154,7 +155,18 @@ async def _verify_live_workspace(
     path: Path | None,
     branch: str,
 ) -> None:
-    """活动与待集成作用域的盘上核验：工作区目录与分支必须在，不在即作用域损坏。"""
+    """核对活动区；仅在原分支与原登记都可验证时重建丢失的写者目录。"""
+    if path is not None and not path.exists() and branch:
+        key = record.scope_id
+        if record.scope_epoch > 1:
+            key += f"-e{record.scope_epoch}"
+        if repository.scope_branch_for(key) == branch:
+            try:
+                await repository.recover_writer(path, branch)
+            except WorkspaceRepositoryError as exc:
+                raise WorkspaceRecoveryError(
+                    f"作用域损坏：{record.scope_id} 恢复失败：{exc}"
+                ) from exc
     if path is None or not path.exists():
         where = path if path is not None else "记录行没有工作区引用"
         raise WorkspaceRecoveryError(

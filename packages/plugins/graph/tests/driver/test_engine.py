@@ -402,6 +402,14 @@ def test_verify_failure_retry_discards_previous_members(tmp_path: Path):
     # 重排即重派（同轮调度）：新一次执行起步，节点回 running
     assert first(retried, StartSession).context == "node=a"
     assert node_status(driver, "a") == "running"
+    [failed] = [
+        event.data
+        for event in pick(retried, EmitEvent)
+        if event.event_type == "node_history" and event.data["status"] == "failed"
+    ]
+    assert failed["attempt"] == 1
+    assert failed["started_at"] <= failed["finished_at"]
+    assert driver.state.snapshot()["nodes"]["a"]["finished_at"] is None
 
 
 def test_prep_round_keeps_running_status_until_first_node(tmp_path: Path):

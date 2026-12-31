@@ -712,17 +712,26 @@ async def test_recovery_prunes_workspace_left_after_ledger_write(
     assert await site.repository.resolve_ref(f"refs/heads/scope/{key}") is not None
 
 
-@pytest.mark.parametrize("gone", ["workspace", "branch"], ids=["workspace", "branch"])
-async def test_recovery_fails_when_live_workspace_is_gone(tmp_path: Path, gone: str) -> None:
-    """活动作用域的工作区目录或分支不在盘：作用域损坏，显式失败，不推断成已废弃。"""
+async def test_recovery_recreates_writer_from_its_own_head(tmp_path: Path) -> None:
+    """丢失活动写者后恢复原分支最后一次提交，重复重启不覆盖后来写入。"""
     site = _CrashSite(tmp_path)
     await site.build()
-    if gone == "workspace":
-        shutil.rmtree(site.repository.workspaces_dir / "node-w2")
-    else:
-        # 分支被工作区检出，branch -D 会被拒：按底层引用删除
-        run_git(["update-ref", "-d", "refs/heads/scope/node-w2"], site.repository.repo_dir)
+    path = site.repository.workspaces_dir / "node-w2"
+    head = await site.repository.commit_workspace_state(path, "saved result")
+    shutil.rmtree(path)
+    await site.rebuild()
+    assert (path / "design/w2.md").read_text() == "from-w2\n"
+    assert await site.repository.resolve_ref("refs/heads/scope/node-w2") == head
+    (path / "local").write_text("pending")
+    await site.rebuild()
+    assert (path / "local").read_text() == "pending"
 
+
+async def test_recovery_fails_when_live_branch_is_gone(tmp_path: Path) -> None:
+    """分支丢失时无法确定真实版本，不得从根检出猜测。"""
+    site = _CrashSite(tmp_path)
+    await site.build()
+    run_git(["update-ref", "-d", "refs/heads/scope/node-w2"], site.repository.repo_dir)
     with pytest.raises(WorkspaceRecoveryError, match="作用域损坏：node-w2"):
         await site.rebuild()
 
