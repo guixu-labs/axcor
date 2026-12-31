@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""graph 驱动投影：状态快照 + DAG 的只读组装（schema_version=2）。
+"""graph 驱动投影：状态快照 + DAG 的只读组装（schema_version=3）。
 
 消费面两条：RunsAPI /state 的驱动投影透传与旧 /api/graph/{id} 详情——同一
 形状、同一版本号；子图 rollup、归档代拓扑与回滚边是形状的一部分，改动即
@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-PROJECTION_SCHEMA_VERSION = 2
+PROJECTION_SCHEMA_VERSION = 3
 
 
 def _dedup_strs(items: list[str]) -> list[str]:

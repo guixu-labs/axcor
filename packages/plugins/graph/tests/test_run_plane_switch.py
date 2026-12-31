@@ -206,11 +206,13 @@ async def _await_durable_node_session(env: SwitchEnv, run_id: str, node_id: str)
         await asyncio.sleep(0.02)
 
 
-# 投影协议 v2 冻结的顶层字段集与节点字段集（test_projection_shape_frozen 用）
+# 投影协议 v3 冻结的顶层字段集与节点字段集（test_projection_shape_frozen 用）
 _PROJECTION_TOP_KEYS = frozenset(
     {
         "schema_version",
         "graph_id",
+        "main_topologies",
+        "active_generation",
         "workflow",
         "description",
         "status",
@@ -918,7 +920,7 @@ class TestRunPlaneSwitch:
         assert not _table_exists("graph_node_history")
 
     async def test_projection_shape_frozen(self, tmp_path: Path):
-        # 投影协议 v2 带 description；顶层形状与节点字段集固定
+        # 投影协议 v3 包含主图历史；顶层形状与节点字段集固定
         # （消费面：/state 驱动投影透传）
         from workflow_controller.plugins.graph.projection import PROJECTION_SCHEMA_VERSION
 
@@ -930,14 +932,16 @@ class TestRunPlaneSwitch:
         )
         # 活 run：驱动投影经应答通道取回
         state = await env.coord.run_state(run_id)
-        assert state["driver"]["schema_version"] == PROJECTION_SCHEMA_VERSION == 2
+        assert state["driver"]["schema_version"] == PROJECTION_SCHEMA_VERSION == 3
 
         await _await_run_status(env, run_id, {"completed"}, timeout_s=20.0)
         detail = await env.coord.run_state(run_id)
         assert detail is not None
         projection = detail["driver"]
-        assert projection["schema_version"] == 2
+        assert projection["schema_version"] == 3
         assert set(projection) == _PROJECTION_TOP_KEYS
+        assert projection["main_topologies"] == {"0": {"nodeIds": ["b"], "edges": []}}
+        assert projection["active_generation"] == 0
         assert projection["status"] == "completed"
         assert [n["id"] for n in projection["nodes"]] == ["b"]
         assert set(projection["nodes"][0]) == _PROJECTION_NODE_KEYS

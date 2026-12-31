@@ -146,6 +146,10 @@ class _ContributionBuilder:
         for (nid, gen), record in self.records.items():
             self._node_attempts(nid, gen).note_record(record)
         self.main_nodes, self.main_edges = _load_program(request.program_dir)
+        self.history = {
+            int(gen): topo for gen, topo in (state.get("main_topologies") or {}).items()
+        }
+        self.node_sets = {gen: set(topo["nodeIds"]) for gen, topo in self.history.items()}
         self.generators = {
             nid for nid, node in self.main_nodes.items() if node.get("task_type") == "generator"
         }
@@ -347,7 +351,7 @@ class _ContributionBuilder:
             to_gen for (nid, to_gen), attempts in self.attempts.items() if nid and attempts.facts
         }
         gens |= {int(e.get("to_gen") or 0) for e in self.rollback_edges}
-        return gens
+        return gens | self.history.keys()
 
     def _instance_gens(self, nid: str) -> list[int]:
         return sorted(
@@ -391,6 +395,8 @@ class _ContributionBuilder:
 
     def _all_known_nodes(self) -> set[str]:
         nodes = set(self.main_nodes)
+        for ids in self.node_sets.values():
+            nodes.update(ids)
         for (nid, _), attempts in self.attempts.items():
             if nid and attempts.facts:
                 nodes.add(nid)
@@ -408,6 +414,11 @@ class _ContributionBuilder:
         known_from = self._known_from(nid) or 0
         instance_gens = self._instance_gens(nid)
         for gen in sorted(g for g in self.gens if g >= known_from):
+            if (
+                gen in self.node_sets
+                and (self._parent_generator(nid) or nid) not in self.node_sets[gen]
+            ):
+                continue
             attempt_numbers = self._attempt_numbers(nid, gen)
             if not attempt_numbers:
                 self._emit_vacant_member(nid, gen, instance_gens, members)
@@ -761,14 +772,17 @@ class _ContributionBuilder:
         self,
         relations_by_scope: Mapping[str | None, _SortedRelations],
     ) -> None:
-        """依赖边：主图静态边 × 各代；子图内部边按代取拓扑快照进嵌套层。"""
+        """依赖边：主图按代取定义，旧快照回退到静态边；子图内部边按代取拓扑快照进嵌套层。"""
         for gen in sorted(self.gens):
             self._append_main_edges(relations_by_scope[None], gen)
             self._append_subgraph_edges(relations_by_scope, gen)
 
     def _append_main_edges(self, relations: _SortedRelations, gen: int) -> None:
-        """单代主图静态依赖边（A/B 端按代解析，任一端缺失即跳过）。"""
-        for source, target in self.main_edges:
+        """单代主图依赖边（A/B 端按代解析，任一端缺失即跳过）。"""
+        edges = self.main_edges
+        if gen in self.history:
+            edges = [(e["from"], e["to"]) for e in self.history[gen]["edges"]]
+        for source, target in edges:
             from_id = self._upstream_id(source, gen)
             to_id = self._downstream_id(target, gen)
             if from_id and to_id:

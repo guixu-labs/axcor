@@ -29,6 +29,8 @@ rollback_ops，恢复协调器住 resume_ops。
 
 from __future__ import annotations
 
+from copy import deepcopy
+
 # 供同包与插件层复用（历史对外导入路径保持不变）
 __all__ = ["RUNNER_OPTION_KEYS", "GraphDriver", "NodeActivity", "pick_runner_options"]
 
@@ -153,6 +155,8 @@ class GraphDriver:
         # 节点」并拒绝；运行期动态合并的子图节点不在此列（随生成器重建）
         self._main_node_ids = frozenset(program.dag.all_ids())
         self._state = state
+        self._main_topologies = dict(state.snapshot().get("main_topologies") or {})
+        self._main_topologies = self._definitions()
         self._work_dir = work_dir
         self._yaml_path = yaml_path
         # 原始入参变量（翻译产物不可逆推，恢复按原入参重翻译）
@@ -404,11 +408,18 @@ class GraphDriver:
             self._stopping = True
         return []
 
+    def _definitions(self) -> dict[str, Any]:
+        """每代只保存一份主图结构。保留节点的执行代不能决定主图代次。"""
+        ids = self._main_node_ids
+        links = sorted({(a, b) for a, b in self._dag.edges if a in ids and b in ids})
+        shape = {"nodeIds": sorted(ids), "edges": [{"from": a, "to": b} for a, b in links]}
+        return {**deepcopy(self._main_topologies), str(self._state.max_gen()): shape}
+
     def projection(self) -> dict[str, Any]:
         """带 schema_version 的状态投影（详情/状态端点透传）。"""
         from workflow_controller.plugins.graph.projection import build_projection
 
-        return build_projection(
+        result = build_projection(
             self._state.snapshot(),
             self._dag,
             workflow=self._state.workflow,
@@ -417,6 +428,10 @@ class GraphDriver:
             model=self._options.get("model"),
             provider_index=self._options.get("provider_index"),
         )
+
+        result["main_topologies"] = self._definitions()
+        result["active_generation"] = self._state.max_gen()
+        return result
 
     def reconcile_projection(
         self,
@@ -453,6 +468,7 @@ class GraphDriver:
                 "nodes": snap.get("nodes", {}),
                 "rollbacks": snap.get("rollbacks", {}),
                 "rollback_edges": snap.get("rollback_edges", []),
+                "main_topologies": self._definitions(),
                 "retired_instances": snap.get("retired_instances", {}),
                 "operations": snap.get("operations", {}),
                 "gen_high_water": snap.get("gen_high_water", 0),
@@ -1972,6 +1988,7 @@ class GraphDriver:
             self._yaml_path = Path(str(yaml_path))
         agents_base = args.get("agents_dir_base")
         self._agents_dir_base = Path(str(agents_base)) if agents_base else None
+        self._main_topologies = self._definitions()
         self._program = program
         self._dag = program.dag
         self._main_node_ids = frozenset(new_ids)

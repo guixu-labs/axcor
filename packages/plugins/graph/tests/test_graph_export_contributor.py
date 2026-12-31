@@ -941,3 +941,30 @@ async def test_end_to_end_export_through_run_plane(tmp_path) -> None:
     assert (Path(again["path"]) / "workflow.json").read_bytes() == (
         bundle / "workflow.json"
     ).read_bytes()
+
+
+def test_reloaded_main_graph_uses_its_own_members_and_edges(tmp_path):
+    """合并节点后，旧代能查到从未执行的旧节点，当前代没有它的空占位。"""
+    p = _freeze_program(
+        tmp_path,
+        [
+            {"id": "a", "task_type": "bash", "command": "true"},
+            {"id": "c", "task_type": "bash", "command": "true"},
+        ],
+    )
+    history = {
+        "0": {"nodeIds": ["a", "b"], "edges": [{"from": "a", "to": "b"}]},
+        "1": {"nodeIds": ["a", "c"], "edges": []},
+    }
+    result = build_contribution(
+        _request(
+            p,
+            [],
+            {"state": {"nodes": {"a": {"gen": 0}, "c": {"gen": 1}}, "main_topologies": history}},
+        )
+    )
+    keyed = _by_key(result.members)
+    assert {(k[0], k[1]) for k in keyed} == {("a", 0), ("a", 1), ("b", 0), ("c", 1)}
+    assert [(r.from_id, r.to_id) for r in result.relations] == [
+        (keyed[("a", 0, 0, "execute")].id, keyed[("b", 0, 0, "execute")].id)
+    ]

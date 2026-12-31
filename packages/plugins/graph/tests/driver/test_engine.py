@@ -1983,7 +1983,7 @@ class TestFinishAndSnapshot:
     def test_projection_shape(tmp_path):
         driver = build_driver(tmp_path, [bash_node("a", "true", acceptance={"enabled": False})])
         projection = driver.projection()
-        assert projection["schema_version"] == 2
+        assert projection["schema_version"] == 3
         assert projection["graph_id"] == "g1"
         assert projection["description"] == ""
         assert "nodes" in projection
