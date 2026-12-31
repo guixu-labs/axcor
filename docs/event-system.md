@@ -1,5 +1,7 @@
 # Workflow Controller 事件系统
 
+本文描述当前业务使用的总线。新建的 [独立事件总线](specs/standalone-event-bus.md) 尚未接入这些路径。
+
 > 面向 Workflow Controller 开发者的事件系统参考文档。读完本文应能理解：事件从哪产生、怎么持久化、
 > 怎么分发到观察者/拦截器、怎么推到前端，以及每类事件的语义和适用场景。
 
