@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import subprocess
 import sys
 import time
@@ -145,6 +146,20 @@ def _prepare_project(tmp_path: Path) -> dict:
     }
 
 
+def _await_driver_snapshot(project: Path, run_id: str, timeout: float = 10.0) -> None:
+    """等驱动快照入库（run_driver_state 有该 run 的行）：只读打开 daemon 的 sqlite 库。"""
+    uri = f"file:{project / '.workflow-controller' / 'events.db'}?mode=ro"
+    deadline = time.monotonic() + timeout
+    while True:
+        with sqlite3.connect(uri, uri=True) as conn:
+            row = conn.execute("SELECT 1 FROM run_driver_state WHERE run_id = ?", (run_id,))
+            if row.fetchone() is not None:
+                return
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"{run_id} 驱动快照未落盘")
+        time.sleep(0.05)
+
+
 def _assert_recovered_after_restart(
     tmp_path: Path,
     port: int,
@@ -238,11 +253,13 @@ def test_standalone_backend_accepts_independent_clients(
 
         recovering = second.post("/api/v1/runs", json=spec).raise_for_status().json()
         recovering_run = f"/api/v1/runs/{recovering['run_id']}"
-        # 投影应答经 Run 队列，等待初始决策与快照落盘后再模拟异常退出。
+        # 投影应答经 Run 队列；事件先于驱动快照落盘，等快照入库后再模拟异常退出，
+        # 否则重启恢复会因无快照判失败
         state = second.get(f"{recovering_run}/state").raise_for_status().json()
         assert state["driver"]["behavior"] == "resumable", state
         bookmark = second.get(f"{recovering_run}/events").raise_for_status().json()
         assert "fake_progress" in {event["event_type"] for event in bookmark["events"]}
+        _await_driver_snapshot(tmp_path, recovering["run_id"])
         backend.kill()
         backend.wait(timeout=10)
 
