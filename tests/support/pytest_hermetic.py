@@ -191,6 +191,19 @@ def _private_working_directory(tmp_path_factory: pytest.TempPathFactory) -> Any:
     os.chdir(original)
 
 
+@pytest.fixture(autouse=True)
+def _restore_factory_config_runtime() -> Any:
+    """还原驱动的全局 runtime：boot() 经 set_config_runtime 改写进程级默认值，用例间不得互相串扰。
+
+    同样不依赖 monkeypatch 夹具，原因见上一个夹具。
+    """
+    from workflow_controller.driver import factory
+
+    with pytest.MonkeyPatch.context() as patcher:
+        patcher.setattr(factory, "_config_runtime", factory._config_runtime)
+        yield
+
+
 def pytest_sessionfinish(session: pytest.Session) -> None:
     config = session.config
     original = getattr(config, "_workflow_controller_original_environment")  # type: ignore[attr-defined]
