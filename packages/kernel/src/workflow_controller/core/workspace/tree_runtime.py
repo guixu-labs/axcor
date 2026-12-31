@@ -56,7 +56,7 @@ from workflow_controller.core.workspace.recovery import (
     rebuild_workspace_tree,
 )
 from workflow_controller.core.workspace.repository import WorkspaceRepository
-from workflow_controller.core.workspace.scope_ledger import ScopeLedgerStore
+from workflow_controller.core.workspace.scope_ledger import ScopeLedgerStore, tree_root_scope_id
 from workflow_controller.core.workspace.scope_tree import (
     ScopeRecord,
     ScopeTree,
@@ -167,7 +167,11 @@ class WorkspaceTreeRuntime:
         """
         repository = WorkspaceRepository(Path(config.root_dir), tree_id=tree_id)
         self.repository = repository
-        self.root_scope_id = f"{tree_id}-root"
+        self.root_scope_id = tree_root_scope_id(tree_id)
+        if checkpoints.root_scope_id != self.root_scope_id:
+            raise ValueError(
+                f"检查点记录绑定的是树 {checkpoints.root_scope_id}，不能装配到树 {self.root_scope_id}"
+            )
         # 作用域记录与检查点记录同库：行随动作落表，重开或崩溃后据此重建
         self.checkpoints = checkpoints
         self.ledger = ScopeLedgerStore(checkpoints.db_path, root_scope_id=self.root_scope_id)
@@ -227,7 +231,7 @@ class WorkspaceTreeRuntime:
         persist_tree_config(self.repository.tree_dir, self._config)
         # 全新建树前清掉同根的残留记录行（上一棵树回收后留在表里的）；
         # 检查点行同删：其代次随新树从头起算，旧代行会跨代污染查询面
-        await self.checkpoints.delete_for_tree(self.root_scope_id)
+        await self.checkpoints.delete_for_tree()
         await self.ledger.delete_for_tree()
         await self.manager.initialize_root(scope_id=self.root_scope_id)
 

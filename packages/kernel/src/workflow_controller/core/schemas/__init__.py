@@ -12,11 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""workflow-bundle v1 JSON Schema——导出侧权威，随包分发。
+"""内核自有的 JSON Schema 权威——导出侧自校验与随包分发读同一份文本。
 
-本模块是单一权威：导出自校验与打包进 bundle 读同一份文本，杜绝
-workflow_controller / insight 各自手写校验漂移。insight 用包内 `workflow.schema.json`
-同源校验，不在任何地方镜像或从服务拉取。
+workflow-bundle v1：随导出包分发（``workflow.schema.json``），insight 同源校验，不在任何地方
+镜像或从服务拉取。run-state-manifest v1：``state.tar.gz`` 里 ``manifest.json`` 的结构约定，
+只有清单有 Schema；导出侧不校验（产出即约定），恢复侧（B3）校验。
 """
 
 from __future__ import annotations
@@ -25,7 +25,14 @@ import json
 from pathlib import Path
 from typing import Any
 
-_SCHEMA_PATH = Path(__file__).with_name("workflow-bundle.v1.schema.json")
+_SCHEMA_DIR = Path(__file__).parent
 
-WORKFLOW_BUNDLE_SCHEMA_TEXT = _SCHEMA_PATH.read_text(encoding="utf-8")
+WORKFLOW_BUNDLE_SCHEMA_TEXT = (_SCHEMA_DIR / "workflow-bundle.v1.schema.json").read_text(
+    encoding="utf-8"
+)
 WORKFLOW_BUNDLE_SCHEMA: dict[str, Any] = json.loads(WORKFLOW_BUNDLE_SCHEMA_TEXT)
+
+RUN_STATE_MANIFEST_SCHEMA_TEXT = (_SCHEMA_DIR / "run-state-manifest.v1.schema.json").read_text(
+    encoding="utf-8"
+)
+RUN_STATE_MANIFEST_SCHEMA: dict[str, Any] = json.loads(RUN_STATE_MANIFEST_SCHEMA_TEXT)

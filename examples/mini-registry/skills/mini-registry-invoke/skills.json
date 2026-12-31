@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "plugin": "mini-registry",
+  "skills": {
+    "native": [
+      "mini-build-system",
+      "mini-blackbox-tester",
+      "mini-design-template"
+    ]
+  }
+}

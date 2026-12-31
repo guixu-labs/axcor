@@ -1,0 +1,71 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:workflow-controller:run-state-manifest:v1",
+  "title": "Run State Archive Manifest v1",
+  "description": "state.tar.gz 清单（manifest.json）的结构约定：复合版本门、run 身份、一致性、入口与逐文件摘要。导出侧不校验，恢复侧校验；格式演进升 format_version 的对应段，不在此文件上做兼容。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "format_version",
+    "versions",
+    "run_id",
+    "parent_run_id",
+    "consistency",
+    "entry",
+    "files",
+    "warnings"
+  ],
+  "properties": {
+    "format_version": {
+      "type": "string",
+      "pattern": "^kernel-[0-9]+/graph-[0-9]+/ws-[0-9]+$",
+      "description": "复合版本门 kernel-{SCHEMA_VERSION}/graph-{驱动快照 schema_version}/ws-{WORKSPACE_FORMAT_VERSION}；恢复只认相等。"
+    },
+    "versions": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kernel", "graph", "workspace"],
+      "properties": {
+        "kernel": { "type": "integer", "minimum": 1 },
+        "graph": { "type": "integer", "minimum": 0 },
+        "workspace": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "run_id": { "type": "string", "pattern": "^[0-9a-f]{12}$" },
+    "parent_run_id": {
+      "type": ["string", "null"],
+      "pattern": "^[0-9a-f]{12}$",
+      "description": "恢复产物的来源 run（runs.labels.parent_run_id）；原生 run 为 null。"
+    },
+    "consistency": { "const": "quiescent" },
+    "entry": {
+      "type": ["string", "null"],
+      "pattern": "^(?!/)(?!.*(\\.{2}(/|$))).+$",
+      "description": "入口 yaml 的相对路径：有 definition/ 时相对它（$SKILLS 根），否则相对 program/；无程序为 null。"
+    },
+    "files": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["path", "sha256", "bytes"],
+        "properties": {
+          "path": {
+            "type": "string",
+            "pattern": "^(?!/)(?!.*(\\.{2}(/|$))).+$",
+            "description": "相对 state.tar.gz 根的路径：不得是绝对路径，不得含 .. 段（恢复侧解包前的第一道门，与 tar 条目检查互为补充）。"
+          },
+          "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+          "bytes": { "type": "integer", "minimum": 0 }
+        }
+      },
+      "description": "除 manifest.json 外的全部归档文件，按 path 升序、路径唯一。"
+    },
+    "warnings": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 },
+      "description": "导出侧的诚实声明（如 inner_git_config_may_contain_credentials、agents_dir_unresolved、definition_too_large）。"
+    }
+  }
+}

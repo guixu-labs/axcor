@@ -44,7 +44,6 @@ _NEIGHBOUR_ROOT_ID = "run-2-root"
 
 async def _seed_recycled_generation(
     db_path: Path,
-    checkpoints: CheckpointStore,
     *,
     root_scope_id: str,
     scope_id: str,
@@ -62,6 +61,7 @@ async def _seed_recycled_generation(
     await tree.activate_scope(
         scope_id, workspace_ref=f"/ws/{scope_id}|scope/x", scope_base_commit="c2"
     )
+    checkpoints = CheckpointStore(db_path, root_scope_id=root_scope_id)
     for trigger in triggers:
         await checkpoints.record(
             ScopeCheckpoint(
@@ -78,23 +78,21 @@ async def _seed_recycled_generation(
                 created_at="2026-01-01T00:00:00+00:00",
             )
         )
+    checkpoints.close()
 
 
 async def test_fresh_tree_clears_stale_rows_of_previous_generation(tmp_path: Path) -> None:
     """树目录已不在而同根记录行仍在：全新建树清掉旧代检查点行与作用域行，别的树不受影响。"""
     db_path = tmp_path / "events.db"
     await RunStore(db_path).list_runs()  # 统一迁移铺 scope_checkpoints 与 scopes 表
-    checkpoints = CheckpointStore(db_path)
     await _seed_recycled_generation(
         db_path,
-        checkpoints,
         root_scope_id=_ROOT_SCOPE_ID,
         scope_id="node-a",
         triggers=(CheckpointTrigger.SCOPE_START, CheckpointTrigger.TERMINAL),
     )
     await _seed_recycled_generation(
         db_path,
-        checkpoints,
         root_scope_id=_NEIGHBOUR_ROOT_ID,
         scope_id="node-b",
         triggers=(CheckpointTrigger.SCOPE_START,),
@@ -103,22 +101,36 @@ async def test_fresh_tree_clears_stale_rows_of_previous_generation(tmp_path: Pat
     root.mkdir()
     make_user_root(root)
 
+    checkpoints = CheckpointStore(db_path, root_scope_id=_ROOT_SCOPE_ID)
     runtime = WorkspaceTreeRuntime(WorkspaceTreeConfig(root_dir=str(root)), "run-1", checkpoints)
     await runtime.initialize()
 
-    assert await checkpoints.list_for_tree(_ROOT_SCOPE_ID) == []
+    assert await checkpoints.list_for_tree() == []
     assert [(row.scope_id, row.state) for row in await runtime.ledger.list_for_tree()] == [
         (_ROOT_SCOPE_ID, ScopeState.ACTIVE)
     ]
     # 同库别的树：检查点行与作用域行原样
-    assert [row.checkpoint_id for row in await checkpoints.list_for_tree(_NEIGHBOUR_ROOT_ID)] == [
+    neighbour_checkpoints = CheckpointStore(db_path, root_scope_id=_NEIGHBOUR_ROOT_ID)
+    assert [row.checkpoint_id for row in await neighbour_checkpoints.list_for_tree()] == [
         "node-b:scope_start:e1"
     ]
+    neighbour_checkpoints.close()
     neighbour = ScopeLedgerStore(db_path, root_scope_id=_NEIGHBOUR_ROOT_ID)
     assert [row.scope_id for row in await neighbour.list_for_tree()] == [
         _NEIGHBOUR_ROOT_ID,
         "node-b",
     ]
+
+
+def test_runtime_rejects_checkpoint_store_of_another_tree(tmp_path: Path) -> None:
+    """检查点记录绑定的树根与本树不一致时在构造阶段拒绝，不做任何 I/O。"""
+    with pytest.raises(ValueError, match=_NEIGHBOUR_ROOT_ID):
+        WorkspaceTreeRuntime(
+            WorkspaceTreeConfig(root_dir=str(tmp_path / "root")),
+            "run-1",
+            CheckpointStore(tmp_path / "events.db", root_scope_id=_NEIGHBOUR_ROOT_ID),
+        )
+    assert not (tmp_path / "root").exists()
 
 
 async def test_old_git_rejects_tree_before_anything_is_written(
@@ -130,7 +142,9 @@ async def test_old_git_rejects_tree_before_anything_is_written(
     root.mkdir()
     make_user_root(root)
     runtime = WorkspaceTreeRuntime(
-        WorkspaceTreeConfig(root_dir=str(root)), "run-1", CheckpointStore(tmp_path / "events.db")
+        WorkspaceTreeConfig(root_dir=str(root)),
+        "run-1",
+        CheckpointStore(tmp_path / "events.db", root_scope_id=_ROOT_SCOPE_ID),
     )
 
     with pytest.raises(IntegrationCoordinatorError, match="git 版本过低"):

@@ -31,10 +31,12 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any
 
+from workflow_controller.plugin.run_driver import remap_path
 from workflow_controller.plugin.sdk import Plugin, RunPanelDef
 from workflow_controller.plugins.graph import exporter, translator
 from workflow_controller.plugins.graph.driver import scheduler
 from workflow_controller.plugins.graph.driver.engine import (
+    SNAPSHOT_SCHEMA_VERSION,
     GraphDriver,
     pick_runner_options,
 )
@@ -54,6 +56,57 @@ GRAPH_FORMAT = "graph-yaml@1"
 # 驱动注册表容量上界：终态/已删 run 的条目不再被触达（run_id 不复用），
 # 按插入序保留最近若干个防无界增长
 _DRIVER_CACHE_LIMIT = 128
+
+# 快照里承载绝对路径的顶层键（设计稿 §8.4 第 2 处）；入参里的两个路径变量存在才改写
+_SNAPSHOT_PATH_KEYS = ("yaml_path", "work_dir", "agents_dir_base", "user_prompt_path")
+_VARIABLE_PATH_KEYS = frozenset({"WORK_DIR", "USER_PROMPT"})
+# state 里每个实例自带作用域工作区路径的两组（第 3 处：已退役实例同理）
+_INSTANCE_GROUPS = ("nodes", "retired_instances")
+
+
+def rebase_snapshot(blob: Mapping[str, Any], path_map: Mapping[str, str]) -> dict[str, Any]:
+    """RunDriverRebaser：按旧 → 新路径映射改写快照里的路径字段（§8.4 第 2、3 处）。
+
+    只构造新 dict、不改写入参：顶层浅拷贝，触及的 variables / state / 实例逐层拷贝——
+    归档原件在调用前后深相等（恢复服务还要拿它做比对与重试）。
+    """
+    rebased = {**blob}
+    for key in _SNAPSHOT_PATH_KEYS:
+        if rebased.get(key):
+            rebased[key] = remap_path(str(rebased[key]), path_map)
+    variables = rebased.get("variables")
+    if isinstance(variables, dict):
+        rebased["variables"] = {
+            key: (
+                remap_path(value, path_map)
+                if key in _VARIABLE_PATH_KEYS and isinstance(value, str)
+                else value
+            )
+            for key, value in variables.items()
+        }
+    state = rebased.get("state")
+    if isinstance(state, dict):
+        rebased["state"] = {
+            **state,
+            **{
+                group: _rebase_instances(state[group], path_map)
+                for group in _INSTANCE_GROUPS
+                if isinstance(state.get(group), dict)
+            },
+        }
+    return rebased
+
+
+def _rebase_instances(instances: Mapping[str, Any], path_map: Mapping[str, str]) -> dict[str, Any]:
+    """一组实例各自改写 workspace_path（没有该字段的实例原样引用）。"""
+    return {
+        node_id: (
+            {**info, "workspace_path": remap_path(str(info["workspace_path"]), path_map)}
+            if isinstance(info, dict) and info.get("workspace_path")
+            else info
+        )
+        for node_id, info in instances.items()
+    }
 
 
 def _decode_driver_params(params: dict[str, str]) -> dict[str, Any]:
@@ -126,6 +179,8 @@ class GraphDriverFactory:
     """graph-yaml@1 驱动工厂：经插件供给/恢复正规驱动。"""
 
     discard_terminal_sessions_at_boot = True
+    # RunDriverSnapshotVersion：本版快照的 schema 版本（与 engine.snapshot 写出的值同源）
+    snapshot_schema_version = SNAPSHOT_SCHEMA_VERSION
 
     def __init__(self, plugin_lookup: Any) -> None:
         # 协调器在 boot 期冻结工厂集，插件 toggle 重载换新实例后构造期
@@ -142,6 +197,11 @@ class GraphDriverFactory:
     def export_contribution(request: Any) -> Any:
         """导出贡献：快照+事件+冻结程序翻译为 workflow bundle 方言。"""
         return exporter.build_contribution(request)
+
+    @staticmethod
+    def resolve_export_resources(request: Any) -> Any:
+        """状态导出资源面：agents 目录按运行时同一翻译规则解析（复用 translator）。"""
+        return exporter.resolve_resources(request)
 
     def create(
         self,
@@ -164,6 +224,11 @@ class GraphDriverFactory:
     def reload_definition(self, run: Any, driver: GraphDriver, source: Path) -> dict[str, Any]:
         """重读当前工作流定义（工厂侧 I/O）：翻译与子图预案，不换驱动实例。"""
         return self._plugin().reload_definition(run, driver, Path(source))
+
+    @staticmethod
+    def rebase_snapshot(blob: Mapping[str, Any], path_map: Mapping[str, str]) -> dict[str, Any]:
+        """状态归档恢复的路径改写（RunDriverRebaser）：纯函数，不经插件实例。"""
+        return rebase_snapshot(blob, path_map)
 
     def _plugin(self) -> Any:
         """解析当前活跃插件实例。"""

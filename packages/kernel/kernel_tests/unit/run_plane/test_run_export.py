@@ -22,6 +22,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import random
+import tracemalloc
 import zipfile
 from datetime import UTC
 from pathlib import Path
@@ -37,7 +39,9 @@ from workflow_controller.core.run_export import (
     RunExportService,
     _iso_utc,
     _publish_bundle,
+    _zip_entry_info,
     validate_bundle,
+    write_bundle_zip,
 )
 from workflow_controller.core.runs import RunKind, RunStatus, RunStore
 from workflow_controller.core.schemas import WORKFLOW_BUNDLE_SCHEMA, WORKFLOW_BUNDLE_SCHEMA_TEXT
@@ -867,6 +871,61 @@ async def test_zip_failure_maps_to_export_failed(
     )
     assert (bundle / "workflow.json").is_file()
     assert not list(bundle.parent.glob(".tmp-*"))
+
+
+def _bundle_dir(root: Path, *, state_bytes: int) -> Path:
+    """运行包目录的缩影：workflow.json、schema、嵌套的会话单元、空文件，与一个固定种子的伪随机
+    state.tar.gz（不可压缩，跨多个 64 KiB 块）。"""
+    bundle = root / "bundle"
+    unit = bundle / "sessions" / "ses_native1.native"
+    unit.mkdir(parents=True)
+    (bundle / "workflow.json").write_bytes(b'{"schema": "workflow-bundle"}\n')
+    (bundle / "workflow.schema.json").write_bytes(b'{"type": "object"}\n')
+    (unit / "ses_native1.jsonl").write_bytes(b'{"type":"session_meta"}\n' * 500)
+    (unit / "ses_native1.meta.json").write_bytes(b"{}\n")
+    (bundle / "empty.bin").touch()
+    rnd = random.Random(20261231)
+    with (bundle / "state.tar.gz").open("wb") as fh:
+        for offset in range(0, state_bytes, 64 * 1024):
+            fh.write(rnd.randbytes(min(64 * 1024, state_bytes - offset)))
+    return bundle
+
+
+def _zip_readall_reference(bundle_dir: Path, archive_path: Path) -> None:
+    """整读后 writestr 的写法，作为逐字节比对的参照。"""
+    with zipfile.ZipFile(archive_path, "w", zipfile.ZIP_DEFLATED) as zf:
+        for path in sorted(p for p in bundle_dir.rglob("*") if p.is_file()):
+            zf.writestr(_zip_entry_info(path, bundle_dir), path.read_bytes())
+
+
+@pytest.mark.parametrize("zip64_limit", [zipfile.ZIP64_LIMIT, 1024])
+def test_write_bundle_zip_is_bytewise_same_as_readall_writestr(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, zip64_limit: int
+) -> None:
+    """流式写入（ZipFile.open(…, "w") + copyfileobj）与整读后 writestr 的 zip 逐字节相同：
+    deflate 分块喂与一次喂完输出一致。ZIP64_LIMIT 调小强制走 zip64 分支同样一致——开流前按
+    stat 定 file_size，zip64 判定与 writestr 同据。"""
+    monkeypatch.setattr(zipfile, "ZIP64_LIMIT", zip64_limit)
+    bundle = _bundle_dir(tmp_path, state_bytes=3 * 1024 * 1024)
+    streamed, reference = tmp_path / "streamed.zip", tmp_path / "reference.zip"
+    write_bundle_zip(bundle, streamed)
+    _zip_readall_reference(bundle, reference)
+    assert streamed.read_bytes() == reference.read_bytes()
+
+
+def test_write_bundle_zip_does_not_load_state_archive_into_memory(tmp_path: Path) -> None:
+    """打 zip 期间 state.tar.gz 不整读进内存：64 MB 的随机成员，Python 堆峰值远小于它；
+    改回 read_bytes 即红。"""
+    bundle = _bundle_dir(tmp_path, state_bytes=64_000_000)
+    archive = tmp_path / "bundle.zip"
+    tracemalloc.start()
+    try:
+        write_bundle_zip(bundle, archive)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert archive.stat().st_size >= 64_000_000  # 随机内容不可压缩
+    assert peak < 16 * 1024 * 1024, f"打 zip 期间 Python 堆峰值 {peak} 字节"
 
 
 async def test_export_lock_slots_reclaimed_across_runs(tmp_path: Path) -> None:

@@ -28,12 +28,17 @@ import yaml
 
 from workflow_controller.core.run_coordinator import RunConfig
 from workflow_controller.core.run_export import (
+    STATE_EXPORT_REFUSAL_TEXT as STATE_EXPORT_REFUSAL_TEXT,
+)
+from workflow_controller.core.run_export import (
     RunExportFailedError,
     RunExportRefusedError,
     export_refusal_reason,
 )
+from workflow_controller.core.run_restore import RestoreIncompatibleError, RestoreWorkdirError
 from workflow_controller.core.runs import (
     MemberResumeDeniedError,
+    RestoreConflictError,
     RunNotFoundError,
     SessionNotInRunError,
 )
@@ -70,6 +75,14 @@ class RunApiExportRefusedError(ValueError):
     """导出形态拒绝（隐式 run / pending 无事实；路由层经同步拒绝门提前 409）。"""
 
 
+class RunApiRestoreIncompatibleError(ValueError):
+    """归档与本 controller 不兼容、已损坏或没有 state.tar.gz（路由层 422；零写入）。"""
+
+
+class RunApiRestoreConflictError(RuntimeError):
+    """恢复冲突：成员会话已在本库、工作目录有未提交改动或被活动 run 占用（路由层 409）。"""
+
+
 # 兼容别名：N818 改名前的公共异常名，存量 import/except 仍依赖；
 # 确认下游已全部迁移到 *Error 名后删除。
 RunApiNotFound = RunApiNotFoundError
@@ -80,7 +93,7 @@ RunApiExportRefused = RunApiExportRefusedError
 
 
 def run_record_to_dict(run: RunRecord) -> dict[str, Any]:
-    """账面行的对外形状（label 取 labels.name 键）。"""
+    """run 记录行的对外形状（label 取 labels.name 键；labels 原样透出，血统键如 parent_run_id / origin 由此可见）。"""
     return {
         "run_id": run.run_id,
         "kind": run.kind,
@@ -89,6 +102,7 @@ def run_record_to_dict(run: RunRecord) -> dict[str, Any]:
         "program_ref": run.program_ref,
         "params": dict(run.params),
         "label": run.labels.get("name") or None,
+        "labels": dict(run.labels),
         "work_dir": run.work_dir,
         "max_parallel": run.max_parallel,
         "pause_reason": run.pause_reason,
@@ -126,6 +140,11 @@ class RunAPI:
     def export_refusal_reason(run: RunRecord) -> str | None:
         """run 形态拒绝的同步判定（路由层早期 409 用）；与 core 导出入口同一策略。"""
         return export_refusal_reason(run)
+
+    def export_state_refusal_reason(self, run: RunRecord) -> str | None:
+        """带状态导出的同步拒绝判定（路由层早期 409 用）：运行中 → "running"，没有私有仓 →
+        "no_workspace"；与 core 导出入口同一策略（私有仓在不在由协调器看）。"""
+        return self._coord.export_state_refusal_reason(run)
 
     @staticmethod
     def _read_format(program_path: Path | str) -> str:
@@ -281,14 +300,19 @@ class RunAPI:
         archive: bool = False,
         progress_cb: Callable[[int, int], None] | None = None,
         archive_name: str | None = None,
+        with_state: bool = False,
     ) -> dict[str, Any]:
-        """导出 run 为 workflow bundle（幂等覆盖；形态拒绝为 409）。"""
+        """导出 run 为 workflow bundle（幂等覆盖；形态拒绝为 409）。
+
+        with_state 多产出一个 ``state.tar.gz``（运行中 → RunApiExportRefusedError）。
+        """
         try:
             return await self._coord.export_run(
                 run_id,
                 archive=archive,
                 progress_cb=progress_cb,
                 archive_name=archive_name,
+                with_state=with_state,
             )
         except RunNotFoundError as e:
             raise RunApiNotFoundError(run_id) from e
@@ -296,6 +320,30 @@ class RunAPI:
             raise RunApiExportRefusedError(str(e)) from e
         except RunExportFailedError as e:
             raise RunApiExportFailedError(str(e)) from e
+
+    async def restore_run(
+        self, source: Path | str, *, work_dir: str | None = None, reset: bool = False
+    ) -> dict[str, Any]:
+        """把状态归档（运行包目录或 state.tar.gz 本身）恢复为暂停态的新 run，返回回执。
+
+        回执在 ``RestoreResult`` 之上附恢复后的 ``status``：首轮维护 decide 失败时 run 已落
+        ``failed``，而恢复五步本身仍算完成，调用方据 status 一眼可见。
+        """
+        self._check_work_dir_outside_runs_root(work_dir)
+        try:
+            result = await self._coord.restore_run(Path(source), work_dir=work_dir, reset=reset)
+        except RestoreIncompatibleError as e:
+            raise RunApiRestoreIncompatibleError(str(e)) from e
+        except (RestoreConflictError, RestoreWorkdirError) as e:
+            raise RunApiRestoreConflictError(str(e)) from e
+        run = await self.get_run(result.run_id)
+        return {
+            "run_id": result.run_id,
+            "parent_run_id": result.parent_run_id,
+            "work_dir": result.work_dir,
+            "warnings": list(result.warnings),
+            "status": run.status,
+        }
 
     async def pause_session(self, run_id: str, session_id: str) -> None:
         """成员级暂停（记账用户档）。"""

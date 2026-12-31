@@ -34,6 +34,7 @@ import functools
 import logging
 import shutil
 import threading
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 from workflow_controller.core import run_coordinator_helpers as _rc_helpers
@@ -60,9 +61,12 @@ from workflow_controller.core.run_coordinator_helpers import (
 from workflow_controller.core.run_coordinator_helpers import (
     next_loop_state as next_loop_state,
 )
+from workflow_controller.core.run_export import RunStateExportingError, export_state_refusal_reason
 from workflow_controller.core.run_host import KILL_GRACE_S as KILL_GRACE_S
 from workflow_controller.core.run_host import STOP_DRAIN_TIMEOUT_S as STOP_DRAIN_TIMEOUT_S
 from workflow_controller.core.run_host import RunHost
+from workflow_controller.core.run_restore import RunRestoreService
+from workflow_controller.core.run_state_export import WorkspaceArchiveHooks
 from workflow_controller.core.runs import (
     MemberResumeDeniedError,
     RunKind,
@@ -96,6 +100,11 @@ from workflow_controller.core.workspace.claims import (
     ClaimRejectedError,
 )
 from workflow_controller.core.workspace.manager import RetractTarget, ScopeQuiesceFailedError
+from workflow_controller.core.workspace.repository import (
+    WorkspaceRepository,
+    WorkspaceRepositoryError,
+)
+from workflow_controller.core.workspace.scope_ledger import tree_root_scope_id
 from workflow_controller.core.workspace.tree_runtime import WorkspaceTreeRuntime, load_tree_config
 from workflow_controller.plugin.run_driver import (
     START_LIKE_ACTIONS,
@@ -135,12 +144,20 @@ from workflow_controller.watchdog.fault import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping
+    from collections.abc import (
+        Awaitable,
+        Callable,
+        Collection,
+        Iterable,
+        Iterator,
+        Mapping,
+        Sequence,
+    )
     from concurrent.futures import Future, ThreadPoolExecutor
-    from pathlib import Path
 
     from workflow_controller.core.orchestrator import Orchestrator, SessionFacts
     from workflow_controller.core.run_export import RunExportService
+    from workflow_controller.core.run_restore import RestoreResult, RestoreWorkspace
     from workflow_controller.core.runs import RunRecord, RunStore, SessionRunAffiliationRecord
     from workflow_controller.core.session_run_affiliation import (
         SessionRunAffiliation,
@@ -152,6 +169,9 @@ if TYPE_CHECKING:
     from workflow_controller.plugin.run_driver import RunDriver, RunDriverFactory
 
 logger = logging.getLogger(__name__)
+
+# 带状态导出时要打 WIP 的作用域状态：有 worktree 的活动 / 待集成作用域（根检出的未提交状态由集成线承接）
+_STATE_LIVE = (ScopeState.ACTIVE, ScopeState.AWAITING_INTEGRATION)
 
 DECIDE_TIMEOUT_S = 60.0  # 单轮驱动调用（decide/snapshot 等）的超时上界
 _OP_DRIVER_WAIT_S = (
@@ -507,7 +527,7 @@ class _RecoveryService:
         await self._orch.ensure_reviewer_snapshot(session_id)
 
     async def _recover_run(self, run: RunRecord, *, disabled: frozenset[str]) -> None:
-        """单 run 恢复管线：分类判定 → 无驱动 run 状态重算 → 驱动重建 → 续跑。"""
+        """单 run 恢复流程：分类判定 → 无驱动 run 状态重算 → 驱动重建并续跑（recover_run）。"""
         if run.status == RunStatus.PENDING:
             if "classify" not in disabled:
                 # start_run 的异常防护已同步回滚，此处兜底进程崩溃：
@@ -526,23 +546,33 @@ class _RecoveryService:
             return
         if "restore" in disabled:
             return
+        try:
+            await self.recover_run(run, spawn="resume" not in disabled)
+        except RuntimeError as reason:
+            await self._fail(run, str(reason))
+
+    async def recover_run(self, run: RunRecord, *, spawn: bool = True) -> RunDriver:
+        """单 run 的驱动重建——boot 恢复与状态归档恢复共用的唯一实现（"boot 恢复单路径"不破）：
+        取最新快照 → 取成员列表 → 工厂 restore → 拉起 run 任务（成员列表随运行时登记）。
+
+        记录为暂停态时拉起的运行时停在暂停轮、只应答控制与驱动操作，不推进节点；
+        ``spawn=False`` 只重建驱动实例。无法重建时抛 ``RuntimeError``，落账方式由调用方
+        决定（boot 恢复标 failed；恢复服务回滚本次导入并按 ``RestoreIncompatibleError`` 拒绝）。
+        """
         factory = self._factories.get(run.format)
         if factory is None:
-            await self._fail(run, f"格式 {run.format} 没有驱动工厂")
-            return
+            raise RuntimeError(f"格式 {run.format} 没有驱动工厂")
         blob = await self._run_store.load_driver_state(run.run_id)
         if blob is None:
-            await self._fail(run, "无驱动快照，无法恢复")
-            return
+            raise RuntimeError("无驱动快照，无法恢复")
         try:
             sessions = await self._coord.list_run_sessions(run.run_id)
             driver = await self._guarded_call(
                 run.format, factory.restore, run, blob, list(sessions)
             )
         except Exception as e:
-            await self._fail(run, f"unrecoverable: {e}")
-            return
-        if "resume" not in disabled:
+            raise RuntimeError(f"unrecoverable: {e}") from e
+        if spawn:
             self._spawner(
                 run.run_id,
                 run.format,
@@ -550,7 +580,8 @@ class _RecoveryService:
                 max_parallel=run.max_parallel,
                 session_ids=[m.session_id for m in sessions],
             )
-            logger.info("boot 恢复 run %s（status=%s）", run.run_id, run.status)
+            logger.info("恢复 run %s（status=%s）", run.run_id, run.status)
+        return driver
 
     async def _fail(self, run: RunRecord, reason: str) -> None:
         logger.error("boot 恢复 run %s 失败：%s", run.run_id, reason)
@@ -615,6 +646,10 @@ class RunCoordinator:
         )
         self._export_service: RunExportService | None = None
         self._export_service_guard = threading.Lock()
+        # run 级状态锁：带状态导出全程持有，控制动作期间非阻塞探测（threading.Lock 而非
+        # asyncio.Lock 的理由同 run_export._ExportLockSlot：导出在后台线程的独立 loop 里跑）
+        self._state_locks: dict[str, threading.Lock] = {}
+        self._state_locks_guard = threading.Lock()
         self._runtimes: dict[str, RunRuntime] = {}
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self._workspace_trees: dict[str, WorkspaceTreeRuntime] = {}
@@ -624,6 +659,10 @@ class RunCoordinator:
         # 重载定义串行锁：冻结/换装/入口清单推进为一次原子序列，防并发
         # 重载把对方尚未换装完成的冻结面当陈旧面清走
         self._reload_lock = asyncio.Lock()
+        # 恢复全局互斥：五步全程串行（占用检查、journal 清理、物化、记录导入、运行时登记）。
+        # asyncio.Lock 而非 threading.Lock：恢复只在主 loop 的请求协程里跑，不像带状态导出
+        # 在后台线程的独立事件循环里跑
+        self._restore_lock = asyncio.Lock()
         # stop 受理标记：_spawn 同步复查，关闭 mint→spawn 窗口竞态
         # （标记在 _spawn 拒绝拉起或 run 任务退出时清除）
         self._stop_marked: set[str] = set()
@@ -708,8 +747,9 @@ class RunCoordinator:
         archive: bool = False,
         progress_cb: Callable[[int, int], None] | None = None,
         archive_name: str | None = None,
+        with_state: bool = False,
     ) -> dict[str, Any]:
-        """导出 run 为 workflow bundle，产物落 run 根 export/。"""
+        """导出 run 为 workflow bundle，产物落 run 根 export/；with_state 多一个 state.tar.gz。"""
         if self._export_service is None:
             # 惰性装配：不导出不触事件库；全局 runtime 只在首次导出解析。
             # 后台导出线程各自持独立事件循环并发首导，须以线程锁守卫
@@ -723,13 +763,107 @@ class RunCoordinator:
                         self._driver_factories.get,
                         self._guarded_factory_call,
                         self._orch.config,
+                        WorkspaceArchiveHooks(
+                            tree_dir=self._state_tree_dir,
+                            archive_wip=self._archive_state_wip,
+                            archive_bundle=self._archive_state_bundle,
+                            read_seed_file=self._read_state_seed_file,
+                        ),
                     )
-        return await self._export_service.export_run(
-            run_id,
-            archive=archive,
-            progress_cb=progress_cb,
-            archive_name=archive_name,
+        # 带状态导出全程持 run 级锁：切片、WIP 提交与 bundle 分属不同时点，期间受理
+        # resume/stop 会导出跨时点的混合状态或因作用域工作区被移除而失败。锁经
+        # to_thread 阻塞等处理中的控制动作做完；本等待同样不可取消（约束与
+        # RunExportService.export_run 处相同）。不带 with_state 的时点快照不持锁。
+        state_lock = self._state_lock(run_id) if with_state else None
+        if state_lock is not None:
+            await asyncio.to_thread(state_lock.acquire)
+        try:
+            return await self._export_service.export_run(
+                run_id,
+                archive=archive,
+                progress_cb=progress_cb,
+                archive_name=archive_name,
+                with_state=with_state,
+            )
+        except RunNotFoundError:
+            if state_lock is not None:
+                self._drop_state_lock(run_id)  # run 不在账：为它建的锁条目不留下
+            raise
+        finally:
+            if state_lock is not None:
+                state_lock.release()
+
+    def _state_lock(self, run_id: str) -> threading.Lock:
+        """run 级状态锁（惰性建，后台线程并发首触须以 guard 守护 check-then-set）。"""
+        with self._state_locks_guard:
+            lock = self._state_locks.get(run_id)
+            if lock is None:
+                lock = self._state_locks[run_id] = threading.Lock()
+            return lock
+
+    def _drop_state_lock(self, run_id: str) -> None:
+        """回收 run 级状态锁条目（run 不在账或已删除）。"""
+        with self._state_locks_guard:
+            self._state_locks.pop(run_id, None)
+
+    @contextlib.contextmanager
+    def _quiescent(self, run_id: str) -> Iterator[None]:
+        """控制动作的静默守卫：带状态导出持 run 级锁期间同步拒绝，不等待。"""
+        lock = self._state_lock(run_id)
+        if not lock.acquire(blocking=False):
+            raise RunStateExportingError(run_id)
+        try:
+            yield
+        except RunNotFoundError:
+            self._drop_state_lock(run_id)  # run 不在账：守卫为它建的锁条目不留下
+            raise
+        finally:
+            lock.release()
+
+    # ── 带状态导出的私有仓动作（唯一执行手：工作区核心只经这里触达）──
+
+    def export_state_refusal_reason(self, run: RunRecord) -> str | None:
+        """带状态导出的同步拒绝原因（路由同步门与核心入口共用）：运行中 → ``running``；
+        没有私有仓（未开启工作区隔离）→ ``no_workspace``。"""
+        return export_state_refusal_reason(
+            run, has_workspace=self._state_repository(run) is not None
         )
+
+    def _state_repository(self, run: RunRecord) -> WorkspaceRepository | None:
+        """run 的工作区私有仓；无 work_dir 或私有仓不在（未开启工作区隔离）时为 None。"""
+        if not run.work_dir:
+            return None
+        repository = WorkspaceRepository(Path(run.work_dir), run.run_id)
+        return repository if repository.repo_dir.is_dir() else None
+
+    def _state_tree_dir(self, run: RunRecord) -> Path | None:
+        repository = self._state_repository(run)
+        return repository.tree_dir if repository is not None else None
+
+    async def _archive_state_wip(
+        self, run: RunRecord, scope_rows: Sequence[Mapping[str, Any]]
+    ) -> None:
+        """活动 / 待集成的非根作用域逐个打 WIP 提交到 refs/archive/<作用域>/wip（不动作用域分支）。"""
+        repository = self._state_repository(run)
+        if repository is None:
+            return
+        for row in scope_rows:
+            if row["scope_kind"] == ScopeKind.ROOT or row["state"] not in _STATE_LIVE:
+                continue
+            path, _, _ = str(row["workspace_ref"] or "").rpartition("|")
+            if path:
+                await repository.archive_wip(str(row["scope_id"]), Path(path))
+
+    async def _archive_state_bundle(self, run: RunRecord, dest: Path) -> None:
+        repository = self._state_repository(run)
+        if repository is not None:
+            await repository.archive_bundle(dest)
+
+    async def _read_state_seed_file(self, run: RunRecord, relative_path: str) -> bytes | None:
+        repository = self._state_repository(run)
+        if repository is None:
+            return None
+        return await repository.read_seed_file(relative_path)
 
     async def pause_run(self, run_id: str) -> RunRecord:
         """暂停 run（经组控引擎）。"""
@@ -737,11 +871,13 @@ class RunCoordinator:
 
     async def resume_run(self, run_id: str, payload: Mapping[str, Any] | None = None) -> RunRecord:
         """恢复 run（经组控引擎）；payload 随 RESUMED 通知透传给驱动。"""
-        return await self._group_control.resume_run(run_id, payload)
+        with self._quiescent(run_id):
+            return await self._group_control.resume_run(run_id, payload)
 
     async def stop_run(self, run_id: str) -> RunRecord:
         """终态控制：受理即取得终态裁决权，其后的驱动裁决不再落账。"""
-        return await self._group_control.stop_run(run_id)
+        with self._quiescent(run_id):
+            return await self._group_control.stop_run(run_id)
 
     async def steer_run(self, run_id: str, message: str) -> None:
         """注入用户指示（经组控引擎）。"""
@@ -749,21 +885,24 @@ class RunCoordinator:
 
     async def restart_run(self, run_id: str) -> RunRecord:
         """终态 run 重开续跑：workflow 恢复驱动，container 立即重估收尾。"""
-        reopened = await self._run_store.reopen(run_id)  # 非终态/implicit 在 store 拒绝
-        self._stop_marked.discard(run_id)
-        self._run_kinds.pop(run_id, None)
-        if reopened.kind == RunKind.WORKFLOW:
-            driver = await self._restore_workflow_run(reopened)
-            self._spawn(
-                run_id,
-                reopened.format,
-                driver,
-                max_parallel=reopened.max_parallel,
-                session_ids=[m.session_id for m in await self._run_store.list_run_sessions(run_id)],
-            )
+        with self._quiescent(run_id):
+            reopened = await self._run_store.reopen(run_id)  # 非终态/implicit 在 store 拒绝
+            self._stop_marked.discard(run_id)
+            self._run_kinds.pop(run_id, None)
+            if reopened.kind == RunKind.WORKFLOW:
+                driver = await self._restore_workflow_run(reopened)
+                self._spawn(
+                    run_id,
+                    reopened.format,
+                    driver,
+                    max_parallel=reopened.max_parallel,
+                    session_ids=[
+                        m.session_id for m in await self._run_store.list_run_sessions(run_id)
+                    ],
+                )
+                return await self.get_run(run_id)
+            await self._close_container_if_idle(run_id)  # 重开即重估：全终态随即收尾
             return await self.get_run(run_id)
-        await self._close_container_if_idle(run_id)  # 重开即重估：全终态随即收尾
-        return await self.get_run(run_id)
 
     async def reload_run_definition(
         self,
@@ -818,25 +957,28 @@ class RunCoordinator:
         if run_root is None:
             logger.warning("delete_run: refused malformed run_id %r", run_id)
             return
-        run: RunRecord | None = None
-        with contextlib.suppress(RunNotFoundError):
-            run = await self._run_store.get(run_id)
-        if run is not None:
-            await self._halt_run_activities(run)
-        # 删除抑制前置于事务：级联提交后仍在收尾的输出采集不得对已删
-        # run_id 复活孤儿行
-        self._host.forget_run(run_id)
-        session_ids = await self._run_store.delete_run(run_id)
-        for sid in session_ids or []:
-            await self._broadcast_session_delete(sid)
-        await asyncio.to_thread(shutil.rmtree, run_root, ignore_errors=True)
-        self._run_kinds.pop(run_id, None)
-        self._stop_marked.discard(run_id)
-        if session_ids is None:
-            return
-        for sid in session_ids:
-            self._affiliation.evict(sid)
-            self._orch.discard_deleted_session(sid)
+        with self._quiescent(run_id):
+            run: RunRecord | None = None
+            with contextlib.suppress(RunNotFoundError):
+                run = await self._run_store.get(run_id)
+            if run is not None:
+                await self._halt_run_activities(run)
+            # 删除抑制前置于事务：级联提交后仍在收尾的输出采集不得对已删
+            # run_id 复活孤儿行
+            self._host.forget_run(run_id)
+            session_ids = await self._run_store.delete_run(run_id)
+            for sid in session_ids or []:
+                await self._broadcast_session_delete(sid)
+            await asyncio.to_thread(shutil.rmtree, run_root, ignore_errors=True)
+            self._run_kinds.pop(run_id, None)
+            self._stop_marked.discard(run_id)
+            if session_ids is not None:
+                for sid in session_ids:
+                    self._affiliation.evict(sid)
+                    self._orch.discard_deleted_session(sid)
+            # 锁条目随 run 回收。置于记录与 run 根删除之后：等在这把锁上的迟到导出
+            # 拿到锁时查不到 run 即 404，不会撞上删除半途
+            self._drop_state_lock(run_id)
 
     async def list_run_sessions(self, run_id: str) -> list[RunSessionInfo]:
         """run 名下 session 成员当前事实视图。"""
@@ -861,11 +1003,11 @@ class RunCoordinator:
     async def list_run_checkpoints(
         self, run_id: str, *, scope_id: str | None = None
     ) -> list[dict[str, Any]]:
-        """run 的检查点查询（树根锚定本 run 的行；可按作用域过滤）。"""
+        """run 的检查点查询（树根限定本 run 的行；可按作用域过滤）。"""
         await self._run_store.get(run_id)
-        store = CheckpointStore(self._run_store.db_path)
+        store = CheckpointStore(self._run_store.db_path, root_scope_id=tree_root_scope_id(run_id))
         try:
-            rows = await store.list_for_tree(f"{run_id}-root")
+            rows = await store.list_for_tree()
         finally:
             store.close()
         if scope_id is not None:
@@ -974,12 +1116,13 @@ class RunCoordinator:
     ) -> dict[str, Any]:
         """应答通道：请求经 FIFO 在 run 任务内执行，API 协程只等 Future。"""
         await self._run_store.get(run_id)  # 先查账：不在账 404、在账无运行时 503
-        rt = self._runtimes.get(run_id)
-        if rt is None or rt.poisoned:
-            raise RuntimeError(f"run {run_id} 无可用驱动运行时")
-        reply: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
-        self._notify(run_id, OpRequest(op=op, args=dict(args or {}), reply=reply))
-        return await asyncio.wait_for(reply, timeout_s)
+        with self._quiescent(run_id):  # 持锁到应答：驱动 op 可能改动工作区，导出须等它做完
+            rt = self._runtimes.get(run_id)
+            if rt is None or rt.poisoned:
+                raise RuntimeError(f"run {run_id} 无可用驱动运行时")
+            reply: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
+            self._notify(run_id, OpRequest(op=op, args=dict(args or {}), reply=reply))
+            return await asyncio.wait_for(reply, timeout_s)
 
     async def load_driver_snapshot(self, run_id: str) -> dict[str, Any] | None:
         """最新驱动快照（读盘；配置重读与外部对账用）。"""
@@ -989,6 +1132,37 @@ class RunCoordinator:
         """boot 恢复对账入口（skip 按步名单跳过，启动路径排障用）。"""
         await self._discard_restored_terminal_sessions()
         await self._recovery.recover_at_boot(skip=skip)
+
+    async def recover_run(self, run_id: str, *, spawn: bool = True) -> RunDriver:
+        """单个 run 的驱动重建（状态归档恢复的步 5 入口）：与 boot 恢复同一实现。"""
+        run = await self._run_store.get(run_id)
+        return await self._recovery.recover_run(run, spawn=spawn)
+
+    def _restore_workspace(self, root_dir: Path, tree_id: str) -> RestoreWorkspace:
+        """状态恢复的私有仓动作面：工作区核心只经这里触达，恢复模块本身不 import 它。"""
+        return WorkspaceRepository(root_dir, tree_id)
+
+    async def restore_run(
+        self, source_dir: Path, *, work_dir: str | None = None, reset: bool = False
+    ) -> RestoreResult:
+        """把状态归档（运行包目录或 state.tar.gz）恢复为暂停态的新 run（设计稿 §8.3 五步）。
+
+        全局互斥：并发的恢复请求在这里串行，同一归档的第二个请求等第一个完成后才做占用检查，
+        落到既有的 409（同目录 → 工作目录已被活动 run 占用；另一目录 → 成员会话已存在于本库），
+        而不是两个请求同时通过检查、交错检出根目录与重写 status.json 后以底层冲突失败；
+        journal「run 已不在记录库即死尝试」的清理也不再与处理中的恢复赛跑。
+        """
+        service = RunRestoreService(
+            run_store=self._run_store,
+            run_root_fn=self.run_data_root,
+            coordinator=self,
+            factory_lookup=self._driver_factories.get,
+            guarded_call=self._guarded_factory_call,
+            workspace_for=self._restore_workspace,
+            workspace_error=WorkspaceRepositoryError,
+        )
+        async with self._restore_lock:
+            return await service.restore(source_dir, work_dir=work_dir, reset=reset)
 
     # ── 驱动通道 ────────────────────────────────────────────────
 
@@ -1736,7 +1910,9 @@ class RunCoordinator:
             tree = WorkspaceTreeRuntime(
                 config,
                 rt.run_id,
-                CheckpointStore(self._run_store.db_path),
+                CheckpointStore(
+                    self._run_store.db_path, root_scope_id=tree_root_scope_id(rt.run_id)
+                ),
                 drain_background_writers=self._workspace_drain_hook,
             )
             await tree.initialize()

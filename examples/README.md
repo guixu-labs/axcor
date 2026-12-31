@@ -24,6 +24,7 @@ Workflow Controller 的每个能力点都有一个最小可跑的示例。每个
 | [subagent-only-handoff](subagent-only-handoff/) | claude_cli | **Web 真模型首次交接试跑**：项目主代理阈值 10%、子代理阈值 5%；首次交接成功即可暂停，不要求完整任务跑通 |
 | [codex-subagent-progress](codex-subagent-progress/) | codex_cli | **Codex 子代理实时进度**：父 agent 并行 spawn 两个只读子代理，验证 rollout tail → Dashboard 的 thinking / tool use / tool result 增量与 start/stop 对账 |
 | [file-provenance](file-provenance/) | opencode | **文件归因**：从 Web 启动真实 LLM session，验证 runtime capture → 逐行 attribution → Git AI note；示例含独立 Git 项目模板和手工验收步骤 |
+| [mini-registry](mini-registry/) | bash（无模型） | **registry 工作流的确定性镜像**：skills 经 `$SKILLS` 引用、CP1–CP3 门、分支子图、agents；导出/恢复实验（跨机续跑、原地回滚）的共同载体，单机自测见其 README |
 
 根 [`workflow-controller.yaml`](workflow-controller.yaml) 是 **cannbot 算子生成**的配置示例（`project_dir` 指向装好 cannbot
 plugin 的工程，runtime 注释了 SDK / CLI / GLM 三种接法）。

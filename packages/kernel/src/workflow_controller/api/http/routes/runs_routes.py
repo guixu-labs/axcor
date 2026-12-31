@@ -15,14 +15,15 @@
 """公共 API v1 — runs（全量面）。
 
 run 的唯一控制/观测入口：启停查、组控、转向、成员操作、驱动自定义
-操作、事件游标与删除。薄 handler 惯例：逻辑在 api/run_api.py，本文件
-只做参数校验与错误码翻译（404 run 不存在 / 409 形态冲突 / 422 输入问题 /
-503 驱动不可用）。
+操作、作用域与操作查询、事件游标、导出与状态归档恢复、删除。薄 handler 惯例：逻辑在 api/run_api.py，
+本文件只做参数校验与错误码翻译（403 非回环 / 404 run 不存在 / 409 形态冲突 /
+422 输入问题 / 503 驱动不可用）。
 """
 
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import logging
 import threading
@@ -38,8 +39,10 @@ from starlette.background import BackgroundTask
 
 from workflow_controller.api.http.routes.common import get_core_api
 from workflow_controller.api.run_api import (
+    STATE_EXPORT_REFUSAL_TEXT,
     RunApiInvalidStateError,
     RunApiNotFoundError,
+    RunApiRestoreConflictError,
     RunApiSessionNotFoundError,
     run_record_to_dict,
 )
@@ -101,7 +104,7 @@ def _start_exports_janitor_locked() -> None:
     _arm()
 
 
-def _run_export_task(task_id: str, run_id: str, api: Any) -> None:
+def _run_export_task(task_id: str, run_id: str, api: Any, *, with_state: bool = False) -> None:
     """后台线程跑导出；progress_cb 逐会话上报进度，cancel 中断。"""
     loop = asyncio.new_event_loop()
     try:
@@ -120,6 +123,7 @@ def _run_export_task(task_id: str, run_id: str, api: Any) -> None:
                 archive=True,
                 progress_cb=cb,
                 archive_name=f"{run_id}-bundle-{task_id}.zip",
+                with_state=with_state,
             )
         )
         with _EXPORT_LOCK:
@@ -192,6 +196,15 @@ def _nonempty_dict_value(body: dict[str, Any], key: str) -> dict[str, Any]:
     """取非空对象字段；缺失/空对象/类型不对都视为未给（空字典）。"""
     value = body.get(key)
     return value if isinstance(value, dict) and value else {}
+
+
+def _bool_field(body: dict[str, Any], key: str) -> bool:
+    """取布尔字段（缺省 False）；给了但不是布尔值报 422（与 send 的 allow_resume 同约定）。"""
+    if key not in body:
+        return False
+    if not isinstance(body[key], bool):
+        raise HTTPException(422, f"字段 {key} 需为布尔值")
+    return body[key]
 
 
 @router.post("", status_code=201)
@@ -278,6 +291,16 @@ async def get_run_state(request: Request, run_id: str) -> dict[str, Any]:
         raise HTTPException(404, f"run 不存在：{run_id}") from e
 
 
+@router.get("/{run_id}/scopes")
+async def list_run_scopes(request: Request, run_id: str) -> dict[str, Any]:
+    """run 的作用域记录行 `{"scopes": [...]}`（根起深度优先；含已废弃行——state 为 discarded，代次已 +1）；
+    未开启工作区隔离或 run 已无运行时为空列表。"""
+    try:
+        return {"scopes": await get_core_api(request).run.list_run_scopes(run_id)}
+    except RunApiNotFoundError as e:
+        raise HTTPException(404, f"run 不存在：{run_id}") from e
+
+
 async def _control(
     request: Request, run_id: str, action: str, *, payload: dict[str, Any] | None = None
 ) -> dict[str, Any]:
@@ -294,7 +317,7 @@ async def _control(
             record = await api.run.stop(run_id)
     except RunApiNotFoundError as e:
         raise HTTPException(404, f"run 不存在：{run_id}") from e
-    except ValueError as e:  # 隐式 run / auth 档恢复 / 非终态重开：冲突而非出错
+    except ValueError as e:  # 隐式 run / auth 档恢复 / 非终态重开 / 带状态导出进行中：冲突而非出错
         raise HTTPException(409, str(e)) from e
     return {"run_id": run_id, "status": record.status, "accepted": True}
 
@@ -367,13 +390,31 @@ async def driver_op(request: Request, run_id: str) -> dict[str, Any]:
         raise HTTPException(503, str(e)) from e
 
 
+@router.get("/{run_id}/operations/{operation_id}")
+async def get_run_operation(request: Request, run_id: str, operation_id: str) -> dict[str, Any]:
+    """异步操作（回滚族）的状态查询：经驱动 get_operation op，应答即操作记录。"""
+    try:
+        return await get_core_api(request).run.get_run_operation(run_id, operation_id)
+    except RunApiNotFoundError as e:  # run 不在账，或驱动侧查无此操作
+        raise HTTPException(404, f"run {run_id} 或操作 {operation_id} 不存在") from e
+    except RunApiInvalidStateError as e:  # run 已无驱动运行时：重试无益，须先 resume / restart
+        raise HTTPException(409, str(e)) from e
+    except Exception as e:  # 应答通道回退：驱动侧任意异常不以 500 暴露
+        raise HTTPException(503, str(e)) from e
+
+
 @router.post("/{run_id}/export")
 async def export_run(request: Request, run_id: str) -> dict[str, Any]:
     """启动后台导出，立即返回 task_id；前端轮询进度后下载 zip。
 
-    同步段只做形态校验（不在账 404 / 隐式或 pending 409），真正导出在
-    后台线程执行，逐会话上报 done/total 进度。
+    同步段只做形态校验（不在账 404 / 隐式或 pending 409 / 入参 422），真正导出在
+    后台线程执行，逐会话上报 done/total 进度。body 可选：``{"with_state": true}``——
+    with_state 多产出一个 state.tar.gz，只在暂停或终态、且 run 开启了工作区隔离时进行；
+    运行中或没有私有仓同步 409（不入队）。其他字段不认也不拒（旧调用方的 ``skills``
+    按未知字段忽略）。
     """
+    body = await _read_json_object(request, optional=True)
+    with_state = _bool_field(body, "with_state")
     api = get_core_api(request)
     try:
         run = await api.run.get_run(run_id)
@@ -382,6 +423,11 @@ async def export_run(request: Request, run_id: str) -> dict[str, Any]:
     refusal = api.run.export_refusal_reason(run)
     if refusal is not None:
         raise HTTPException(409, refusal)
+    if with_state:
+        # 同步门在 POST 时做：运行中、或没有私有仓（未开启工作区隔离）的 run 不进异步任务，直接 409
+        state_refusal = api.run.export_state_refusal_reason(run)
+        if state_refusal is not None:
+            raise HTTPException(409, STATE_EXPORT_REFUSAL_TEXT[state_refusal])
 
     task_id = uuid.uuid4().hex
     with _EXPORT_LOCK:
@@ -401,6 +447,7 @@ async def export_run(request: Request, run_id: str) -> dict[str, Any]:
     threading.Thread(
         target=_run_export_task,
         args=(task_id, run_id, api),
+        kwargs={"with_state": with_state},
         daemon=True,
     ).start()
     return {"task_id": task_id}
@@ -475,6 +522,53 @@ async def export_download(run_id: str, task_id: str) -> Any:
         },
         background=BackgroundTask(Path(zip_path).unlink, missing_ok=True),
     )
+
+
+# 恢复端点只接受本机回环请求（设计稿 §8.8：运行包来源不可信，source 是 daemon 所在机器的路径）：
+# 只认 IP 字面量——127.0.0.0/8、::1 与 IPv4-mapped 形态（daemon 绑双栈 :: 时本机连接的来源）；
+# 主机名与解析不了的值一律拒绝，漏放比误拒危险
+def _is_loopback(host: str | None) -> bool:
+    """来源地址是否回环；解析不了按非回环（fail-closed）。"""
+    try:
+        address = ipaddress.ip_address(host or "")
+    except ValueError:
+        return False
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        address = address.ipv4_mapped
+    return address.is_loopback
+
+
+@router.post("/restore", status_code=201)
+async def restore_run(request: Request) -> dict[str, Any]:
+    """把状态归档恢复为暂停态的新 run（Experimental；设计稿 §8.6）。
+
+    非回环来源 403。body ``{"source": "<本机运行包目录或 state.tar.gz 的绝对路径>", "work_dir":
+    {"path": ..., "reset": false}}`` 校验不过 422；归档不兼容 / 损坏 / 没有状态 / 本机没有该格式的驱动
+    422；成员会话冲突、工作目录有未提交改动或被活动 run 占用 409。恢复在请求内同步完成（有限步、
+    秒级），响应体即回执，``status`` 是恢复后 run 的当前状态（首轮维护 decide 失败时已是 failed）。
+    """
+    client = request.client
+    if client is None or not _is_loopback(client.host):
+        raise HTTPException(403, "恢复端点只接受本机回环请求")
+    body = await _read_json_object(request)
+    source = _nonempty_str(body, "source")
+    if source is None or not Path(source).is_absolute():
+        raise HTTPException(422, "source 需为非空的绝对路径")
+    work_dir = body.get("work_dir")
+    if work_dir is None:
+        work_dir = {}
+    if not isinstance(work_dir, dict):
+        raise HTTPException(422, "字段 work_dir 需为 JSON 对象")
+    path = _nonempty_str(work_dir, "path")
+    if "path" in work_dir and path is None:
+        raise HTTPException(422, "work_dir.path 需为非空字符串")
+    reset = _bool_field(work_dir, "reset")
+    try:
+        return await get_core_api(request).run.restore_run(Path(source), work_dir=path, reset=reset)
+    except ValueError as e:  # RunApiRestoreIncompatibleError（不兼容 / 损坏 / 无状态）与入参问题
+        raise HTTPException(422, str(e)) from e
+    except RunApiRestoreConflictError as e:
+        raise HTTPException(409, str(e)) from e
 
 
 @router.get("/{run_id}/events")
@@ -577,6 +671,12 @@ async def send_session(request: Request, run_id: str, session_id: str) -> dict[s
 
 @router.delete("/{run_id}")
 async def delete_run(request: Request, run_id: str) -> dict[str, Any]:
-    """级联删除：run 不存在（含重复删除）同样返回成功；不碰 work_dir。"""
-    await get_core_api(request).run.delete(run_id)
+    """级联删除：run 不存在（含重复删除）同样返回成功；不碰 work_dir。
+
+    带状态导出进行中同步 409（导出正读着 run 根与私有仓，删了必产残包或半途失败）。
+    """
+    try:
+        await get_core_api(request).run.delete(run_id)
+    except ValueError as e:  # RunStateExportingError：冲突而非出错，导出结束后重试
+        raise HTTPException(409, str(e)) from e
     return {"run_id": run_id, "deleted": True}

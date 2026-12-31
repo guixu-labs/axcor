@@ -25,10 +25,12 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Mapping
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from workflow_controller.plugin.run_export import (
     RunExportContribution,
+    RunExportResources,
     WorkflowMemberContribution,
     WorkflowRelationContribution,
     synthetic_member_id,
@@ -36,8 +38,6 @@ from workflow_controller.plugin.run_export import (
 from workflow_controller.session.events import COMPLETED_STOP_REASONS, FAILED_STOP_REASONS
 
 if TYPE_CHECKING:
-    from pathlib import Path
-
     from workflow_controller.plugin.run_export import RunExportRequest
 
 logger = logging.getLogger(__name__)
@@ -110,6 +110,30 @@ class _NodeAttempts:
 def build_contribution(request: RunExportRequest) -> RunExportContribution:
     """组装 graph 方言贡献（纯函数；读冻结程序是唯一文件访问）。"""
     return _ContributionBuilder(request).build()
+
+
+def resolve_resources(request: RunExportRequest) -> RunExportResources:
+    """状态导出的资源位置：agents 目录按运行时同一翻译规则解析（冻结程序 + 快照里的相对基准）。
+
+    程序取快照 ``yaml_path``（缺失时回退冻结面入口清单），基准取快照 ``agents_dir_base``；
+    两者都是驱动恢复时重翻译的输入，解析结果与运行时 ``driver.agents_dir`` 一致。
+    """
+    from workflow_controller.plugins.graph import translator
+
+    snapshot = request.driver_snapshot or {}
+    yaml_path = Path(str(snapshot.get("yaml_path") or "")) or _frozen_entry(request.program_dir)
+    base = snapshot.get("agents_dir_base")
+    return RunExportResources(
+        agents_dir=translator.resolve_agents_dir(yaml_path, Path(str(base)) if base else None)
+    )
+
+
+def _frozen_entry(program_dir: Path) -> Path:
+    """冻结面入口（.workflow-controller-entry 记录的入口文件）。"""
+    entry = program_dir / _ENTRY_MARKER
+    if not entry.is_file():
+        raise ValueError(f"run 根缺冻结程序清单：{entry}")
+    return program_dir / entry.read_text(encoding="utf-8").strip()
 
 
 class _ContributionBuilder:

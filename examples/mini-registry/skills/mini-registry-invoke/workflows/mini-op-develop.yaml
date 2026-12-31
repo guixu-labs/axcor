@@ -1,0 +1,280 @@
+# mini-registry：cannbot registry `ops-registry-invoke` 的 `dsl-op-develop.yaml` 的确定性镜像。
+#
+# 结构与内容对齐 registry——skills 经 $SKILLS 引用、CP1–CP3 门、分支子图、agents——
+# 但 10 个节点全是确定性 bash + 脚本验收（rc==0 放行），只用 Python 3 标准库，
+# 不依赖模型与网络。目录布局与 $SKILLS 推导见 ../../README.md。
+workflow: mini-op-develop
+description: >-
+  镜像 registry 算子开发流程：preflight → 需求 → 设计（CP1）→ 人工评审点 →
+  分支子图 → 合并 → 金样 → 黑盒（CP2）→ 评审（CP3）→ 交付。
+traceback:
+  enabled: true # 作用域工作区、检查点、回滚
+agents_dir: ../../../agents # 相对本 yaml 所在目录 workflows/，落到 plugin_root/agents
+max_parallel: 2
+
+# $SKILLS 推导与 cannbot 一致：graph 把入口 yaml 的绝对路径发布到
+# <work_dir>/.workflow/status.json 的 workflow 键；realpath 后 parents[2] 是
+# workflows/ 的上两级，即 skills/。节点命令里的 {{skills}} 由 graph 派发时渲染。
+# 该文件随基线进入每个作用域工作区，节点在自己的 cwd 里就能读到。
+#
+# 两个 WORK_DIR：$WORK_DIR 是环境变量，指节点自己的作用域工作区（cwd）；
+# {{WORK_DIR}} 是模板变量，指 run 的根检出——评审者放行、改设计都在根检出里。
+variables:
+  skills: >-
+    $(python3 -c 'import json,pathlib;print(pathlib.Path(json.load(open(".workflow/status.json"))["workflow"]).resolve().parents[2])')
+
+nodes:
+  - id: preflight
+    title: knowledge-preflight / env-dsl-check：记录 $SKILLS 实际解析到哪里
+    task_type: bash
+    command: |-
+      # graph 只在某个节点字面提到 .workflow/status.json 时才发布它（建驱动时静态判定）；
+      # 本节点负责核对它在位，$SKILLS 的推导全靠它
+      test -s .workflow/status.json
+      SKILLS="{{skills}}"
+      python3 "$SKILLS/mini-registry-invoke/scripts/check_design.py" env "$SKILLS" > "$WORK_DIR/env.json"
+    acceptance:
+      enabled: true
+      type: script
+      # 重新推导一遍，与节点写出的 env.json 逐字节比对（skills_root == $SKILLS）
+      script: >-
+        SKILLS="{{skills}}";
+        python3 "$SKILLS/mini-registry-invoke/scripts/check_design.py" env "$SKILLS" | diff - "$WORK_DIR/env.json"
+
+  - id: write-requirements
+    title: analyze-requirements / generate-spec：从模板生成 requirements/spec.md
+    task_type: bash
+    depends_on: [preflight]
+    command: |-
+      mkdir -p requirements
+      cat > requirements/spec.md <<'EOF'
+      # mini-digest 需求规格
+
+      ## 输入
+
+      一个算子名 `mini-digest`，一个参数 `text`。
+
+      ## 产出
+
+      `branch_count` 个分支各构建一行 `<op>/b<i>=<digest>`，按分支序合并为 `op/op.txt`；
+      金样由设计独立重算，黑盒逐行核对，零失败才交付。
+
+      ## 约束
+
+      全部产物确定性：同一设计两次运行的 `dist/` 逐字节相同。
+      EOF
+    acceptance:
+      enabled: true
+      type: script
+      script: test -s requirements/spec.md
+
+  - id: write-design
+    title: init-design-dir … write-design-*：渲染 DESIGN.md、写 design.json（CP1）
+    task_type: bash
+    depends_on: [write-requirements]
+    command: |-
+      SKILLS="{{skills}}"
+      mkdir -p design
+      python3 - "$SKILLS" <<'PY'
+      import json, pathlib, sys
+      from string import Template
+      design = {"op": "mini-digest", "params": ["text"], "branch_count": 3}
+      template = pathlib.Path(sys.argv[1], "mini-design-template/templates/design.md")
+      pathlib.Path("design/DESIGN.md").write_text(
+          Template(template.read_text(encoding="utf-8")).substitute(**design), encoding="utf-8")
+      pathlib.Path("design/design.json").write_text(
+          json.dumps(design, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+      PY
+    acceptance:
+      enabled: true
+      type: script
+      script: >-
+        SKILLS="{{skills}}";
+        python3 "$SKILLS/mini-registry-invoke/scripts/check_design.py" design
+
+  - id: cp1-hold
+    title: CP1 人工评审点：等根检出出现放行文件 .workflow/release/cp2，上限 5 分钟
+    task_type: bash
+    depends_on: [write-design]
+    command: |-
+      release='{{WORK_DIR}}/.workflow/release/cp2'
+      n=0
+      while [ ! -e "$release" ]; do
+        sleep 1
+        n=$((n + 1))
+        if [ "$n" -ge 300 ]; then
+          echo "5 分钟内未见到放行文件：$release" >&2
+          exit 1
+        fi
+      done
+      echo "CP1 放行：$release"
+    acceptance:
+      enabled: true
+      type: script
+      script: test -e '{{WORK_DIR}}/.workflow/release/cp2'
+      max_retries: 3
+      on_exhaust: stop
+
+  - id: gen-branches
+    # 子图节点 id 不能含 "/"：graph 按 "node=<id>/<相位>" 关联回执，含斜杠的 id 收不到建区结果
+    title: generate-design-subgraph：按 branch_count 写出 build-branch-b0… 子图
+    task_type: generator
+    generator_type: bash
+    depends_on: [cp1-hold]
+    subgraph:
+      output: .workflow/subgraph-branches.yaml
+    command: |-
+      SKILLS="{{skills}}"
+      python3 - "$SKILLS" <<'PY'
+      import json, pathlib, sys
+      skills = pathlib.Path(sys.argv[1]).resolve().as_posix()
+      design = json.loads(pathlib.Path("design/design.json").read_text(encoding="utf-8"))
+      build = json.dumps(f"{skills}/mini-build-system/scripts/build.py")
+      lines = ["# 由 gen-branches 按 design/design.json 生成；每个分支跑 mini-build-system",
+               "workflow: mini-op-branches", "nodes:"]
+      for index in range(design["branch_count"]):
+          lines += [f"  - id: build-branch-b{index}", "    task_type: bash",
+                    f"    command: python3 {build} --index {index} --out op/branches",
+                    "    acceptance:", "      enabled: true", "      type: script",
+                    f"      script: test -s op/branches/b{index}.txt"]
+      out = pathlib.Path(".workflow/subgraph-branches.yaml")
+      out.parent.mkdir(parents=True, exist_ok=True)
+      out.write_text("\n".join(lines) + "\n", encoding="utf-8")
+      PY
+    acceptance:
+      enabled: true
+      type: script
+      script: test -s .workflow/subgraph-branches.yaml
+
+  - id: merge-branches
+    title: design-branches 合并：分支产物合成 op/op.txt，op/build.json 记录 $SKILLS
+    task_type: bash
+    depends_on: [gen-branches]
+    command: |-
+      SKILLS="{{skills}}"
+      python3 - "$SKILLS" <<'PY'
+      import json, pathlib, sys
+      design = json.loads(pathlib.Path("design/design.json").read_text(encoding="utf-8"))
+      count = design["branch_count"]
+      lines, branches = [], []
+      for index in range(count):
+          lines.append(pathlib.Path(f"op/branches/b{index}.txt").read_text(encoding="utf-8").strip())
+          built = json.loads(pathlib.Path(f"op/branches/b{index}.json").read_text(encoding="utf-8"))
+          branches.append({"index": index, "skills_root": built["skills_root"]})
+      pathlib.Path("op/op.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+      build = {"op": design["op"], "branch_count": count,
+               "skills_root": str(pathlib.Path(sys.argv[1]).resolve()), "branches": branches}
+      pathlib.Path("op/build.json").write_text(
+          json.dumps(build, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+      PY
+    acceptance:
+      enabled: true
+      type: script
+      script: >-
+        python3 -c "import json,pathlib,sys;
+        n=len(pathlib.Path('op/op.txt').read_text(encoding='utf-8').splitlines());
+        sys.exit(n != json.loads(pathlib.Path('design/design.json').read_text(encoding='utf-8'))['branch_count'])"
+
+  - id: gen-golden
+    title: gen-golden：从 design.json 独立重算 tests/golden.json
+    task_type: bash
+    depends_on: [merge-branches]
+    command: |-
+      mkdir -p tests
+      python3 - <<'PY'
+      import hashlib, json, pathlib
+      design = json.loads(pathlib.Path("design/design.json").read_text(encoding="utf-8"))
+      key = f"{design['op']}|{','.join(design['params'])}"
+      expected = [f"{design['op']}/b{i}={hashlib.sha256(f'{key}|{i}'.encode()).hexdigest()[:12]}"
+                  for i in range(design["branch_count"])]
+      pathlib.Path("tests/golden.json").write_text(
+          json.dumps({"op": design["op"], "expected": expected}, indent=2, sort_keys=True) + "\n",
+          encoding="utf-8")
+      PY
+    acceptance:
+      enabled: true
+      type: script
+      script: test -s tests/golden.json
+
+  - id: run-blackbox
+    title: blackbox-gen / blackbox-l0～l2：mini-blackbox-tester 跑金样，零失败放行（CP2）
+    task_type: bash
+    depends_on: [gen-golden]
+    command: >-
+      SKILLS="{{skills}}";
+      python3 "$SKILLS/mini-blackbox-tester/scripts/run_cases.py" tests/golden.json op/op.txt tests/report.json
+    acceptance:
+      enabled: true
+      type: script
+      script: >-
+        python3 -c "import json,sys; r=json.load(open('tests/report.json'));
+        sys.exit(r['failed'] != 0 or r['cases'] == 0)"
+
+  - id: code-review
+    title: code-review / fix-findings：生成 review/review.md，CP3 校验器放行
+    task_type: bash
+    depends_on: [run-blackbox]
+    command: |-
+      mkdir -p review
+      python3 - <<'PY'
+      import json, pathlib
+      design = json.loads(pathlib.Path("design/design.json").read_text(encoding="utf-8"))
+      report = json.loads(pathlib.Path("tests/report.json").read_text(encoding="utf-8"))
+      build = json.loads(pathlib.Path("op/build.json").read_text(encoding="utf-8"))
+      pathlib.Path("review/review.md").write_text("\n".join([
+          f"# {design['op']} 评审", "", "## 结论", "",
+          f"- 分支数：{build['branch_count']}",
+          f"- 黑盒用例 {report['cases']}，失败 {report['failed']}", "", "## 检查项", "",
+          "- [x] DESIGN.md 与 design.json 一致",
+          "- [x] 每个分支都由 skills 目录下的 mini-build-system 构建",
+          "- [x] op/op.txt 与金样逐行一致", ""]), encoding="utf-8")
+      PY
+    acceptance:
+      enabled: true
+      type: script
+      script: >-
+        SKILLS="{{skills}}";
+        python3 "$SKILLS/mini-registry-invoke/scripts/check_design.py" review
+
+  - id: deliver
+    title: deliver：拷贝到 dist/，写 dist/manifest.json（逐文件 sha256）
+    task_type: bash
+    depends_on: [code-review]
+    command: |-
+      python3 - <<'PY'
+      import hashlib, json, pathlib, shutil
+      dist = pathlib.Path("dist")
+      shutil.rmtree(dist, ignore_errors=True)
+      files = []
+      for top in ("env.json", "requirements", "design", "op", "tests", "review"):
+          root = pathlib.Path(top)
+          sources = [root] if root.is_file() else sorted(p for p in root.rglob("*") if p.is_file())
+          for src in sources:
+              dst = dist / src
+              dst.parent.mkdir(parents=True, exist_ok=True)
+              shutil.copyfile(src, dst)
+              data = dst.read_bytes()
+              files.append({"path": src.as_posix(), "sha256": hashlib.sha256(data).hexdigest(),
+                            "bytes": len(data)})
+      (dist / "manifest.json").write_text(
+          json.dumps({"count": len(files), "files": files}, indent=2, sort_keys=True) + "\n",
+          encoding="utf-8")
+      PY
+    acceptance:
+      enabled: true
+      type: script
+      script: |-
+        python3 - <<'PY'
+        import hashlib, json, pathlib, sys
+        dist = pathlib.Path("dist")
+        listed = {entry["path"]: entry["sha256"]
+                  for entry in json.loads((dist / "manifest.json").read_text(encoding="utf-8"))["files"]}
+        actual = {p.relative_to(dist).as_posix() for p in dist.rglob("*") if p.is_file()}
+        actual.discard("manifest.json")
+        ok = actual == set(listed) and all(
+            hashlib.sha256((dist / path).read_bytes()).hexdigest() == digest
+            for path, digest in listed.items())
+        if not ok:
+            print("dist/manifest.json 与 dist/ 实际文件不符", file=sys.stderr)
+        sys.exit(0 if ok else 1)
+        PY

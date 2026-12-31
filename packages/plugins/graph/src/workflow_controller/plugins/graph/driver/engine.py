@@ -127,6 +127,10 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# 驱动快照的 schema 版本：snapshot() 写出、工厂经 RunDriverSnapshotVersion 声明，状态归档恢复的
+# 版本门（设计稿 §8.5 的 graph 段）据此比对归档快照——两处引用同一个常量
+SNAPSHOT_SCHEMA_VERSION = 1
+
 
 class GraphDriver:
     """graph-yaml@1 正规驱动：decide 产出动作；状态写入经宿主同步 checkpoint。"""
@@ -434,7 +438,7 @@ class GraphDriver:
         """不透明状态 blob：节点档案 + 运行配置 + 程序定位，恢复的完整输入。"""
         snap = self._state.snapshot()
         return {
-            "schema_version": 1,
+            "schema_version": SNAPSHOT_SCHEMA_VERSION,
             "graph_id": snap.get("graph_id"),
             "status": snap.get("status"),
             "workflow": self._state.workflow,

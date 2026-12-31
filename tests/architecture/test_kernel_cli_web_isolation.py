@@ -15,7 +15,8 @@
 """内核 CLI 隔离门禁：CLI 属于内核，HTTP 表现层按需加载。
 
 被守的是控制台的 ``workflow_controller.web`` 与内核的 ``workflow_controller.api.http``：
-导入 CLI、看帮助、解析子命令选项都不得加载二者；``serve`` 的执行体在函数内懒装配。
+导入 CLI、看帮助、解析子命令选项都不得加载二者；``serve`` 的执行体在函数内懒装配，
+``restore`` 作为对 daemon 的 HTTP 客户端只用标准库发请求。
 """
 
 from __future__ import annotations
@@ -34,9 +35,14 @@ from tests.support.headless_acceptance import HttpLayerImportBlocker
 sys.meta_path.insert(0, HttpLayerImportBlocker())
 import workflow_controller.__main__ as cli_main
 
-for guarded in ("workflow_controller.web", "workflow_controller.api.http"):
-    loaded = [m for m in sys.modules if m == guarded or m.startswith(guarded + ".")]
-    assert not loaded, f"kernel CLI import chain pulled in HTTP layer: {loaded}"
+
+def assert_http_layer_not_loaded():
+    for guarded in ("workflow_controller.web", "workflow_controller.api.http"):
+        loaded = [m for m in sys.modules if m == guarded or m.startswith(guarded + ".")]
+        assert not loaded, f"kernel CLI import chain pulled in HTTP layer: {loaded}"
+
+
+assert_http_layer_not_loaded()
 
 from click.testing import CliRunner
 
@@ -45,6 +51,13 @@ assert "serve" in help_text and "run" in help_text and "web" not in help_text.lo
 serve_help = CliRunner().invoke(cli_main.cli, ["serve", "--help"]).output
 for option in ("--port", "--host", "--hook-port", "--settings-dir", "--log-level"):
     assert option in serve_help, serve_help
+assert "restore" in help_text, help_text
+restore_help = CliRunner().invoke(cli_main.cli, ["restore", "--help"]).output
+for option in ("--work-dir", "--reset", "--url"):
+    assert option in restore_help, restore_help
+# restore 是对 daemon 的 HTTP 客户端，执行体不得为发请求而加载服务侧 HTTP 层：跑到用法错误为止再查
+assert CliRunner().invoke(cli_main.cli, ["restore", ".", "--url", "ftp://x"]).exit_code == 2
+assert_http_layer_not_loaded()
 
 result = CliRunner().invoke(cli_main.cli, ["web", "--no-open"])
 assert result.exit_code == 2, result.output

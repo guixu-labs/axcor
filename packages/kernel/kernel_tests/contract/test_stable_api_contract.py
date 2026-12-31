@@ -30,7 +30,7 @@ import workflow_controller.api.http.routes as kernel_route_modules
 from workflow_controller.api.auth_api import AuthAPI, ProviderInUseError, ProviderListChangedError
 from workflow_controller.api.http.app import create_app
 from workflow_controller.api.http.mounting import KERNEL_OPENAPI_TAGS
-from workflow_controller.api.run_api import RunApiNotFoundError
+from workflow_controller.api.run_api import RunApiInvalidStateError, RunApiNotFoundError
 from workflow_controller.api.session_api import WorkflowSessionOperationError
 
 from .manifest import kernel_routes, routes_by_class
@@ -101,6 +101,9 @@ def _fake_core_api() -> SimpleNamespace:
         stop=AsyncMock(return_value=run_record),
         steer=AsyncMock(return_value=None),
         request_driver_op=AsyncMock(return_value={}),
+        delete=AsyncMock(return_value=None),
+        list_run_scopes=AsyncMock(return_value=[]),
+        get_run_operation=AsyncMock(return_value={}),
         export_run=AsyncMock(return_value={}),
         export_refusal_reason=MagicMock(return_value=None),
         fetch_events=AsyncMock(return_value=([], "6", 50)),
@@ -206,6 +209,27 @@ _STATUS_CASES: dict[
         None,
         _reject("run", "state", RunApiNotFoundError("r0")),
     ),
+    # B6：作用域与操作查询
+    ("GET", "/api/v1/runs/{run_id}/scopes", 404): (
+        "/api/v1/runs/r0/scopes",
+        None,
+        _reject("run", "list_run_scopes", RunApiNotFoundError("r0")),
+    ),
+    ("GET", "/api/v1/runs/{run_id}/operations/{operation_id}", 404): (
+        "/api/v1/runs/r0/operations/op-1",
+        None,
+        _reject("run", "get_run_operation", RunApiNotFoundError("r0")),
+    ),
+    ("GET", "/api/v1/runs/{run_id}/operations/{operation_id}", 409): (
+        "/api/v1/runs/r1/operations/op-1",
+        None,
+        _reject("run", "get_run_operation", RunApiInvalidStateError("run r1 无可用驱动运行时")),
+    ),
+    ("GET", "/api/v1/runs/{run_id}/operations/{operation_id}", 503): (
+        "/api/v1/runs/r1/operations/op-1",
+        None,
+        _reject("run", "get_run_operation", RuntimeError("driver down")),
+    ),
     ("GET", "/api/v1/runs/{run_id}/events", 404): (
         "/api/v1/runs/r0/events",
         None,
@@ -228,6 +252,18 @@ _STATUS_CASES: dict[
         {"op": "go"},
         _reject("run", "request_driver_op", RuntimeError("driver down")),
     ),
+    # restart：非终态重开 / 带状态导出进行中均为 409（同一登记码，与 pause/resume/stop 同走 _control）
+    ("POST", "/api/v1/runs/{run_id}/restart", 409): (
+        "/api/v1/runs/r1/restart",
+        None,
+        _reject("run", "restart", ValueError("run r1 非终态（running），无从 reopen")),
+    ),
+    # 带状态导出进行中：协调器抛 RunStateExportingError(ValueError)，DELETE 映射 409
+    ("DELETE", "/api/v1/runs/{run_id}", 409): (
+        "/api/v1/runs/r1",
+        None,
+        _reject("run", "delete", ValueError("带状态导出进行中，稍后再试：r1")),
+    ),
     ("POST", "/api/v1/runs/{run_id}/export", 404): (
         "/api/v1/runs/r0/export",
         None,
@@ -237,6 +273,13 @@ _STATUS_CASES: dict[
         "/api/v1/runs/r1/export",
         None,
         _refuse_export("隐式 run 不支持导出"),
+    ),
+    # B2：with_state 须为布尔值（运行中 + with_state 的同步 409 另有专项用例：
+    # test_export_with_state_running_run_rejected_synchronously，同一登记码不重复入表）
+    ("POST", "/api/v1/runs/{run_id}/export", 422): (
+        "/api/v1/runs/r1/export",
+        {"with_state": "yes"},
+        None,
     ),
     ("GET", "/api/v1/runs/{run_id}/export/{task_id}", 404): (
         "/api/v1/runs/r1/export/missing",
@@ -505,6 +548,65 @@ def test_status_cases_cover_documented_stable_codes() -> None:
     missing = documented - set(_STATUS_CASES)
     extra = set(_STATUS_CASES) - documented
     assert not missing and not extra, f"缺用例={sorted(missing)}，多用例={sorted(extra)}"
+
+
+def test_export_with_state_running_run_rejected_synchronously(monkeypatch) -> None:
+    """B2：运行中 + with_state 的 409 在 POST 时同步返回（同一登记码的第二种触发条件）——不入队、不登记任务；
+    暂停态同请求受理为 200 + task_id。"""
+    from workflow_controller.api.http.routes import runs_routes as rr
+    from workflow_controller.api.run_api import RunAPI
+    from workflow_controller.core.run_export import export_state_refusal_reason
+    from workflow_controller.core.runs import RunKind, RunStatus
+
+    monkeypatch.setattr(rr, "_run_export_task", lambda *a, **k: None)
+    monkeypatch.setattr(rr, "_start_exports_janitor_locked", lambda: None)
+    api = _fake_core_api()
+    api.run.export_refusal_reason = RunAPI.export_refusal_reason
+    api.run.export_state_refusal_reason = export_state_refusal_reason  # 有私有仓的 run
+    client = TestClient(_kernel_app(api))
+    before = set(rr._EXPORT_TASKS)  # 注册表是模块级共享状态：只看本用例的差集
+    try:
+        api.run.get_run.return_value = SimpleNamespace(
+            run_id="r1", kind=RunKind.WORKFLOW, status=RunStatus.RUNNING
+        )
+        resp = client.post("/api/v1/runs/r1/export", json={"with_state": True})
+        assert resp.status_code == 409 and "running" in resp.json()["detail"]
+        assert set(rr._EXPORT_TASKS) == before
+        api.run.get_run.return_value = SimpleNamespace(
+            run_id="r1", kind=RunKind.WORKFLOW, status=RunStatus.PAUSED
+        )
+        resp = client.post("/api/v1/runs/r1/export", json={"with_state": True})
+        assert resp.status_code == 200 and resp.json()["task_id"] in set(rr._EXPORT_TASKS) - before
+    finally:
+        for task_id in set(rr._EXPORT_TASKS) - before:
+            rr._EXPORT_TASKS.pop(task_id, None)
+
+
+def test_export_with_state_without_workspace_tree_rejected_synchronously(monkeypatch) -> None:
+    """B3：暂停态但没有私有仓（未开启工作区隔离）+ with_state 的 409 同样在 POST 时同步返回（同一登记码的
+    第三种触发条件），detail 是指向 traceback.enabled 的固定文案；不入队、不登记任务。"""
+    from workflow_controller.api.http.routes import runs_routes as rr
+    from workflow_controller.api.run_api import RunAPI
+    from workflow_controller.core.run_export import (
+        STATE_EXPORT_NO_WORKSPACE_REASON,
+        STATE_EXPORT_REFUSAL_TEXT,
+    )
+    from workflow_controller.core.runs import RunKind, RunStatus
+
+    monkeypatch.setattr(rr, "_run_export_task", lambda *a, **k: None)
+    monkeypatch.setattr(rr, "_start_exports_janitor_locked", lambda: None)
+    api = _fake_core_api()
+    api.run.export_refusal_reason = RunAPI.export_refusal_reason
+    api.run.export_state_refusal_reason = lambda run: STATE_EXPORT_NO_WORKSPACE_REASON
+    api.run.get_run.return_value = SimpleNamespace(
+        run_id="r1", kind=RunKind.WORKFLOW, status=RunStatus.PAUSED
+    )
+    client = TestClient(_kernel_app(api))
+    before = set(rr._EXPORT_TASKS)
+    resp = client.post("/api/v1/runs/r1/export", json={"with_state": True})
+    assert resp.status_code == 409
+    assert resp.json()["detail"] == STATE_EXPORT_REFUSAL_TEXT[STATE_EXPORT_NO_WORKSPACE_REASON]
+    assert set(rr._EXPORT_TASKS) == before
 
 
 @pytest.mark.parametrize(

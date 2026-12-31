@@ -16,12 +16,17 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
+import urllib.error
+import urllib.request
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, NoReturn
 
 import click
+
+from workflow_controller.config.settings import DEFAULT_HTTP_API_PORT
 
 if TYPE_CHECKING:
     from workflow_controller.config.settings import AppConfig
@@ -200,7 +205,9 @@ def cmd_run(
 
 
 @cli.command("serve")
-@click.option("--port", default=18600, type=int, help="HTTP API port")
+@click.option(
+    "--port", default=DEFAULT_HTTP_API_PORT, type=int, show_default=True, help="HTTP API port"
+)
 @click.option("--host", default="127.0.0.1", help="Bind address")
 @click.option(
     "--hook-port",
@@ -235,6 +242,98 @@ def cmd_serve(
     from workflow_controller.api.http.serve import run_serve_command
 
     run_serve_command(port, host, settings_dir, log_level)
+
+
+# restore 客户端等 daemon 完成恢复的上限：恢复是有限步（解包、私有仓重建、检出、导入），
+# 大仓的 bundle 取回可能较慢
+_RESTORE_TIMEOUT_S = 600.0
+# daemon 拒绝时的退出码：422 归档不兼容 / 损坏 / 无状态 → 4，409 冲突 → 5；其余状态 → 3
+_RESTORE_EXIT_BY_STATUS = {422: 4, 409: 5}
+
+
+def _decode_json(raw: bytes) -> Any:
+    """应答体解析为 JSON；不是 JSON 时包成 {"detail": 原文}，调用方只面对一种形状。"""
+    try:
+        return json.loads(raw)
+    except ValueError:
+        return {"detail": raw.decode("utf-8", "replace")}
+
+
+def _post_restore(url: str, body: dict[str, Any]) -> tuple[int, Any]:
+    """向 daemon 的恢复端点 POST 一次，返回 (HTTP 状态码, JSON 应答)；4xx / 5xx 不抛错。"""
+    request = urllib.request.Request(
+        f"{url.rstrip('/')}/api/v1/runs/restore",
+        data=json.dumps(body).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    # 环境里的 http_proxy 会让请求绕道代理（连不上或请求行被改写），回环端点不需要代理
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(request, timeout=_RESTORE_TIMEOUT_S) as response:
+            return response.status, _decode_json(response.read())
+    except urllib.error.HTTPError as e:
+        return e.code, _decode_json(e.read())
+
+
+def _exit_restore(status: int | None, detail: Any, note: str, exit_code: int) -> NoReturn:
+    """失败收尾：stdout 一行 {"error": {status, detail}}（detail 取 daemon 的应答）、stderr 人类可读说明，按退出码结束。"""
+    click.echo(json.dumps({"error": {"status": status, "detail": detail}}, ensure_ascii=False))
+    click.echo(f"restore 失败：{note}{detail}", err=True)
+    raise click.exceptions.Exit(exit_code)
+
+
+@cli.command("restore")
+@click.argument("source", type=click.Path(path_type=Path, exists=True))
+@click.option(
+    "--work-dir",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="工作目录落点（缺省用归档记录里的原路径）",
+)
+@click.option(
+    "--reset",
+    is_flag=True,
+    help="工作目录相对集成线有未提交改动时仍放行：覆盖与集成线不符的内容并删除未跟踪且未被忽略的文件"
+    "（未跟踪以集成线为准：用户仓自己跟踪但不在集成线上的文件同样删除，用户 .git 不动；"
+    "被忽略以检出后的 .gitignore 为准）",
+)
+@click.option(
+    "--url",
+    default=f"http://127.0.0.1:{DEFAULT_HTTP_API_PORT}",
+    show_default=True,
+    help="运行中 daemon 的 HTTP 地址（恢复端点只接受回环请求）",
+)
+def cmd_restore(source: Path, work_dir: Path | None, reset: bool, url: str) -> None:
+    """把运行包目录（含 state.tar.gz）恢复为运行中 daemon 的暂停态新 run；stdout 恰好一行 JSON。
+
+    成功输出 daemon 的 201 应答体 {run_id, parent_run_id, work_dir, warnings[], status}；失败输出
+    {"error": {"status": <HTTP 状态码，连不上为 null>, "detail": "..."}}，说明另写 stderr。
+
+    退出码：0 成功 / 1 连不上 daemon / 2 用法错误 / 3 daemon 以其他状态拒绝（403 非回环、404、5xx）
+    / 4 归档不兼容、损坏、没有状态或本机没有该格式的驱动（422）/ 5 冲突：成员会话已在库、工作目录有未提交改动或被占用（409）。
+    """
+    if not url.startswith(("http://", "https://")):
+        raise click.UsageError("--url 须以 http:// 或 https:// 开头")
+    body: dict[str, Any] = {"source": str(source.resolve())}
+    if work_dir is not None:
+        body["work_dir"] = {"path": str(work_dir.expanduser().resolve()), "reset": reset}
+    try:
+        status, payload = _post_restore(url, body)
+    except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
+        reason = e.reason if isinstance(e, urllib.error.URLError) else e
+        _exit_restore(None, f"无法连接 daemon {url}：{reason}", "", 1)
+    if 200 <= status < 300:
+        click.echo(json.dumps(payload, ensure_ascii=False))
+        run_id = payload.get("run_id") if isinstance(payload, dict) else None
+        click.echo(f"已恢复为暂停态的新 run：{run_id}", err=True)
+        return
+    detail = (payload.get("detail", payload) if isinstance(payload, dict) else payload) or (
+        http.client.responses.get(status, "")
+    )
+    _exit_restore(
+        status, detail, f"daemon 返回 HTTP {status}：", _RESTORE_EXIT_BY_STATUS.get(status, 3)
+    )
 
 
 def main() -> int:

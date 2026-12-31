@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 import time
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -28,8 +29,11 @@ from httpx import ASGITransport, AsyncClient
 from workflow_controller.api.http.routes import runs_routes
 from workflow_controller.api.run_api import RunAPI
 from workflow_controller.core.run_coordinator import RunConfig, RunCoordinator
+from workflow_controller.core.run_export import RunExportService
+from workflow_controller.core.run_state_export import RunStateExporter, WorkspaceArchiveHooks
 from workflow_controller.core.runs import RunStore
 from workflow_controller.core.session_run_affiliation import SessionRunAffiliationService
+from workflow_controller.core.workspace.repository import WorkspaceRepository
 from workflow_controller.plugin.run_driver import SessionSpec, StartSession
 from workflow_controller.session.events import Event, EventType
 from workflow_controller.store.event_store import EventStore
@@ -89,11 +93,12 @@ class FakeSO(PoolFactsMixin):
 
 
 class ApiDriver:
-    """起一个慢成员常驻；记录控制通知与驱动操作。"""
+    """起一个慢成员常驻；记录控制通知与驱动操作（回滚族 op 登记 client_op_id，get_operation 查无此 id 即 LookupError）。"""
 
     def __init__(self) -> None:
         self.controls: list = []
         self.ops: list[str] = []
+        self.operations: set[str] = set()
 
     @staticmethod
     def decide(world, notifications):
@@ -119,6 +124,10 @@ class ApiDriver:
 
     def handle_op(self, op, args):
         self.ops.append(op)
+        if op in ("rollback_node", "rollback_nodes"):
+            self.operations.add(args["client_op_id"])
+        if op == "get_operation" and args.get("operation_id") not in self.operations:
+            raise LookupError(f"操作不存在：{args.get('operation_id')}")
         return {"echo": op, "args": dict(args)}
 
 
@@ -202,6 +211,7 @@ _RUN_DETAIL_KEYS = frozenset(
         "program_ref",
         "params",
         "label",
+        "labels",
         "work_dir",
         "max_parallel",
         "pause_reason",
@@ -260,6 +270,7 @@ class TestStartAndQuery:
         run = got["run"]
         assert set(run) == _RUN_DETAIL_KEYS
         assert run["label"] == "demo" and run["max_parallel"] == 4
+        assert run["labels"] == {"name": "demo"}  # labels 原样透出
         assert run["program_ref"] == "p@1" and run["params"] == {}
         assert run["status"] == "running" and run["kind"] == "workflow"
         [session] = got["sessions"]
@@ -587,6 +598,48 @@ class TestDriverOp:
         assert r.status_code == 503
 
 
+# ── 作用域与操作查询（B6）────────────────────────────────────────
+
+
+class TestScopesAndOperations:
+    """作用域与操作查询端点接到 RunAPI 既有方法：应答原样透出，错误码按 RunAPI 的翻译落 404 / 409。"""
+
+    async def test_scopes_passthrough_and_404(self, tmp_path, monkeypatch):
+        """应答包一层 {"scopes": [...]}：run 无工作区树为空列表；run 不在账 404；有树时逐行透出 list_run_scopes 的返回。"""
+        h = Harness(tmp_path)
+        run_id = await h.start_workflow()
+        r = await h.client.get(f"/api/v1/runs/{run_id}/scopes")
+        assert r.status_code == 200 and r.json() == {"scopes": []}
+        r = await h.client.get("/api/v1/runs/ghost/scopes")
+        assert r.status_code == 404 and "不存在" in r.json()["detail"]
+        rows = [{"scope_id": f"{run_id}-root", "scope_kind": "root", "root_epoch": 3}]
+        monkeypatch.setattr(RunAPI, "list_run_scopes", AsyncMock(return_value=rows))
+        r = await h.client.get(f"/api/v1/runs/{run_id}/scopes")
+        assert r.status_code == 200 and r.json() == {"scopes": rows}
+        RunAPI.list_run_scopes.assert_awaited_once_with(run_id)
+
+    async def test_operation_lookup_200_404_409(self, tmp_path):
+        """操作状态查询：驱动回执原样透出；查无此操作 404；run 停止后（无运行时）409。"""
+        h = Harness(tmp_path)
+        run_id = await h.start_workflow()
+        accepted = await h.client.post(
+            f"/api/v1/runs/{run_id}/driver/op",
+            json={"op": "rollback_node", "args": {"node_id": "a", "client_op_id": "co-1"}},
+        )
+        assert accepted.status_code == 200
+        path = f"/api/v1/runs/{run_id}/operations"
+        r = await h.client.get(f"{path}/co-1")
+        assert r.status_code == 200
+        assert r.json() == {"echo": "get_operation", "args": {"operation_id": "co-1"}}
+        r = await h.client.get(f"{path}/nope")
+        assert r.status_code == 404 and "nope" in r.json()["detail"]
+        r = await h.client.get("/api/v1/runs/ghost/operations/co-1")
+        assert r.status_code == 404 and "不存在" in r.json()["detail"]
+        await h.coord.stop_run(run_id)
+        r = await h.client.get(f"{path}/co-1")
+        assert r.status_code == 409 and "无可用驱动运行时" in r.json()["detail"]
+
+
 # ── 事件游标 ──────────────────────────────────────────────────────
 
 
@@ -717,3 +770,154 @@ class TestEventsAndDelete:
 
         r = await h.client.get(f"/api/v1/runs/{run_id}")  # 其他端点照常 404
         assert r.status_code == 404
+
+
+class TestExportWithState:
+    """B2：带状态导出的 HTTP 面——运行中同步 409 且不产任务；暂停态受理；入参须为布尔。
+
+    导出任务注册表是模块级共享状态，别的用例可能留有条目：断言只看本用例前后的差集。
+    """
+
+    async def test_running_or_workspace_less_run_with_state_is_409_without_task(
+        self, tmp_path, monkeypatch
+    ):
+        """运行中 → 409（running）；暂停后仍 409：本夹具的 run 没有私有仓（未开启工作区隔离），
+        带状态导出要求工作区树（no_workspace，B3）——两种都在 POST 时同步拒绝，不入队、不登记任务。"""
+        h = Harness(tmp_path)
+        run_id = await h.start_workflow()
+        monkeypatch.setattr(runs_routes, "_run_export_task", lambda *a, **k: None)
+        monkeypatch.setattr(runs_routes, "_start_exports_janitor_locked", lambda: None)
+        before = set(runs_routes._EXPORT_TASKS)
+        try:
+            assert (await h.store.get(run_id)).status == "running"
+            resp = await h.client.post(f"/api/v1/runs/{run_id}/export", json={"with_state": True})
+            assert resp.status_code == 409
+            assert "running" in resp.json()["detail"]
+            assert set(runs_routes._EXPORT_TASKS) == before  # POST 时同步拒绝：不入队、不登记任务
+
+            # 不带 with_state 的时点快照相常受理
+            ok = await h.client.post(f"/api/v1/runs/{run_id}/export")
+            assert ok.status_code == 200 and "task_id" in ok.json()
+            assert set(runs_routes._EXPORT_TASKS) - before == {ok.json()["task_id"]}
+
+            # 暂停后：没有私有仓的 run 带状态导出仍同步 409（no_workspace）；时点快照不受影响
+            await h.coord.pause_run(run_id)
+
+            async def paused() -> bool:
+                return (await h.store.get(run_id)).status == "paused"
+
+            await h.eventually(paused)
+            resp = await h.client.post(f"/api/v1/runs/{run_id}/export", json={"with_state": True})
+            assert resp.status_code == 409
+            assert (
+                "工作区隔离" in resp.json()["detail"]
+                and "traceback.enabled" in resp.json()["detail"]
+            )
+            assert set(runs_routes._EXPORT_TASKS) - before == {ok.json()["task_id"]}
+            plain = await h.client.post(f"/api/v1/runs/{run_id}/export")
+            assert plain.status_code == 200 and "task_id" in plain.json()
+            assert set(runs_routes._EXPORT_TASKS) - before == {
+                ok.json()["task_id"],
+                plain.json()["task_id"],
+            }
+        finally:
+            for task_id in set(runs_routes._EXPORT_TASKS) - before:
+                runs_routes._EXPORT_TASKS.pop(task_id, None)
+
+    async def test_with_state_must_be_boolean(self, tmp_path):
+        h = Harness(tmp_path)
+        run_id = await h.start_workflow()
+        before = set(runs_routes._EXPORT_TASKS)
+        for body in ({"with_state": "yes"}, {"with_state": 1}):
+            resp = await h.client.post(f"/api/v1/runs/{run_id}/export", json=body)
+            assert resp.status_code == 422, body
+        assert set(runs_routes._EXPORT_TASKS) == before
+
+
+def _inject_gated_state_export(
+    h: Harness, reached: threading.Event, release: threading.Event
+) -> None:
+    """注入带卡闸的带状态导出服务（真实 RunStateExporter + 假工作区钩子）：后台导出线程的
+    loop 里 archive_bundle 置 reached 后等 release——此时记录切片已读、WIP 已打、bundle 未出。"""
+
+    async def archive_wip(run, scope_rows) -> None:
+        return None
+
+    async def archive_bundle(run, dest) -> None:
+        reached.set()
+        await asyncio.to_thread(release.wait, 10)
+        dest.write_bytes(b"BUNDLE")
+
+    async def read_seed_file(run, relative_path):
+        return None
+
+    async def sync_call(fmt, fn, *args):
+        return fn(*args)
+
+    exporter = RunStateExporter(
+        run_store=h.store,
+        run_root=h.coord.run_data_root,
+        factory_lookup=lambda fmt: None,
+        config=SimpleNamespace(),
+        workspace=WorkspaceArchiveHooks(
+            tree_dir=lambda run: h.program.parent / "tree",  # 非 None = 有私有仓
+            archive_wip=archive_wip,
+            archive_bundle=archive_bundle,
+            read_seed_file=read_seed_file,
+        ),
+    )
+    service = RunExportService(
+        run_store=h.store,
+        event_store=h.event_store,
+        run_root=h.coord.run_data_root,
+        factory_lookup=lambda fmt: None,
+        guarded_call=sync_call,
+        state_exporter=exporter,
+    )
+    setattr(h.coord, "_export_service", service)
+
+
+class TestControlsDuringWithStateExport:
+    """带状态导出进行中（路由后台线程 + 独立 loop）的控制面：resume 409、driver/op 503、
+    DELETE 409，detail 同文案；导出结束后照常受理。run 级锁是 threading.Lock，主 loop 上的
+    非阻塞探测跨线程成立。"""
+
+    async def test_resume_driver_op_delete_refused_until_export_finishes(
+        self, tmp_path, monkeypatch
+    ):
+        h = Harness(tmp_path)
+        monkeypatch.setattr(runs_routes, "_start_exports_janitor_locked", lambda: None)
+        work_dir = tmp_path / "wd"
+        run_id = (
+            await h.coord.start_run(RunConfig(format="fake@1", work_dir=str(work_dir)), h.program)
+        ).run_id
+        await h.eventually(lambda: h.so.started)
+        assert (await h.client.post(f"/api/v1/runs/{run_id}/pause")).status_code == 202
+        # 路由同步门只看私有仓目录在不在：占位即可，归档本体走注入的假钩子
+        WorkspaceRepository(work_dir, run_id).repo_dir.mkdir(parents=True)
+        reached, release = threading.Event(), threading.Event()
+        _inject_gated_state_export(h, reached, release)
+        resp = await h.client.post(f"/api/v1/runs/{run_id}/export", json={"with_state": True})
+        assert resp.status_code == 200
+        task_id = resp.json()["task_id"]
+        assert await asyncio.to_thread(reached.wait, 5)  # 后台导出已持锁、卡在 bundle 钩子
+        text = f"带状态导出进行中，稍后再试：{run_id}"
+        base = f"/api/v1/runs/{run_id}"
+        r = await h.client.post(f"{base}/resume")
+        assert r.status_code == 409 and text in r.json()["detail"]
+        r = await h.client.post(f"{base}/driver/op", json={"op": "reload"})
+        assert r.status_code == 503 and text in r.json()["detail"]
+        r = await h.client.delete(base)
+        assert r.status_code == 409 and text in r.json()["detail"]
+        assert (await h.store.get(run_id)).status == "paused"  # 被拒的动作零副作用
+        release.set()
+
+        def export_done() -> bool:
+            with runs_routes._EXPORT_LOCK:
+                return runs_routes._EXPORT_TASKS[task_id]["status"] == "done"
+
+        await h.eventually(export_done)
+        r = await h.client.post(f"{base}/resume")
+        assert r.status_code == 202 and r.json()["status"] == "running"
+        await h.coord.stop_run(run_id)
+        runs_routes._EXPORT_TASKS.pop(task_id, None)

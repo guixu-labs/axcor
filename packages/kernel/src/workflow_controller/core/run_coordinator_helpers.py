@@ -35,6 +35,7 @@ from typing import TYPE_CHECKING, Any, cast
 import yaml
 
 from workflow_controller.core.run_export import RunExportService
+from workflow_controller.core.run_state_export import RunStateExporter
 from workflow_controller.core.runs import (
     MemberResumeDeniedError,
     RunKind,
@@ -85,6 +86,7 @@ if TYPE_CHECKING:
 
     from workflow_controller.core.orchestrator import SessionFacts
     from workflow_controller.core.run_host import RunHost
+    from workflow_controller.core.run_state_export import WorkspaceArchiveHooks
     from workflow_controller.core.runs import RunRecord, RunStore
     from workflow_controller.plugin.run_driver import RunDriver, RunDriverFactory
 
@@ -979,8 +981,13 @@ def build_export_service(
     factory_lookup: Callable[[str], RunDriverFactory | None],
     guarded_call: Callable[..., Awaitable[Any]],
     config: Any,
+    workspace: WorkspaceArchiveHooks,
 ) -> RunExportService:
-    """装配导出服务：全局 runtime 与用户目录扫描开关取自宿主配置。"""
+    """装配导出服务：全局 runtime 与用户目录扫描开关取自宿主配置。
+
+    带状态导出的导出器一并装配：工作区归档动作（WIP、bundle、种子读取）由协调器以
+    ``workspace`` 钩子注入——工作区核心只经协调器引用，导出模块不碰它。
+    """
     return RunExportService(
         run_store=run_store,
         event_store=event_store,
@@ -989,6 +996,13 @@ def build_export_service(
         guarded_call=guarded_call,
         default_runtime=getattr(config, "runtime", "") or "",
         scan_user_homes=getattr(config, "claude_scan_user_homes", False),
+        state_exporter=RunStateExporter(
+            run_store=run_store,
+            run_root=run_root,
+            factory_lookup=factory_lookup,
+            config=config,
+            workspace=workspace,
+        ),
     )
 
 

@@ -286,6 +286,16 @@ def _resolve_agents_dir(
     return path if path.is_dir() else None
 
 
+def resolve_agents_dir(yaml_path: Path, agents_dir_base: Path | None) -> Path | None:
+    """按运行时同一规则解析程序的 agents 目录（供状态导出复用，不在核心重实现回退）。
+
+    读程序 yaml → ``normalize_config``（缺省 ``../agents``）→ 以 ``agents_dir_base``
+    （缺省 yaml 所在目录）为基准解析；目录不存在返回 None，与 ``translate_program`` 一致。
+    """
+    config = normalize_config(parse_yaml_file(yaml_path) or {})
+    return _resolve_agents_dir(config.get("agents_dir"), agents_dir_base or yaml_path.parent)
+
+
 def _validate_rollback_targets(dag: DAG) -> None:
     """rollback_to 必须非空、存在且是失败节点的严格祖先，否则合并后回滚会错乱。"""
     for node in dag.nodes:

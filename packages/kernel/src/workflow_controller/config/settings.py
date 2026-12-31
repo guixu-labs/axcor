@@ -202,6 +202,8 @@ class WatchdogConfig(BaseModel):
 # 用户可见品牌名默认值：侧边栏标识、浏览器标签标题、Swagger 标题与 CLI help 头共用。
 DEFAULT_BRAND_NAME = "Workflow Controller"
 DEFAULT_HOOK_SERVER_PORT = 18765
+# 内核 HTTP API 的默认端口（serve 的监听端口与 restore 客户端的默认地址共用）；端口不属于 YAML，由 CLI 启动参数提供
+DEFAULT_HTTP_API_PORT = 18600
 
 
 class AppConfig(BaseModel):

@@ -25,7 +25,13 @@ scopes 表住项目库 events.db，建表归 run 记录库的统一迁移管理�
 
 from __future__ import annotations
 
-__all__ = ["SCOPES_DDL", "ScopeLedgerStore"]
+__all__ = [
+    "SCOPES_DDL",
+    "ScopeLedgerStore",
+    "delete_scope_rows_for_tree",
+    "insert_scope_rows",
+    "tree_root_scope_id",
+]
 
 import asyncio
 import threading
@@ -44,6 +50,7 @@ if TYPE_CHECKING:
     import sqlite3
     from collections.abc import Sequence
     from pathlib import Path
+    from typing import Any
 
 SCOPES_DDL = """
     CREATE TABLE IF NOT EXISTS scopes (
@@ -74,12 +81,43 @@ _NEXT_SEQ_SQL = (
 _COLUMN_NAMES = tuple(field.name for field in fields(ScopeRecord))
 _COLUMNS = ", ".join(_COLUMN_NAMES)
 _VALUES = ", ".join([":root_scope_id", *(f":{name}" for name in _COLUMN_NAMES), _NEXT_SEQ_SQL])
+# 表的全部列（树根在前）：原样写入一行时按它核对行键
+_SCOPE_TABLE_COLUMNS = ("root_scope_id", *_COLUMN_NAMES, "seq")
 # 同键覆盖时除建区序号外的列全部换成新值；序号只在首次落表时生效
 _UPSERT_SQL = (
     f"INSERT INTO scopes (root_scope_id, {_COLUMNS}, seq) VALUES ({_VALUES})"
     " ON CONFLICT (root_scope_id, scope_id) DO UPDATE SET"
     + "".join(f" {name} = excluded.{name}," for name in _COLUMN_NAMES[1:]).rstrip(",")
 )
+
+
+def tree_root_scope_id(run_id: str) -> str:
+    """run 的工作区树的根作用域标识（`tree_id = run_id`，作用域记录与检查点记录共用）。"""
+    return f"{run_id}-root"
+
+
+def delete_scope_rows_for_tree(conn: sqlite3.Connection, root_scope_id: str) -> int:
+    """在调用方事务内删一棵作用域树的全部记录行，返回删除行数。"""
+    if not root_scope_id:
+        return 0
+    cursor = conn.execute("DELETE FROM scopes WHERE root_scope_id = ?", (root_scope_id,))
+    return cursor.rowcount
+
+
+def insert_scope_rows(
+    conn: sqlite3.Connection, root_scope_id: str, rows: Sequence[dict[str, Any]]
+) -> None:
+    """在调用方事务内把一棵树的记录行原样写入（含建区序号）：行键须为表列，树根以参数为准。"""
+    for row in rows:
+        unknown = set(row) - set(_SCOPE_TABLE_COLUMNS)
+        if unknown:
+            raise ValueError(f"scopes 行含未知列：{sorted(unknown)}")
+        columns = [c for c in _SCOPE_TABLE_COLUMNS if c in row and c != "root_scope_id"]
+        conn.execute(
+            f"INSERT INTO scopes (root_scope_id, {', '.join(columns)})"
+            f" VALUES (?, {', '.join('?' for _ in columns)})",
+            [root_scope_id, *(row[c] for c in columns)],
+        )
 
 
 def _row_to_record(row: sqlite3.Row) -> ScopeRecord:
@@ -180,10 +218,7 @@ class ScopeLedgerStore:
     def _delete_for_tree_locked(self) -> int:
         """同步面：删本树全部行。"""
         with self._lock, self._connect() as conn:
-            cursor = conn.execute(
-                "DELETE FROM scopes WHERE root_scope_id = ?", (self.root_scope_id,)
-            )
-            return cursor.rowcount
+            return delete_scope_rows_for_tree(conn, self.root_scope_id)
 
     def _connect(self) -> sqlite3.Connection:
         """懒开复用连接；首次访问核对记录表已在库（本模块不建表）。"""

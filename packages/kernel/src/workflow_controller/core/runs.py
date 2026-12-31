@@ -21,6 +21,11 @@ runs 族表住在项目库 events.db。RunStore 是 events.db user_version 阶�
 记账：mint run_id、run 名下 session 清单、终态回写。``finish`` 是终态唯一
 写口（解释器不直写本表），且终态不改判——同状态幂等（收尾重试）、换状态
 拒绝（stop 中崩溃重启不许被改写成 completed）。
+
+记录切片（``export_ledger_slice`` / ``import_ledger_slice``）是 run 级的导出 /
+导入面：导出在一个读事务里取齐 8 张表的行，导入在 ``BEGIN IMMEDIATE`` 单事务
+里盖上新 run_id 与路径映射写回——状态归档（state.tar.gz 的 ledger.json）与
+精确恢复的记录部分，格式见 docs/specs/run-state-archive-restore.md §5。
 """
 
 from __future__ import annotations
@@ -29,6 +34,7 @@ __all__ = [
     "NON_TERMINAL_STATUSES",
     "TERMINAL_STATUSES",
     "FinishResult",
+    "LedgerSlice",
     "RunKind",
     "RunNotFoundError",
     "RunRecord",
@@ -40,6 +46,8 @@ __all__ = [
 import asyncio
 import hashlib
 import json
+import logging
+import re
 import sqlite3
 import threading
 import uuid
@@ -51,13 +59,21 @@ from typing import TYPE_CHECKING, Any
 from workflow_controller.core.checkpoints import (
     IDX_SCOPE_CHECKPOINTS_SCOPE_DDL,
     SCOPE_CHECKPOINTS_DDL,
+    delete_checkpoint_rows_for_tree,
+    insert_checkpoint_rows,
 )
 from workflow_controller.core.status_maps import (
     NON_TERMINAL_STATUSES,
     TERMINAL_STATUSES,
     validate_kind_format,
 )
-from workflow_controller.core.workspace.scope_ledger import SCOPES_DDL
+from workflow_controller.core.workspace.scope_ledger import (
+    SCOPES_DDL,
+    delete_scope_rows_for_tree,
+    insert_scope_rows,
+    tree_root_scope_id,
+)
+from workflow_controller.plugin.run_driver import remap_path
 from workflow_controller.store.event_store import (
     EVENTS_DDL,
     IDX_EVENTS_RUN_DDL,
@@ -71,6 +87,12 @@ from workflow_controller.support.sqlite import open_sqlite_connection
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+logger = logging.getLogger(__name__)
+
+# run_id 的形态：与 _create_locked 铸号（uuid4().hex[:12]）同形，与删除面守卫
+# （run_coordinator_helpers._RUN_ID_RE）一致；导入的新 run_id 随后成为 run 数据根的路径段
+_RUN_ID_RE = re.compile(r"[0-9a-f]{12}")
 
 
 class RunStatus(StrEnum):
@@ -107,8 +129,11 @@ def _coerce_enum(value: str, enum_cls: type[StrEnum]) -> str:
 # v3 = 驱动状态两表（最新快照 + append-only 历史）；
 # v4 = run_driver_state 增终态投影列（/state 降级读源）；
 # v5 = 作用域检查点记录表（与遗留插件的旧检查点表并存，互不相扰）；
-# v6 = 作用域记录表（作用域状态的事实源，树运行时崩溃后据此重建）。
-SCHEMA_VERSION = 6
+# v6 = 作用域记录表（作用域状态的事实源，树运行时崩溃后据此重建）；
+# v7 = scope_checkpoints 增树根列 root_scope_id 并改复合主键 (root_scope_id,
+#      checkpoint_id)：检查点标识不含 run 标识，同库多树此前经 INSERT OR REPLACE
+#      互相覆盖；存量行按 scopes 表回填树根（见 _rebuild_scope_checkpoints_v7）。
+SCHEMA_VERSION = 7
 
 # 档位特征列：判定库 schema 是否齐备（幂等位探针）。
 _V1_RUNS_FEATURES = ("kind", "work_dir", "reopened_at")
@@ -117,6 +142,8 @@ _V3_TABLES = ("run_driver_state", "run_driver_snapshots")
 _V4_RDS_FEATURES = ("projection",)
 _V5_TABLES = ("scope_checkpoints",)
 _V6_TABLES = ("scopes",)
+_V7_CHECKPOINT_ROOT = "root_scope_id"
+_V7_CHECKPOINT_PK = ("root_scope_id", "checkpoint_id")
 # v2 撤销的预算两列（run 级预算不实现）
 _RETIRED_RUNS_COLUMNS = ("max_budget_usd", "spent_usd")
 _V1_SESSIONS_ADDITIONS = (
@@ -132,8 +159,39 @@ def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
     return {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
 
 
+def _scope_checkpoints_v7_ok(conn: sqlite3.Connection) -> bool:
+    """v7 幂等位：scope_checkpoints 带树根列，且主键恰为 (root_scope_id, checkpoint_id)。
+
+    主键经 table_info 的主键位次（第 6 列）读出——非整数主键不标非空，不能靠
+    notnull 探针；「有列而主键仍是单列」的半形态同样不算齐。
+    """
+    info = list(conn.execute("PRAGMA table_info(scope_checkpoints)"))
+    if _V7_CHECKPOINT_ROOT not in {r[1] for r in info}:
+        return False
+    pk = [r[1] for r in sorted((r for r in info if r[5]), key=lambda r: r[5])]
+    return tuple(pk) == _V7_CHECKPOINT_PK
+
+
+def _table_exists(conn: sqlite3.Connection, table: str) -> bool:
+    """表是否已在库（迁移按存在与否决定能否查它）。"""
+    return (
+        conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)
+        ).fetchone()
+        is not None
+    )
+
+
 class RunNotFoundError(LookupError):
     """run_id 不在账面（get / finish / attach 的拒因）。"""
+
+
+class RestoreConflictError(RuntimeError):
+    """导入记录切片的目标身份已被占用（新 run_id 或成员会话 id 已存在于本库）。
+
+    与 ValueError 刻意区分：只有这种准入拒绝映射 409；导入路径上的其他
+    ValueError 属于 bug，应原样冒成 500 而非误报冲突。
+    """
 
 
 class SessionNotInRunError(LookupError):
@@ -323,6 +381,235 @@ def _delete_run_if_implicit_and_empty(conn: sqlite3.Connection, run_id: str) -> 
         conn.execute("DELETE FROM runs WHERE run_id = ?", (run_id,))
 
 
+def _checkpoint_tree_root(
+    scope_id: str,
+    parent_scope_id: str | None,
+    scope_roots: dict[tuple[str, str | None], set[str]],
+    roots_by_scope: dict[str, set[str]],
+    checkpoint_parents: dict[str, str | None],
+) -> str:
+    """旧形状的一行检查点所属树的根；任何分支都返回某个树的根作用域标识。
+
+    作用域标识不含 run 标识、跨树同名：先以（作用域标识, 父标识）在 scopes 表联合定位
+    （scopes 每行自带其树根，等价于沿父链走到 parent_scope_id 为空的那行）。命中多棵树时
+    沿父链上溯，用父作用域所属的树收窄候选——先问 scopes 表；scopes 行已不在再沿检查点
+    表自己的 parent_scope_id 链走（父标识为空的行是根）。候选收敛为一即返回；仍多候选
+    （行本身分不出归属）取字典序最小的根并留警告；两表都不认识父作用域时按今天的形状
+    （行只到根与直接子作用域）把直接父标识当根并留警告。
+    """
+    if parent_scope_id is None:
+        return scope_id
+    exact = scope_roots.get((scope_id, parent_scope_id), set())
+    if len(exact) == 1:
+        return next(iter(exact))
+    candidates = set(exact)
+    parent, seen = parent_scope_id, set()
+    while parent not in seen:
+        seen.add(parent)
+        roots = roots_by_scope.get(parent, set())
+        if roots:
+            candidates = (candidates & roots) or candidates or roots
+            break
+        if parent not in checkpoint_parents:
+            break
+        grandparent = checkpoint_parents[parent]
+        if grandparent is None:
+            return parent  # 检查点表里的根行（父标识为空）
+        parent = grandparent
+    if len(candidates) == 1:
+        return next(iter(candidates))
+    root = min(candidates) if candidates else parent_scope_id
+    logger.warning(
+        "scope_checkpoints 迁移：作用域 %s 的树根%s，取 %s",
+        scope_id,
+        "有多个候选" if candidates else "无法判定（两表都不认识其父作用域，按直接子作用域处理）",
+        root,
+    )
+    return root
+
+
+def _rebuild_scope_checkpoints_v7(conn: sqlite3.Connection) -> None:
+    """v7 迁移：旧形状的 scope_checkpoints 重建为「树根列 + 复合主键」，存量行逐行回填树根。
+
+    SQLite 不能改主键，照 v2 events 重建的做法：读出旧行 → DROP → 按新 DDL 建 →
+    写回，与盖戳同一事务（不留「新表 + 旧档位」的半升级态）。索引随旧表 DROP，
+    由调用方随后的 IDX_SCOPE_CHECKPOINTS_SCOPE_DDL 重铺。表已是 v7 形状则不动。
+    """
+    if not _table_exists(conn, "scope_checkpoints") or _scope_checkpoints_v7_ok(conn):
+        return
+    rows = [dict(r) for r in conn.execute("SELECT * FROM scope_checkpoints").fetchall()]
+    for row in rows:
+        # 「有树根列而主键仍是单列」的半形态也走到这里：旧值作废，树根以回填为准
+        row.pop(_V7_CHECKPOINT_ROOT, None)
+    scope_roots: dict[tuple[str, str | None], set[str]] = {}
+    roots_by_scope: dict[str, set[str]] = {}
+    if _table_exists(conn, "scopes"):
+        for scope_id, parent_scope_id, root_scope_id in conn.execute(
+            "SELECT scope_id, parent_scope_id, root_scope_id FROM scopes"
+        ):
+            scope_roots.setdefault((scope_id, parent_scope_id), set()).add(root_scope_id)
+            roots_by_scope.setdefault(scope_id, set()).add(root_scope_id)
+    checkpoint_parents: dict[str, str | None] = {}
+    for row in rows:
+        checkpoint_parents.setdefault(row["scope_id"], row["parent_scope_id"])
+    conn.execute("DROP TABLE scope_checkpoints")
+    conn.execute(SCOPE_CHECKPOINTS_DDL)
+    for row in rows:
+        root = _checkpoint_tree_root(
+            row["scope_id"], row["parent_scope_id"], scope_roots, roots_by_scope, checkpoint_parents
+        )
+        columns = ", ".join(row)
+        conn.execute(
+            f"INSERT INTO scope_checkpoints ({_V7_CHECKPOINT_ROOT}, {columns})"
+            f" VALUES ({', '.join('?' for _ in range(len(row) + 1))})",
+            [root, *row.values()],
+        )
+
+
+# ── 记录切片（导出 / 导入）────────────────────────────────────────
+
+# runs 行里按路径映射改写的两列（设计稿 §8.4 第 1 处；驱动快照里的路径由 B3 的钩子改）
+_SLICE_RUN_PATH_COLUMNS = ("work_dir", "program_ref")
+# 成员列表 config_json 里不进切片的两个整键（凭据与 hook 设置，§8.8）
+_SESSION_CONFIG_REDACTED = ("env_overrides", "hooks")
+
+
+@dataclass
+class LedgerSlice:
+    """一个 run 的记录切片：8 张表的原始行（JSON 列保持文本），可整体序列化为 ledger.json。
+
+    ``run`` 是 runs 行、``driver_state`` 是 run_driver_state 行（无快照时为空字典），
+    其余是该 run 的行列表；由 ``export_ledger_slice`` 产出，``import_ledger_slice`` 消费。
+    """
+
+    run: dict[str, Any]
+    run_sessions: list[dict[str, Any]]
+    sessions: list[dict[str, Any]]
+    driver_state: dict[str, Any]
+    run_events: list[dict[str, Any]]
+    handoff_relations: list[dict[str, Any]]
+    scopes: list[dict[str, Any]]
+    scope_checkpoints: list[dict[str, Any]]
+
+
+def _remap_path(value: str | None, path_map: dict[str, str]) -> str | None:
+    """按最长前缀改写一个路径字符串（前缀须落在路径段边界）；不命中则原样返回。
+
+    规则只有 SDK 里的一份（``plugin.run_driver.remap_path``）：切片的路径列改键与
+    恢复服务的驱动快照钩子共用。
+    """
+    return remap_path(value, path_map)
+
+
+def _session_config_redacted(raw: str) -> dict[str, Any]:
+    """成员列表 config_json 解析后剥掉 env_overrides 与 hooks 两个整键，其余键原样。"""
+    config = json.loads(raw)
+    for key in _SESSION_CONFIG_REDACTED:
+        config.pop(key, None)
+    return config
+
+
+def _rekey_run_row(
+    row: dict[str, Any],
+    *,
+    old_run_id: str,
+    new_run_id: str,
+    path_map: dict[str, str],
+    status_override: str | None,
+    labels: dict[str, str] | None,
+) -> dict[str, Any]:
+    """runs 行：换 run_id、按映射改两列路径、非终态才盖状态、labels 并入调用方键与来源 run。
+
+    labels 的并入顺序：原 labels → 调用方传入的键 → ``parent_run_id`` / ``origin``（后两者
+    是导入的事实，不可被调用方覆盖）。
+    """
+    row = dict(row)
+    row["run_id"] = new_run_id
+    for column in _SLICE_RUN_PATH_COLUMNS:
+        row[column] = _remap_path(row.get(column), path_map)
+    if status_override is not None and row["status"] not in TERMINAL_STATUSES:
+        row["status"] = status_override
+    merged = {
+        **json.loads(row["labels"] or "{}"),
+        **(labels or {}),
+        "parent_run_id": old_run_id,
+        "origin": "restored",
+    }
+    row["labels"] = json.dumps(merged)
+    return row
+
+
+def _rekey_session_row(
+    row: dict[str, Any], *, old_run_id: str, new_run_id: str, path_map: dict[str, str]
+) -> dict[str, Any]:
+    """sessions 行：config_json 的 cwd 按映射改写、旁证的 run_id 换新；凭据与 hook 设置不落库。"""
+    row = dict(row)
+    config = _session_config_redacted(row["config_json"])
+    if config.get("cwd"):
+        config["cwd"] = _remap_path(config["cwd"], path_map)
+    if config.get("run_id") == old_run_id:
+        config["run_id"] = new_run_id
+    row["config_json"] = json.dumps(config)
+    return row
+
+
+def _rekey_scope_row(
+    row: dict[str, Any], *, old_root: str, new_root: str, path_map: dict[str, str]
+) -> dict[str, Any]:
+    """scopes 行：树根换新，根行 scope_id 与子行 parent_scope_id 里的根标识随之替换，workspace_ref 改路径段。"""
+    row = dict(row)
+    row["root_scope_id"] = new_root
+    for key in ("scope_id", "parent_scope_id"):
+        if row.get(key):
+            row[key] = row[key].replace(old_root, new_root)
+    row["workspace_ref"] = _remap_path(row.get("workspace_ref"), path_map)
+    return row
+
+
+def _rekey_checkpoint_row(row: dict[str, Any], *, old_root: str, new_root: str) -> dict[str, Any]:
+    """scope_checkpoints 行：树根换新，标识列里的根作用域标识随之替换；checkpoint_id 的格式不变。"""
+    row = dict(row)
+    row["root_scope_id"] = new_root
+    for key in ("checkpoint_id", "scope_id", "parent_scope_id"):
+        if row.get(key):
+            row[key] = row[key].replace(old_root, new_root)
+    return row
+
+
+def _insert_row(
+    conn: sqlite3.Connection, table: str, row: dict[str, Any], *, drop: tuple[str, ...] = ()
+) -> None:
+    """导入事务内按行原样写入一张 run 族表：行键须为表列，drop 的列（自增主键）留给新库。"""
+    unknown = set(row) - _table_columns(conn, table)
+    if unknown:
+        raise ValueError(f"{table} 行含未知列：{sorted(unknown)}")
+    columns = [c for c in row if c not in drop]
+    conn.execute(
+        f"INSERT INTO {table} ({', '.join(columns)}) VALUES ({', '.join('?' for _ in columns)})",
+        [row[c] for c in columns],
+    )
+
+
+def _assert_restore_targets_free(
+    conn: sqlite3.Connection, new_run_id: str, session_ids: list[str]
+) -> None:
+    """导入前置：新 run_id 与全部成员会话 id 都不在本库，否则 RestoreConflictError。"""
+    if conn.execute("SELECT 1 FROM runs WHERE run_id = ?", (new_run_id,)).fetchone():
+        raise RestoreConflictError(f"run {new_run_id} 已存在于本库")
+    if not session_ids:
+        return
+    marks = ",".join("?" for _ in session_ids)
+    for sql in (
+        f"SELECT id FROM sessions WHERE id IN ({marks})",
+        f"SELECT session_id FROM run_sessions WHERE session_id IN ({marks})",
+    ):
+        hit = conn.execute(sql, session_ids).fetchone()
+        if hit is not None:
+            raise RestoreConflictError(
+                f"成员会话 {hit[0]} 已存在于本库：同一份切片只能导入一次（会话 id 不重铸）"
+            )
+
+
 class RunStore:
     def __init__(self, db_path: Path) -> None:
         self.db_path = db_path
@@ -363,6 +650,7 @@ class RunStore:
         v4_ok = set(_V4_RDS_FEATURES) <= _table_columns(conn, "run_driver_state")
         v5_ok = set(_V5_TABLES) <= tables
         v6_ok = set(_V6_TABLES) <= tables
+        v7_ok = v5_ok and _scope_checkpoints_v7_ok(conn)
         version = conn.execute("PRAGMA user_version").fetchone()[0]
         return (
             runs_ok
@@ -373,6 +661,7 @@ class RunStore:
             and v4_ok
             and v5_ok
             and v6_ok
+            and v7_ok
             and version >= SCHEMA_VERSION
         )
 
@@ -631,6 +920,30 @@ class RunStore:
         """单库单事务级联删除，可重复调用；返回成员 session id 清单，run 不存在返回 None。"""
         return await asyncio.to_thread(self._delete_run_locked, run_id)
 
+    async def export_ledger_slice(self, run_id: str) -> LedgerSlice:
+        """只读导出：一个读事务取齐该 run 在 8 张表的行（成员 config_json 剥 env_overrides / hooks）。"""
+        return await asyncio.to_thread(self._export_ledger_slice_locked, run_id)
+
+    async def import_ledger_slice(
+        self,
+        slice: LedgerSlice,
+        *,
+        new_run_id: str,
+        path_map: dict[str, str],
+        status_override: str | None = None,
+        labels: dict[str, str] | None = None,
+    ) -> RunRecord:
+        """单事务导入：盖上新 run_id 与路径映射写回 8 张表，返回新 run 记录。
+
+        成员会话 id 或新 run_id 已存在于本库 → RestoreConflictError；任一步失败整体
+        回滚。``status_override`` 只盖非终态快照（恢复服务传 "paused"），终态保持。
+        ``labels`` 并入原 labels 之后、``parent_run_id`` / ``origin`` 之前（恢复服务
+        经它传 parent_state_id、restore_paths 等；后两者不可被覆盖）。
+        """
+        return await asyncio.to_thread(
+            self._import_ledger_slice_locked, slice, new_run_id, path_map, status_override, labels
+        )
+
     def _connect(self) -> sqlite3.Connection:
         # isolation_level=None（显式事务）：DDL 与 user_version 盖戳需同一事务，
         # 而 python-sqlite3 的隐式事务只覆盖 DML，不含 DDL/PRAGMA。
@@ -686,8 +999,11 @@ class RunStore:
             conn.execute(RUN_DRIVER_SNAPSHOTS_DDL)
             conn.execute(IDX_RDS_HIST_DDL)
             conn.execute(SCOPE_CHECKPOINTS_DDL)
-            conn.execute(IDX_SCOPE_CHECKPOINTS_SCOPE_DDL)
+            # v7：旧形状的 scope_checkpoints 重建为复合主键并回填树根（要查 scopes 表，
+            # 故先铺 v6 表）；随表 DROP 的索引在重建之后重铺
             conn.execute(SCOPES_DDL)
+            _rebuild_scope_checkpoints_v7(conn)
+            conn.execute(IDX_SCOPE_CHECKPOINTS_SCOPE_DDL)
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             conn.execute("COMMIT")
         except BaseException:
@@ -1168,9 +1484,11 @@ class RunStore:
         找到，故先删数据后删名册；handoff 两端任一指向成员即删（对齐
         delete_session 口径）；成员的 sessions/run_sessions 行随 run 删，
         不留指向已删 run 的残留；已脱离的 session 不追删，残留 run_id
-        戳只是历史痕迹。
+        戳只是历史痕迹。作用域树的两张表（scopes / scope_checkpoints）按
+        树根随 run 连删——此前残留在库，导出切片要带上、导入要改键。
         """
         session_subquery = "SELECT session_id FROM run_sessions WHERE run_id = ?"
+        root = tree_root_scope_id(run_id)
         with self._lock, self._connect() as conn:
             exists = conn.execute("SELECT 1 FROM runs WHERE run_id = ?", (run_id,)).fetchone()
             if exists is None:
@@ -1198,11 +1516,151 @@ class RunStore:
                 conn.execute("DELETE FROM run_driver_snapshots WHERE run_id = ?", (run_id,))
                 conn.execute("DELETE FROM run_driver_state WHERE run_id = ?", (run_id,))
                 conn.execute("DELETE FROM runs WHERE run_id = ?", (run_id,))
+                delete_scope_rows_for_tree(conn, root)
+                delete_checkpoint_rows_for_tree(conn, root)
                 conn.execute("COMMIT")
             except BaseException:
                 conn.execute("ROLLBACK")
                 raise
         return session_ids
+
+    def _export_ledger_slice_locked(self, run_id: str) -> LedgerSlice:
+        """同步面：一个读事务（同一快照）取齐 8 张表；成员 config_json 剥键后返回。"""
+        members = "SELECT session_id FROM run_sessions WHERE run_id = ?"
+        root = tree_root_scope_id(run_id)
+        queries = {
+            "run_sessions": (
+                "SELECT * FROM run_sessions WHERE run_id = ? ORDER BY attached_at, session_id",
+                (run_id,),
+            ),
+            "sessions": (f"SELECT * FROM sessions WHERE id IN ({members}) ORDER BY id", (run_id,)),
+            "driver_state": ("SELECT * FROM run_driver_state WHERE run_id = ?", (run_id,)),
+            "run_events": ("SELECT * FROM run_events WHERE run_id = ? ORDER BY id", (run_id,)),
+            "handoff_relations": (
+                "SELECT * FROM handoff_relations"
+                f" WHERE from_session_id IN ({members}) OR to_session_id IN ({members}) ORDER BY id",
+                (run_id, run_id),
+            ),
+            "scopes": ("SELECT * FROM scopes WHERE root_scope_id = ? ORDER BY seq", (root,)),
+            "scope_checkpoints": (
+                "SELECT * FROM scope_checkpoints WHERE root_scope_id = ?"
+                " ORDER BY created_at, checkpoint_id",
+                (root,),
+            ),
+        }
+        with self._lock, self._connect() as conn:
+            conn.execute("BEGIN")
+            try:
+                run = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+                if run is None:
+                    raise RunNotFoundError(run_id)
+                tables = {
+                    name: [dict(r) for r in conn.execute(sql, params).fetchall()]
+                    for name, (sql, params) in queries.items()
+                }
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+        for row in tables["sessions"]:
+            row["config_json"] = json.dumps(_session_config_redacted(row["config_json"]))
+        driver_state = tables["driver_state"]
+        return LedgerSlice(
+            run=dict(run),
+            run_sessions=tables["run_sessions"],
+            sessions=tables["sessions"],
+            driver_state=driver_state[0] if driver_state else {},
+            run_events=tables["run_events"],
+            handoff_relations=tables["handoff_relations"],
+            scopes=tables["scopes"],
+            scope_checkpoints=tables["scope_checkpoints"],
+        )
+
+    def _import_ledger_slice_locked(
+        self,
+        slice: LedgerSlice,
+        new_run_id: str,
+        path_map: dict[str, str],
+        status_override: str | None,
+        labels: dict[str, str] | None,
+    ) -> RunRecord:
+        """同步面：BEGIN IMMEDIATE 单事务写 8 张表并改键；任一步失败整体回滚。
+
+        写入顺序按外键依赖：runs 先行（run_sessions / run_driver_state 引用它），
+        作用域两表经各自存储的行写入面落在最后。自增主键让新库重新编号。
+        """
+        if status_override is not None and status_override not in NON_TERMINAL_STATUSES:
+            raise ValueError(
+                f"status_override 只能是非终态（{'/'.join(NON_TERMINAL_STATUSES)}），"
+                f"收到：{status_override!r}"
+            )
+        if not _RUN_ID_RE.fullmatch(new_run_id):
+            raise ValueError(
+                f"new_run_id 须为 12 位十六进制（与 uuid4().hex[:12] 同形），收到：{new_run_id!r}"
+            )
+        old_run_id = slice.run["run_id"]
+        old_root, new_root = tree_root_scope_id(old_run_id), tree_root_scope_id(new_run_id)
+        session_ids = sorted(
+            {r["session_id"] for r in slice.run_sessions} | {r["id"] for r in slice.sessions}
+        )
+        with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                _assert_restore_targets_free(conn, new_run_id, session_ids)
+                _insert_row(
+                    conn,
+                    "runs",
+                    _rekey_run_row(
+                        slice.run,
+                        old_run_id=old_run_id,
+                        new_run_id=new_run_id,
+                        path_map=path_map,
+                        status_override=status_override,
+                        labels=labels,
+                    ),
+                )
+                for row in slice.run_sessions:
+                    _insert_row(conn, "run_sessions", {**row, "run_id": new_run_id})
+                for row in slice.sessions:
+                    _insert_row(
+                        conn,
+                        "sessions",
+                        _rekey_session_row(
+                            row, old_run_id=old_run_id, new_run_id=new_run_id, path_map=path_map
+                        ),
+                    )
+                if slice.driver_state:
+                    _insert_row(
+                        conn, "run_driver_state", {**slice.driver_state, "run_id": new_run_id}
+                    )
+                for row in slice.run_events:
+                    _insert_row(conn, "run_events", {**row, "run_id": new_run_id}, drop=("id",))
+                for row in slice.handoff_relations:
+                    _insert_row(conn, "handoff_relations", row, drop=("id",))
+                insert_scope_rows(
+                    conn,
+                    new_root,
+                    [
+                        _rekey_scope_row(r, old_root=old_root, new_root=new_root, path_map=path_map)
+                        for r in slice.scopes
+                    ],
+                )
+                insert_checkpoint_rows(
+                    conn,
+                    new_root,
+                    [
+                        _rekey_checkpoint_row(r, old_root=old_root, new_root=new_root)
+                        for r in slice.scope_checkpoints
+                    ],
+                )
+                saved = conn.execute(
+                    "SELECT * FROM runs WHERE run_id = ?", (new_run_id,)
+                ).fetchone()
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+        return _to_record(saved)
 
     def _mint_implicit_locked(
         self,

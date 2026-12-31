@@ -35,7 +35,7 @@ log = logging.getLogger(__name__)
 # (模块名, 前缀, tag, 中文描述) —— 模块名为 workflow_controller.api.http.routes.<名>
 KERNEL_DOMAIN_ROUTES: tuple[tuple[str, str, str, str], ...] = (
     ("sessions_routes", "/api/v1", "sessions", "Session 启动、控制、导入与提示注入"),
-    ("runs_routes", "/api/v1/runs", "runs", "Run 启动、组控、成员操作、事件与导出"),
+    ("runs_routes", "/api/v1/runs", "runs", "Run 启动、组控、成员操作、事件、导出与状态归档恢复"),
     ("overview_routes", "/api/v1", "overview", "健康检查、流水线进度、用量与事件轮询"),
     ("config_routes", "/api/v1", "config", "全局与项目配置、最近项目与目录浏览"),
     ("auth_routes", "/api/v1", "auth", "Provider 池、密钥状态与全局认证设置"),

@@ -89,6 +89,24 @@ class RunExportContributor(Protocol):
         raise NotImplementedError
 
 
+@dataclass(frozen=True)
+class RunExportResources:
+    """状态导出时由 format 所有者解析的磁盘资源位置；``agents_dir`` 为 None 表示该 run 无 agents 资源。"""
+
+    agents_dir: Path | None = None
+
+
+class RunExportResourceResolver(Protocol):
+    """驱动工厂的可选状态导出面：按驱动快照与冻结程序解析 agents 等资源目录。
+
+    解析须复用运行时的同一套翻译（graph：translator 的 ``agents_dir`` 缺省与相对基准
+    ``agents_dir_base``），核心不自实现回退；核心拿不到目录时才回退到控制器全局配置。
+    """
+
+    def resolve_export_resources(self, request: RunExportRequest) -> RunExportResources:
+        raise NotImplementedError
+
+
 def synthetic_member_id(
     run_id: str,
     node_path: str,

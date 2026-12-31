@@ -70,6 +70,8 @@ workflow-controller serve --port 18600 --hook-port 18765
 curl -s http://127.0.0.1:18600/api/v1/health
 ```
 
+带状态的运行包（`with_state` 导出）经 `workflow-controller restore <运行包目录> --work-dir <目录>` 恢复为运行中 daemon 的暂停态新 run——命令只是对 `POST /api/v1/runs/restore` 的薄客户端，stdout 一行 JSON；退出码与请求形状见 [HEADLESS.md](HEADLESS.md)。
+
 内核面 HTTP API 与 SSE 事件清单见 [docs/api-contract.md](docs/api-contract.md)，由 `packages/kernel/kernel_tests/contract/manifest.yaml` 生成。
 
 ## 子集导出

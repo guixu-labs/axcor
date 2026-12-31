@@ -294,6 +294,16 @@ class TestWorkflowDelete:
         sd = h.bus.ephemeral[0]  # 驱逐前给成员补发清理通知（不落库）
         assert sd.session_id == sid and sd.data["session_id"] == sid
 
+    async def test_delete_reclaims_state_lock_entry(self, tmp_path):
+        """delete_run 末尾回收 run 级状态锁条目：控制动作建过的锁不随 run 删除残留。"""
+        h = Harness(tmp_path)
+        run_id = await h.start_workflow()
+        await h.eventually(lambda: h.count("run_sessions", "run_id = ?", (run_id,)) > 0)
+        await h.coord.stop_run(run_id)  # 控制动作经 _quiescent 建锁
+        assert run_id in getattr(h.coord, "_state_locks")
+        await h.coord.delete_run(run_id)
+        assert run_id not in getattr(h.coord, "_state_locks")
+
     async def test_run_root_removed_work_dir_untouched(self, tmp_path):
         h = Harness(tmp_path)
         work = tmp_path / "work"

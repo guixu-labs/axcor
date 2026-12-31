@@ -31,6 +31,7 @@ from workflow_controller.core.checkpoints import CheckpointStore
 from workflow_controller.core.run_coordinator import RunConfig, RunCoordinator
 from workflow_controller.core.runs import RunStore
 from workflow_controller.core.session_run_affiliation import SessionRunAffiliationService
+from workflow_controller.core.workspace.scope_ledger import tree_root_scope_id
 from workflow_controller.plugin.run_driver import (
     ArtifactRead,
     FinishOutcome,
@@ -448,12 +449,12 @@ async def test_terminal_commit_records_checkpoints(tmp_path: Path) -> None:
         return [_prepare_action(work_root)]
 
     h = BridgeHarness(tmp_path, plan)
-    await h.start_and_finish()
+    run_id = await h.start_and_finish()
 
     committed = _notes_of(h.driver, ScopeTerminalCommitted)
     assert len(committed) == 1
     assert len(committed[0].commit) == 40
-    checkpoints = CheckpointStore(h.store.db_path)
+    checkpoints = CheckpointStore(h.store.db_path, root_scope_id=tree_root_scope_id(run_id))
     rows = await checkpoints.list_for_scope("node-a")
     checkpoints.close()
     by_trigger = {row.trigger.value: row for row in rows}
@@ -535,11 +536,11 @@ async def test_claims_default_registers_and_lands_in_checkpoint(tmp_path: Path) 
         return [_prepare_action(work_root, "node-a", "op-1", writes=claims)]
 
     h = BridgeHarness(tmp_path, plan)
-    await h.start_and_finish()
+    run_id = await h.start_and_finish()
 
     assert len(_notes_of(h.driver, ScopeWorkspacePrepared)) == 2
     assert not _notes_of(h.driver, WorkspaceActionFailed)
-    checkpoints = CheckpointStore(h.store.db_path)
+    checkpoints = CheckpointStore(h.store.db_path, root_scope_id=tree_root_scope_id(run_id))
     for scope_id in ("node-a", "node-b"):
         rows = await checkpoints.list_for_scope(scope_id)
         scope_start = next(row for row in rows if row.trigger.value == "scope_start")

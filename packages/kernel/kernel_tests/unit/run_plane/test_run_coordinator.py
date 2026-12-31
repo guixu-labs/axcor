@@ -27,7 +27,13 @@ from typing import ClassVar
 import pytest
 
 from workflow_controller.core.run_coordinator import LoopState, RunHost, next_loop_state
-from workflow_controller.core.runs import RunStatus, RunStore
+from workflow_controller.core.run_export import (
+    RunExportRefusedError,
+    RunExportService,
+    RunStateExportingError,
+)
+from workflow_controller.core.run_state_export import RunStateExporter, WorkspaceArchiveHooks
+from workflow_controller.core.runs import RunNotFoundError, RunStatus, RunStore
 from workflow_controller.core.session_run_affiliation import SessionRunAffiliationService
 from workflow_controller.plugin.run_driver import (
     AllSessionsTerminal,
@@ -44,6 +50,7 @@ from workflow_controller.plugin.run_driver import (
     StartSession,
 )
 from workflow_controller.session.events import SessionOutcome
+from workflow_controller.store.event_store import EventStore
 
 from ._run_plane_stubs import (
     PoolFactsMixin,
@@ -726,6 +733,159 @@ class TestOpChannel:
                 if time.monotonic() > deadline:
                     pytest.fail("迟达应答未留痕：结果被静默丢弃")
                 await asyncio.sleep(0.02)
+
+
+# ── 带状态导出的 run 级锁 ────────────────────────────────────────
+
+
+class SlowMemberDriver(FakeDriver):
+    """只起一个常驻慢成员（名含 slow 不自动结束）：run 停在 running，供暂停与带状态导出。"""
+
+    def decide(self, world, notifications):
+        self.rounds += 1
+        self.activated.extend(n for n in notifications if isinstance(n, SessionActivated) and n.ok)
+        if not self.activated and world.in_flight == 0:
+            return [StartSession(spec=_spec("n1-slow"), context="a")]
+        return []
+
+
+async def _wait_until(pred, timeout_s: float = 5.0) -> None:
+    """轮询到条件成立；超时即红，不留悬挂等待。"""
+
+    async def _poll() -> None:
+        while not pred():
+            await asyncio.sleep(0.01)
+
+    await asyncio.wait_for(_poll(), timeout_s)
+
+
+async def _sync_call(fmt, fn, *args):
+    return fn(*args)
+
+
+def _inject_gated_state_export(h: Harness, reached: asyncio.Event, gate: asyncio.Event) -> None:
+    """向协调器注入带卡闸的带状态导出服务：真实 RunStateExporter + 假工作区钩子，
+    archive_bundle 卡住时记录切片已读、WIP 已打、bundle 未出。"""
+
+    async def archive_wip(run, scope_rows) -> None:
+        return None
+
+    async def archive_bundle(run, dest) -> None:
+        reached.set()
+        await gate.wait()
+        dest.write_bytes(b"BUNDLE")
+
+    async def read_seed_file(run, relative_path):
+        return None
+
+    exporter = RunStateExporter(
+        run_store=h.store,
+        run_root=h.coord.run_data_root,
+        factory_lookup=lambda fmt: None,
+        config=SimpleNamespace(),
+        workspace=WorkspaceArchiveHooks(
+            tree_dir=lambda run: h.program.parent / "tree",  # 非 None = 有私有仓
+            archive_wip=archive_wip,
+            archive_bundle=archive_bundle,
+            read_seed_file=read_seed_file,
+        ),
+    )
+    service = RunExportService(
+        run_store=h.store,
+        event_store=EventStore(h.store.db_path),
+        run_root=h.coord.run_data_root,
+        factory_lookup=lambda fmt: None,
+        guarded_call=_sync_call,
+        state_exporter=exporter,
+    )
+    setattr(h.coord, "_export_service", service)
+
+
+class TestStateExportLock:
+    """带状态导出全程持 run 级锁：期间会改动工作区或记录的控制动作同步拒绝，结束后照常受理。"""
+
+    async def _paused_run(self, tmp_path) -> tuple[Harness, str, asyncio.Event, asyncio.Event]:
+        """起 run、等成员出生、暂停，并注入带卡闸的导出服务；返回 (夹具, run_id, reached, gate)。"""
+        h = Harness(tmp_path, FakeFactory("fake@1", SlowMemberDriver()))
+        run_id = await h.start()
+        await _wait_until(lambda: h.so.started)
+        assert (await h.coord.pause_run(run_id)).status == "paused"
+        reached, gate = asyncio.Event(), asyncio.Event()
+        _inject_gated_state_export(h, reached, gate)
+        return h, run_id, reached, gate
+
+    async def test_controls_refused_while_with_state_export_holds_lock(self, tmp_path):
+        """导出卡在 bundle 钩子期间：resume / stop / restart / 驱动 op / delete 各抛
+        RunStateExportingError 且零副作用；放开后导出成功、resume 照常回 running。"""
+        h, run_id, reached, gate = await self._paused_run(tmp_path)
+        export = asyncio.create_task(h.coord.export_run(run_id, with_state=True))
+        await asyncio.wait_for(reached.wait(), 5)
+        for action in (
+            lambda: h.coord.resume_run(run_id),
+            lambda: h.coord.stop_run(run_id),
+            lambda: h.coord.restart_run(run_id),
+            lambda: h.coord.request_driver_op(run_id, "ping"),
+            lambda: h.coord.delete_run(run_id),
+        ):
+            with pytest.raises(
+                RunStateExportingError, match=f"带状态导出进行中，稍后再试：{run_id}"
+            ):
+                await action()
+        assert (await h.store.get(run_id)).status == "paused"
+        gate.set()
+        result = await asyncio.wait_for(export, 5)
+        assert result["ok"] and result["state"] is not None
+
+        assert (await h.coord.resume_run(run_id)).status == "running"
+        await h.coord.stop_run(run_id)
+
+    async def test_with_state_export_after_resume_still_refused_as_running(self, tmp_path):
+        """先 resume 再带状态导出：仍是既有的 RunExportRefusedError（running），锁随拒绝释放。"""
+        h, run_id, _, _ = await self._paused_run(tmp_path)
+        assert (await h.coord.resume_run(run_id)).status == "running"
+        with pytest.raises(RunExportRefusedError, match="running"):
+            await h.coord.export_run(run_id, with_state=True)
+        assert (await h.coord.stop_run(run_id)).status == "stopped"
+
+    async def test_plain_export_does_not_hold_state_lock(self, tmp_path, monkeypatch):
+        """不带 with_state 的时点快照不持锁：导出进行中 resume 照常受理（行为不变）。"""
+        h, run_id, _, _ = await self._paused_run(tmp_path)
+        service = getattr(h.coord, "_export_service")
+        reached, gate = asyncio.Event(), asyncio.Event()
+        write_archive = getattr(service, "_write_archive")
+
+        async def gated_write_archive(*args, **kwargs):
+            reached.set()
+            await gate.wait()
+            return await write_archive(*args, **kwargs)
+
+        monkeypatch.setattr(service, "_write_archive", gated_write_archive)
+        export = asyncio.create_task(h.coord.export_run(run_id, archive=True))
+        await asyncio.wait_for(reached.wait(), 5)
+        assert (await h.coord.resume_run(run_id)).status == "running"
+        gate.set()
+        result = await asyncio.wait_for(export, 5)
+        assert result["archive"] and result["state"] is None
+        assert (await h.coord.stop_run(run_id)).status == "stopped"
+
+    async def test_unknown_run_leaves_no_state_lock_entry(self, tmp_path):
+        """404 路径不泄漏锁条目：对不在记录库的 run 调各控制入口与带状态导出得
+        RunNotFoundError 后，_state_locks 里没有它。"""
+        h = Harness(tmp_path, FakeFactory("fake@1", SlowMemberDriver()))
+        _inject_gated_state_export(h, asyncio.Event(), asyncio.Event())
+        ghost = "0b1c2d3e4f50"  # 格式合法但不在记录库
+        for action in (
+            lambda: h.coord.resume_run(ghost),
+            lambda: h.coord.stop_run(ghost),
+            lambda: h.coord.restart_run(ghost),
+            lambda: h.coord.request_driver_op(ghost, "ping"),
+            lambda: h.coord.export_run(ghost, with_state=True),
+        ):
+            with pytest.raises(RunNotFoundError):
+                await action()
+            assert ghost not in getattr(h.coord, "_state_locks")  # 每个入口各自回收
+        await h.coord.delete_run(ghost)  # 幂等删除同样走守卫并回收
+        assert getattr(h.coord, "_state_locks") == {}
 
 
 # ── 重启：池缺席成员的恢复读 ──────────────────────────────────────

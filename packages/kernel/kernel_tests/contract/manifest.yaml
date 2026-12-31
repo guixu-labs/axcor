@@ -6,15 +6,26 @@ routes:
     # Run 全量面（runs_routes.py）
     - [POST, "/api/v1/runs", [201, 422]]
     - [GET, "/api/v1/runs", []]
+    # run 记录带 labels（runs 表的 labels 列原样：name、恢复盖上的 parent_run_id / origin / parent_state_id / restore_paths）
     - [GET, "/api/v1/runs/{run_id}", [404]]
     - [GET, "/api/v1/runs/{run_id}/state", [404]]
+    # scopes：应答 {"scopes": [作用域记录行…]}；未开启工作区隔离或 run 已无运行时为空列表（回滚要带的 expected_epoch / expected_root_epoch 由此取）
+    - [GET, "/api/v1/runs/{run_id}/scopes", [404]]
     - [POST, "/api/v1/runs/{run_id}/pause", [202, 404, 409]]
+    # resume / stop / restart 的 409：隐式 run / auth 档恢复 / 非终态重开，或带状态导出进行中
+    # （run 级锁全程持有，控制动作同步拒绝）；driver/op 同场景为 503（应答通道回退）
     - [POST, "/api/v1/runs/{run_id}/resume", [202, 404, 409, 422]]
     - [POST, "/api/v1/runs/{run_id}/stop", [202, 404, 409]]
-    - [POST, "/api/v1/runs/{run_id}/restart", [202]]
+    - [POST, "/api/v1/runs/{run_id}/restart", [202, 409]]
     - [POST, "/api/v1/runs/{run_id}/steer", [202]]
     - [POST, "/api/v1/runs/{run_id}/driver/op", [404, 422, 503]]
-    - [POST, "/api/v1/runs/{run_id}/export", [404, 409]]
+    # operation 查询（回滚族异步操作的状态）：404 = run 或操作不在账；409 = run 已无驱动运行时；503 = 驱动侧其他异常（应答通道回退）
+    - [GET, "/api/v1/runs/{run_id}/operations/{operation_id}", [404, 409, 503]]
+    # export：409 = 隐式 / pending 拒绝，或运行中且 with_state（带状态导出须先暂停，POST 时同步拒绝），
+    # 或 with_state 而 run 没有私有仓（未开启工作区隔离：traceback.enabled，工作目录内容不在归档里，
+    # 同样 POST 时同步拒绝，detail 文案见 core.run_export.STATE_EXPORT_REFUSAL_TEXT）；
+    # 422 = with_state 不是布尔值
+    - [POST, "/api/v1/runs/{run_id}/export", [404, 409, 422]]
     - [GET, "/api/v1/runs/{run_id}/export/{task_id}", [404]]
     - [POST, "/api/v1/runs/{run_id}/export/{task_id}/cancel", [404]]
     - [GET, "/api/v1/runs/{run_id}/export/{task_id}/download", [404, 409, 410]]
@@ -24,7 +35,8 @@ routes:
     - [POST, "/api/v1/runs/{run_id}/sessions/{session_id}/stop", [202]]
     - [POST, "/api/v1/runs/{run_id}/sessions/{session_id}/inject", [202]]
     - [POST, "/api/v1/runs/{run_id}/sessions/{session_id}/send", [202]]
-    - [DELETE, "/api/v1/runs/{run_id}", []]
+    # DELETE：409 = 带状态导出进行中（导出正读着 run 根与私有仓）；run 不在账 / 重删照旧 200
+    - [DELETE, "/api/v1/runs/{run_id}", [409]]
     # Session 生命周期与控制（sessions_routes.py）
     - [GET, "/api/v1/sessions", []]
     - [GET, "/api/v1/sessions/{session_id}", []]
@@ -71,6 +83,10 @@ routes:
     - [GET, "/api/v1/events/stream", []]
 
   experimental:
+    # restore：403 = 来源不是本机回环（路由内校验 request.client.host）；409 = 成员会话已在本库 / 工作目录
+    # 有未提交改动或被活动 run 占用；422 = 归档不兼容 / 损坏 / 没有 state.tar.gz / 本机没有该格式的驱动，
+    # 或 body 校验不过（source 须为非空绝对路径，work_dir 须为对象：path 字符串、reset 布尔）。成功 201
+    - [POST, "/api/v1/runs/restore", [403, 409, 422]]
     - [GET, "/api/v1/sessions/{session_id}/subagent-hint", []]
     - [POST, "/api/v1/sessions/{session_id}/subagent-hint", []]
     - [DELETE, "/api/v1/sessions/{session_id}/subagent-hint/{subagent_type}", []]

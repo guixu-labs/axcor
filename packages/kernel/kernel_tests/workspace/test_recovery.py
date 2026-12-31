@@ -94,7 +94,7 @@ class _CrashSite:
             tmp_path, scope_tree=ScopeTree(store=self.ledger)
         )
         self.orchestrator = FakeOrchestrator(self.manager)
-        self.checkpoints = CheckpointStore(self.db_path)
+        self.checkpoints = CheckpointStore(self.db_path, root_scope_id=_ROOT_SCOPE_ID)
         self.retain_after_merge = retain_after_merge
         # bases：建区时的集成头；scope_bases：作用域自己的建区基线提交
         self.bases: dict[str, str] = {}

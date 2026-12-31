@@ -535,3 +535,46 @@ class RunDriverReloader(Protocol):
     def reload_definition(self, run: RunRecord, driver: RunDriver, source: Path) -> dict[str, Any]:
         """重读工作流源文件并翻译；driver 为协调器在册实例（只读快照可用）。"""
         ...
+
+
+class RunDriverRebaser(Protocol):
+    """可选扩展：状态归档恢复时改写驱动快照里的绝对路径（设计稿 §8.4 第 2、3 处）。
+
+    ``path_map`` 是旧路径 → 新路径的前缀映射（规则见 ``remap_path``）。返回**新的**
+    快照 dict，不得原地改写入参 blob——入参是归档里的原件，调用方还要拿它做比对与
+    重试。没有实现本协议的工厂，快照原样写回：快照里若含绝对路径，恢复后的 run
+    会在驱动重建时失败。
+    """
+
+    def rebase_snapshot(
+        self, blob: Mapping[str, Any], path_map: Mapping[str, str]
+    ) -> dict[str, Any]:
+        """改写快照里的路径字段：程序定位、工作目录、资源解析基准、用户提示、成员工作区。"""
+        ...
+
+
+class RunDriverSnapshotVersion(Protocol):
+    """可选扩展：工厂声明本版驱动快照的 ``schema_version``。
+
+    状态归档恢复的版本门据此比对归档快照的 ``schema_version``（设计稿 §8.5 复合版本门的
+    graph 段）：不等即拒绝。没有声明本协议的工厂，门只核归档自身一致。
+    """
+
+    @property
+    def snapshot_schema_version(self) -> int:
+        """本版驱动 ``snapshot()`` 写出的 ``schema_version``。"""
+        ...
+
+
+def remap_path(value: str | None, path_map: Mapping[str, str]) -> str | None:
+    """按最长前缀改写一个路径字符串（前缀须落在路径段边界）；不命中任何键则原样返回。
+
+    状态归档恢复的路径映射只有这一条规则：记录切片的路径列（恢复服务）与驱动
+    快照里的路径字段（``RunDriverRebaser`` 钩子）共用。
+    """
+    if value is None:
+        return None
+    for old in sorted(path_map, key=len, reverse=True):
+        if value == old or value.startswith(old + "/"):
+            return path_map[old] + value[len(old) :]
+    return value

@@ -19,6 +19,11 @@ scope_checkpoints 表住项目库 events.db，建表归 run 记录库的统一�
 定位点 + 不透明编排状态引用」；文件提交引用必须先于行存在（record 入口强制
 workspace_commit 必填）。遗留插件在同一库内维护自己的旧检查点表，以旧列集
 继续读写，与本表互不相扰。
+
+一个存储实例绑定一棵树（根作用域标识），与 ScopeLedgerStore 同构：主键是
+（根作用域标识, 检查点标识）——检查点标识 ``{scope_id}:{trigger}:e{epoch}``
+不含 run 标识，同一库内节点 id 相同的多个 run 靠树根区分；落行、按标识读取、
+列举、回填与删除一律以树根限定。
 """
 
 from __future__ import annotations
@@ -32,6 +37,8 @@ __all__ = [
     "DispatchAnchor",
     "ScopeCheckpoint",
     "checkpoint_to_dict",
+    "delete_checkpoint_rows_for_tree",
+    "insert_checkpoint_rows",
 ]
 
 import asyncio
@@ -46,6 +53,7 @@ from workflow_controller.support.sqlite import open_sqlite_connection
 
 if TYPE_CHECKING:
     import sqlite3
+    from collections.abc import Sequence
     from pathlib import Path
 
 
@@ -103,7 +111,8 @@ class ScopeCheckpoint:
 
 SCOPE_CHECKPOINTS_DDL = """
     CREATE TABLE IF NOT EXISTS scope_checkpoints (
-        checkpoint_id TEXT PRIMARY KEY,
+        root_scope_id TEXT NOT NULL,
+        checkpoint_id TEXT NOT NULL,
         scope_id TEXT NOT NULL,
         scope_kind TEXT NOT NULL,
         parent_scope_id TEXT,
@@ -121,7 +130,8 @@ SCOPE_CHECKPOINTS_DDL = """
         created_at TEXT NOT NULL,
         file_count INTEGER DEFAULT 0,
         byte_size INTEGER DEFAULT 0,
-        status TEXT DEFAULT 'ok'
+        status TEXT DEFAULT 'ok',
+        PRIMARY KEY (root_scope_id, checkpoint_id)
     )
 """
 
@@ -131,16 +141,58 @@ IDX_SCOPE_CHECKPOINTS_SCOPE_DDL = """
     ON scope_checkpoints (scope_id, created_at)
 """
 
+# 表的全部列（树根在前）；落行与读取共用同一列序
 _CHECKPOINT_COLUMNS = (
-    "checkpoint_id, scope_id, scope_kind, parent_scope_id, scope_epoch, root_epoch, "
-    "trigger, barrier_quality, workspace_branch, workspace_commit, integration_commit, "
-    "dispatch_anchor, child_session_map, claims, orchestration_state_ref, created_at, "
-    "file_count, byte_size, status"
+    "root_scope_id",
+    "checkpoint_id",
+    "scope_id",
+    "scope_kind",
+    "parent_scope_id",
+    "scope_epoch",
+    "root_epoch",
+    "trigger",
+    "barrier_quality",
+    "workspace_branch",
+    "workspace_commit",
+    "integration_commit",
+    "dispatch_anchor",
+    "child_session_map",
+    "claims",
+    "orchestration_state_ref",
+    "created_at",
+    "file_count",
+    "byte_size",
+    "status",
 )
+_COLUMN_LIST = ", ".join(_CHECKPOINT_COLUMNS)
+
+
+def delete_checkpoint_rows_for_tree(conn: sqlite3.Connection, root_scope_id: str) -> int:
+    """在调用方事务内删一棵作用域树的全部检查点行，返回删除行数。"""
+    if not root_scope_id:
+        return 0
+    cursor = conn.execute("DELETE FROM scope_checkpoints WHERE root_scope_id = ?", (root_scope_id,))
+    return cursor.rowcount
+
+
+def insert_checkpoint_rows(
+    conn: sqlite3.Connection, root_scope_id: str, rows: Sequence[dict[str, Any]]
+) -> None:
+    """在调用方事务内把一棵树的检查点行原样写入：行键须为表列，树根以参数为准。"""
+    for row in rows:
+        unknown = set(row) - set(_CHECKPOINT_COLUMNS)
+        if unknown:
+            raise ValueError(f"scope_checkpoints 行含未知列：{sorted(unknown)}")
+        columns = [c for c in _CHECKPOINT_COLUMNS if c in row and c != "root_scope_id"]
+        conn.execute(
+            f"INSERT INTO scope_checkpoints (root_scope_id, {', '.join(columns)})"
+            f" VALUES (?, {', '.join('?' for _ in columns)})",
+            [root_scope_id, *(row[c] for c in columns)],
+        )
 
 
 def _row_to_checkpoint(row: sqlite3.Row) -> ScopeCheckpoint:
-    """行 → 检查点记录：JSON 列还原为结构化值，枚举列按词面重建。"""
+    """行 → 检查点记录：JSON 列还原为结构化值，枚举列按词面重建（树根列由存储绑定持有，不进记录行）。"""
     anchor_raw = row["dispatch_anchor"]
     child_map_raw = row["child_session_map"]
     claims_raw = row["claims"]
@@ -167,33 +219,15 @@ def _row_to_checkpoint(row: sqlite3.Row) -> ScopeCheckpoint:
     )
 
 
-def _tree_scope_ids(conn: sqlite3.Connection, root_scope_id: str) -> set[str]:
-    """自根按父子链展开树内全部有检查点行的作用域标识（含根）。"""
-    known = {root_scope_id}
-    frontier = [root_scope_id]
-    while frontier:
-        placeholders = ",".join("?" for _ in frontier)
-        rows = conn.execute(
-            "SELECT DISTINCT scope_id FROM scope_checkpoints"
-            f" WHERE parent_scope_id IN ({placeholders})",
-            frontier,
-        ).fetchall()
-        children: list[str] = []
-        for row in rows:
-            scope_id = str(row[0])
-            if scope_id not in known:
-                children.append(scope_id)
-        known.update(children)
-        frontier = children
-    return known
-
-
 class CheckpointStore:
-    """作用域检查点记录的读写面（建表归 run 记录库统一迁移）。"""
+    """一棵树的作用域检查点记录读写面（按树绑定；建表归 run 记录库统一迁移）。"""
 
-    def __init__(self, db_path: Path) -> None:
-        """只记路径不落盘：连接与表核查随首次访问发生。"""
+    def __init__(self, db_path: Path, *, root_scope_id: str) -> None:
+        """只记库路径与树根：连接与表核查随首次访问发生。"""
+        if not root_scope_id:
+            raise ValueError("root_scope_id 不能为空：检查点记录按树绑定")
         self.db_path = db_path
+        self.root_scope_id = root_scope_id
         self._lock = threading.RLock()
         self._conn: sqlite3.Connection | None = None
         self._schema_checked = False
@@ -208,23 +242,20 @@ class CheckpointStore:
     # ── 异步面（事件循环侧调用）──
 
     async def record(self, checkpoint: ScopeCheckpoint) -> None:
-        """落一行检查点；按 checkpoint_id 幂等覆盖（崩溃补账重放安全）。"""
+        """落一行检查点；同树内按 (树根, checkpoint_id) 幂等覆盖（崩溃补账重放安全）。"""
         await asyncio.to_thread(self._record_locked, checkpoint)
 
     async def get(self, checkpoint_id: str) -> ScopeCheckpoint | None:
-        """读单个检查点；不存在返回 None。"""
+        """本树内按标识读单个检查点；不存在返回 None。"""
         return await asyncio.to_thread(self._get_locked, checkpoint_id)
 
     async def list_for_scope(self, scope_id: str) -> list[ScopeCheckpoint]:
-        """作用域名下全部检查点（按创建时刻序）。"""
+        """本树内某作用域名下全部检查点（按创建时刻序）。"""
         return await asyncio.to_thread(self._list_for_scope_locked, scope_id)
 
-    async def list_for_tree(self, root_scope_id: str) -> list[ScopeCheckpoint]:
-        """一棵作用域树的全部检查点（根与直接子作用域，按创建时刻序）。
-
-        更深层级（子代理挂主写者下）随派发屏障接线扩展为递归收集。
-        """
-        return await asyncio.to_thread(self._list_for_tree_locked, root_scope_id)
+    async def list_for_tree(self) -> list[ScopeCheckpoint]:
+        """本树的全部检查点（按创建时刻序）。"""
+        return await asyncio.to_thread(self._list_for_tree_locked)
 
     async def attach_child_session(
         self,
@@ -232,7 +263,7 @@ class CheckpointStore:
         child_scope_id: str,
         native_child_session_id: str,
     ) -> None:
-        """向派发屏障检查点回填子会话映射（子会话启动后的补账）。"""
+        """向本树的派发屏障检查点回填子会话映射（子会话启动后的补账）。"""
         await asyncio.to_thread(
             self._attach_child_session_locked,
             checkpoint_id,
@@ -240,17 +271,13 @@ class CheckpointStore:
             native_child_session_id,
         )
 
-    async def delete_for_tree(self, root_scope_id: str) -> int:
-        """删一棵作用域树的全部检查点行（树回收/残留清理用），返回删除行数。"""
-        return await asyncio.to_thread(self._delete_for_tree_locked, root_scope_id)
+    async def delete_for_tree(self) -> int:
+        """删本树全部检查点行（树回收/残留清理用），返回删除行数。"""
+        return await asyncio.to_thread(self._delete_for_tree_locked)
 
-    async def find_child_scope(
-        self, root_scope_id: str, native_child_session_id: str
-    ) -> str | None:
-        """在一棵树内按子会话原生标识反查子代理作用域；未回填映射返回 None。"""
-        return await asyncio.to_thread(
-            self._find_child_scope_locked, root_scope_id, native_child_session_id
-        )
+    async def find_child_scope(self, native_child_session_id: str) -> str | None:
+        """在本树内按子会话原生标识反查子代理作用域；未回填映射返回 None。"""
+        return await asyncio.to_thread(self._find_child_scope_locked, native_child_session_id)
 
     # ── 同步面（锁内）──
 
@@ -258,6 +285,7 @@ class CheckpointStore:
         """同步面：接口形态校验后落行。"""
         _validate_for_record(checkpoint)
         params = (
+            self.root_scope_id,
             checkpoint.checkpoint_id,
             checkpoint.scope_id,
             checkpoint.scope_kind.value,
@@ -288,38 +316,38 @@ class CheckpointStore:
         )
         with self._lock, self._connect() as conn:
             conn.execute(
-                f"INSERT OR REPLACE INTO scope_checkpoints ({_CHECKPOINT_COLUMNS})"
+                f"INSERT OR REPLACE INTO scope_checkpoints ({_COLUMN_LIST})"
                 f" VALUES ({', '.join('?' for _ in params)})",
                 params,
             )
 
     def _get_locked(self, checkpoint_id: str) -> ScopeCheckpoint | None:
-        """同步面：按标识读单行。"""
+        """同步面：本树内按标识读单行。"""
         with self._lock, self._connect() as conn:
             row = conn.execute(
-                f"SELECT {_CHECKPOINT_COLUMNS} FROM scope_checkpoints WHERE checkpoint_id = ?",
-                (checkpoint_id,),
+                f"SELECT {_COLUMN_LIST} FROM scope_checkpoints"
+                " WHERE root_scope_id = ? AND checkpoint_id = ?",
+                (self.root_scope_id, checkpoint_id),
             ).fetchone()
         return None if row is None else _row_to_checkpoint(row)
 
     def _list_for_scope_locked(self, scope_id: str) -> list[ScopeCheckpoint]:
-        """同步面：作用域内按创建时刻序读全部行。"""
+        """同步面：本树内作用域按创建时刻序读全部行。"""
         with self._lock, self._connect() as conn:
             rows = conn.execute(
-                f"SELECT {_CHECKPOINT_COLUMNS} FROM scope_checkpoints"
-                " WHERE scope_id = ? ORDER BY created_at, checkpoint_id",
-                (scope_id,),
+                f"SELECT {_COLUMN_LIST} FROM scope_checkpoints"
+                " WHERE root_scope_id = ? AND scope_id = ? ORDER BY created_at, checkpoint_id",
+                (self.root_scope_id, scope_id),
             ).fetchall()
         return [_row_to_checkpoint(row) for row in rows]
 
-    def _list_for_tree_locked(self, root_scope_id: str) -> list[ScopeCheckpoint]:
-        """同步面：树内（根与直接子作用域）按创建时刻序读全部行。"""
+    def _list_for_tree_locked(self) -> list[ScopeCheckpoint]:
+        """同步面：本树全部行按创建时刻序读出。"""
         with self._lock, self._connect() as conn:
             rows = conn.execute(
-                f"SELECT {_CHECKPOINT_COLUMNS} FROM scope_checkpoints"
-                " WHERE scope_id = ? OR parent_scope_id = ?"
-                " ORDER BY created_at, checkpoint_id",
-                (root_scope_id, root_scope_id),
+                f"SELECT {_COLUMN_LIST} FROM scope_checkpoints"
+                " WHERE root_scope_id = ? ORDER BY created_at, checkpoint_id",
+                (self.root_scope_id,),
             ).fetchall()
         return [_row_to_checkpoint(row) for row in rows]
 
@@ -339,8 +367,8 @@ class CheckpointStore:
             try:
                 row = conn.execute(
                     "SELECT trigger, child_session_map FROM scope_checkpoints"
-                    " WHERE checkpoint_id = ?",
-                    (checkpoint_id,),
+                    " WHERE root_scope_id = ? AND checkpoint_id = ?",
+                    (self.root_scope_id, checkpoint_id),
                 ).fetchone()
                 if row is None:
                     raise LookupError(f"检查点不存在：{checkpoint_id}")
@@ -353,46 +381,29 @@ class CheckpointStore:
                 )
                 mapping[child_scope_id] = native_child_session_id
                 conn.execute(
-                    "UPDATE scope_checkpoints SET child_session_map = ? WHERE checkpoint_id = ?",
-                    (json.dumps(mapping), checkpoint_id),
+                    "UPDATE scope_checkpoints SET child_session_map = ?"
+                    " WHERE root_scope_id = ? AND checkpoint_id = ?",
+                    (json.dumps(mapping), self.root_scope_id, checkpoint_id),
                 )
                 conn.execute("COMMIT")
             except BaseException:
                 conn.execute("ROLLBACK")
                 raise
 
-    def _delete_for_tree_locked(self, root_scope_id: str) -> int:
-        """同步面：按父子链展开树内全部作用域并删行，返回删除行数。"""
-        if not root_scope_id:
-            return 0
+    def _delete_for_tree_locked(self) -> int:
+        """同步面：删本树全部行，返回删除行数。"""
         with self._lock, self._connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            try:
-                scope_ids = sorted(_tree_scope_ids(conn, root_scope_id))
-                placeholders = ",".join("?" for _ in scope_ids)
-                cursor = conn.execute(
-                    f"DELETE FROM scope_checkpoints WHERE scope_id IN ({placeholders})",
-                    scope_ids,
-                )
-                conn.execute("COMMIT")
-                return cursor.rowcount
-            except BaseException:
-                conn.execute("ROLLBACK")
-                raise
+            return delete_checkpoint_rows_for_tree(conn, self.root_scope_id)
 
-    def _find_child_scope_locked(
-        self, root_scope_id: str, native_child_session_id: str
-    ) -> str | None:
-        """同步面：取树内各作用域的子会话映射，按原生标识反查作用域标识。"""
+    def _find_child_scope_locked(self, native_child_session_id: str) -> str | None:
+        """同步面：取本树各作用域的子会话映射，按原生标识反查作用域标识。"""
         if not native_child_session_id:
             return None
         with self._lock, self._connect() as conn:
-            scope_ids = sorted(_tree_scope_ids(conn, root_scope_id))
-            placeholders = ",".join("?" for _ in scope_ids)
             rows = conn.execute(
                 "SELECT child_session_map FROM scope_checkpoints"
-                f" WHERE scope_id IN ({placeholders}) AND child_session_map IS NOT NULL",
-                scope_ids,
+                " WHERE root_scope_id = ? AND child_session_map IS NOT NULL",
+                (self.root_scope_id,),
             ).fetchall()
         for row in rows:
             mapping: dict[str, str] = json.loads(row["child_session_map"])

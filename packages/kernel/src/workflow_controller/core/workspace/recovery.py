@@ -144,7 +144,7 @@ async def rebuild_workspace_tree(
             await _verify_live_workspace(repository, record, path, branch)
         elif record.state in _RECLAIMED_STATES and path is not None and path.exists():
             await integration.release_worktree(path)
-    await _restore_runtime_registries(manager, checkpoints, ledger.root_scope_id, settled, report)
+    await _restore_runtime_registries(manager, checkpoints, settled, report)
     return report
 
 
@@ -169,11 +169,10 @@ async def _verify_live_workspace(
 async def _restore_runtime_registries(
     manager: WorkspaceManager,
     checkpoints: CheckpointStore,
-    root_scope_id: str,
     records: list[ScopeRecord],
     report: WorkspaceRecoveryReport,
 ) -> None:
-    """重建进程内登记：claims 取自检查点行的声明列。"""
+    """重建进程内登记：claims 取自本树检查点行的声明列。"""
     live = [
         record
         for record in records
@@ -184,7 +183,7 @@ async def _restore_runtime_registries(
     # 检查点行只到根与直接子作用域；同键重建有多行 scope_start，取最近一行
     scope_starts = [
         row
-        for row in await checkpoints.list_for_tree(root_scope_id)
+        for row in await checkpoints.list_for_tree()
         if row.trigger is CheckpointTrigger.SCOPE_START
     ]
     for record in live:

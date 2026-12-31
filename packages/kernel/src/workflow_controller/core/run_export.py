@@ -19,6 +19,8 @@
 无贡献者时走通用兜底（run_sessions + 进程聚合 + handoff 边）。会话单元
 由转录源定位与 claude-jsonl 转换生产；校验失败不产残包（临时目录 + 备份
 换名发布）。同一 run 状态未变时两次导出字节一致；同 run 并发导出串行。
+``with_state`` 时另经注入的 ``RunStateExporter`` 在暂存目录产出确定性的
+``state.tar.gz``，并给 ``workflow.json`` 加 definition / lineage / state 可选块。
 """
 
 from __future__ import annotations
@@ -36,8 +38,10 @@ from typing import TYPE_CHECKING, Any
 
 import jsonschema
 
+from workflow_controller.core.run_state_export import STATE_ARCHIVE_NAME
 from workflow_controller.core.runs import RunKind, RunStatus
 from workflow_controller.core.schemas import WORKFLOW_BUNDLE_SCHEMA, WORKFLOW_BUNDLE_SCHEMA_TEXT
+from workflow_controller.core.status_maps import TERMINAL_STATUSES
 from workflow_controller.driver.opencode.claude_jsonl_out import (
     write_opencode_session,
     write_opencode_subagents,
@@ -56,6 +60,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
     from pathlib import Path
 
+    from workflow_controller.core.run_state_export import RunStateExporter, StateExport
     from workflow_controller.core.runs import RunRecord, RunStore
     from workflow_controller.driver.transcript import TranscriptSource
     from workflow_controller.store.event_store import EventStore
@@ -110,11 +115,31 @@ def _iso_utc(ts: Any) -> str | None:
 
 
 class RunExportRefusedError(ValueError):
-    """run 形态不接受导出（隐式 run / pending 无事实）。"""
+    """run 形态不接受导出（隐式 run / pending 无事实 / 运行中要求带状态）。"""
+
+
+class RunStateExportingError(ValueError):
+    """带状态导出进行中：期间会改动工作区或记录的控制动作同步拒绝（路由 409 / driver op 503）。"""
+
+    def __init__(self, run_id: str) -> None:
+        super().__init__(f"带状态导出进行中，稍后再试：{run_id}")
 
 
 class RunExportFailedError(RuntimeError):
-    """导出失败（贡献者异常 / 校验拒绝 / 单元生产意外错误）。"""
+    """导出失败（贡献者异常 / 校验拒绝 / 单元生产意外错误 / 状态归档失败）。"""
+
+
+# 带状态导出的同步拒绝原因（路由同步门与核心入口共用）：运行中（quiescent 门）；没有私有仓
+# （未开启工作区隔离）——工作目录内容不在归档里，无法精确恢复，这样的 run 不产 state.tar.gz
+STATE_EXPORT_RUNNING_REASON = "running"
+STATE_EXPORT_NO_WORKSPACE_REASON = "no_workspace"
+STATE_EXPORT_REFUSAL_TEXT = {
+    STATE_EXPORT_RUNNING_REASON: "带状态导出须先暂停 run（running）",
+    STATE_EXPORT_NO_WORKSPACE_REASON: (
+        "带状态导出要求 run 开启工作区隔离（traceback.enabled）："
+        "未开启时工作目录内容不在归档里，无法精确恢复"
+    ),
+}
 
 
 def export_refusal_reason(run: RunRecord) -> str | None:
@@ -131,6 +156,17 @@ def export_refusal_reason(run: RunRecord) -> str | None:
     return None
 
 
+def export_state_refusal_reason(run: RunRecord, *, has_workspace: bool = True) -> str | None:
+    """带状态导出（``with_state``）的同步拒绝原因（None = 可导）：状态归档只在暂停或终态
+    （quiescent）进行，运行中返回 ``running``（调用方先暂停）；没有私有仓返回 ``no_workspace``。
+    ``has_workspace`` 由调用方给出（协调器看私有仓目录在不在）；路由同步门与核心入口共用。"""
+    if run.status not in TERMINAL_STATUSES and run.status != RunStatus.PAUSED:
+        return STATE_EXPORT_RUNNING_REASON
+    if not has_workspace:
+        return STATE_EXPORT_NO_WORKSPACE_REASON
+    return None
+
+
 @dataclass(frozen=True)
 class _ExportOutcome:
     """导出结果摘要（端点应答与日志用）。"""
@@ -142,6 +178,7 @@ class _ExportOutcome:
     sessions: int
     complete: bool
     missing_sessions: list[str]
+    state: StateExport | None = None
 
 
 @dataclass
@@ -171,6 +208,7 @@ class RunExportService:
         guarded_call: Callable[..., Any],
         default_runtime: str = "",
         scan_user_homes: bool = False,
+        state_exporter: RunStateExporter | None = None,
     ) -> None:
         self._run_store = run_store
         self._event_store = event_store
@@ -179,6 +217,7 @@ class RunExportService:
         self._guarded_call = guarded_call
         self._default_runtime = default_runtime
         self._scan_user_homes = scan_user_homes
+        self._state_exporter = state_exporter
         self._cursor = RunEventsCursor(event_store)
         self._export_locks: dict[str, _ExportLockSlot] = {}
         self._export_locks_guard = threading.Lock()
@@ -285,6 +324,7 @@ class RunExportService:
         archive: bool = False,
         progress_cb: Callable[[int, int], None] | None = None,
         archive_name: str | None = None,
+        with_state: bool = False,
     ) -> dict[str, Any]:
         """导出 run 为 workflow bundle 目录（可选 zip），幂等覆盖重写。
 
@@ -293,6 +333,9 @@ class RunExportService:
         archive_name：zip 文件名（只取 basename，落点限定在 export/ 目录内）；缺省按 run 固定命名
         ``{run_id}-bundle.zip``。后台异步导出按任务传入唯一名，使每次导出的
         zip 归属独立，下载字节与统计头不会串到同 run 的更新导出。
+        with_state：多产出一个确定性的 ``state.tar.gz``（暂停或终态 run；运行中
+        RunExportRefusedError），并给 ``workflow.json`` 加 definition / lineage / state
+        三个可选块。
         """
         # 同 run 串行：临时/目标目录按 run 固定命名，并发写互毁。
         # 锁经 to_thread 在副线程等待——同步 acquire 会卡死单 loop 下的
@@ -306,7 +349,9 @@ class RunExportService:
         try:
             await asyncio.to_thread(slot.lock.acquire)
             acquired = True
-            outcome = await self._export_locked(run_id, archive, progress_cb, archive_name)
+            outcome = await self._export_locked(
+                run_id, archive, progress_cb, archive_name, with_state
+            )
         finally:
             if acquired:
                 slot.lock.release()
@@ -328,6 +373,7 @@ class RunExportService:
             "sessions": outcome.sessions,
             "missing_sessions": outcome.missing_sessions,
             "exportDataComplete": outcome.complete,
+            "state": _state_summary(outcome.state),
         }
 
     async def _export_locked(
@@ -336,9 +382,20 @@ class RunExportService:
         archive: bool,
         progress_cb: Callable[[int, int], None] | None,
         archive_name: str | None,
+        with_state: bool = False,
     ) -> _ExportOutcome:
         """持锁导出主体：组装请求/贡献/文档后写包。"""
         request = await self._assemble_request(run_id)
+        if with_state:
+            # quiescent 门与路由同步门同一策略：运行中要求带状态即拒；没有私有仓（未开启工作区
+            # 隔离）同样拒——工作目录内容不在归档里，无法精确恢复
+            has_workspace = (
+                self._state_exporter is not None
+                and self._state_exporter.has_workspace_tree(request.run)
+            )
+            refusal = export_state_refusal_reason(request.run, has_workspace=has_workspace)
+            if refusal is not None:
+                raise RunExportRefusedError(f"{refusal}：{run_id}")
         contribution, dialect = await self._contribution(request)
         document, native_roster, unresolved = self._compose_document(
             request,
@@ -356,6 +413,7 @@ class RunExportService:
             archive,
             progress_cb,
             archive_name,
+            with_state,
         )
 
     def _lock_slot_for(self, run_id: str) -> _ExportLockSlot:
@@ -599,13 +657,22 @@ class RunExportService:
         archive: bool,
         progress_cb: Callable[[int, int], None] | None = None,
         archive_name: str | None = None,
+        with_state: bool = False,
     ) -> _ExportOutcome:
         export_root = self._run_root(run.run_id) / "export"
         bundle_dir = export_root / f"{run.run_id}-bundle"
         tmp_dir = export_root / f".tmp-{run.run_id}-bundle"
         await asyncio.to_thread(shutil.rmtree, tmp_dir, True)
-        complete, missing_sessions = await self._stage_bundle(
-            run, document, native_roster, complete, progress_cb, tmp_dir, bundle_dir, export_root
+        complete, missing_sessions, state = await self._stage_bundle(
+            run,
+            document,
+            native_roster,
+            complete,
+            progress_cb,
+            tmp_dir,
+            bundle_dir,
+            export_root,
+            with_state,
         )
         archive_path = await self._write_archive(
             run.run_id, bundle_dir, export_root, archive, archive_name
@@ -619,6 +686,7 @@ class RunExportService:
             sessions,
             complete,
             missing_sessions,
+            state,
         )
 
     async def _stage_bundle(
@@ -631,10 +699,18 @@ class RunExportService:
         tmp_dir: Path,
         bundle_dir: Path,
         export_root: Path,
-    ) -> tuple[bool, list[str]]:
-        """暂存目录内生产会话单元与文档、校验后换名发布；返回 (完整性, 缺席清单)。"""
+        with_state: bool = False,
+    ) -> tuple[bool, list[str], StateExport | None]:
+        """暂存目录内生产会话单元与文档、校验后换名发布；返回 (完整性, 缺失会话清单, 状态归档)。
+
+        ``with_state`` 时先在暂存目录里产出 ``state.tar.gz``（与包同一发布语义：
+        任意失败点不留残包），再据它给 ``workflow.json`` 补可选块。
+        """
+        state: StateExport | None = None
         try:
             (tmp_dir / "sessions").mkdir(parents=True, exist_ok=True)
+            if with_state:
+                state = await self._export_state(run, tmp_dir / STATE_ARCHIVE_NAME)
             produced_ok, missing_sessions = await asyncio.to_thread(
                 self._produce_session_units,
                 document,
@@ -644,6 +720,8 @@ class RunExportService:
             )
             complete = produced_ok and complete
             document["data"]["exportDataComplete"] = complete
+            if state is not None:
+                _add_state_blocks(document, run, state)
             (tmp_dir / "workflow.json").write_text(
                 json.dumps(document, ensure_ascii=False, indent=2) + "\n",
                 encoding="utf-8",
@@ -667,7 +745,20 @@ class RunExportService:
             # 不捕取消/退出类异常：本清理分支含 await，被取消的任务里会再次中断
             await asyncio.to_thread(shutil.rmtree, tmp_dir, True)
             raise
-        return complete, missing_sessions
+        return complete, missing_sessions, state
+
+    async def _export_state(self, run: RunRecord, dest: Path) -> StateExport:
+        """状态归档：经注入的导出器产出 state.tar.gz；插件侧解析失败与写盘失败同约 503。"""
+        if self._state_exporter is None:
+            raise RunExportFailedError("未装配状态导出器：无法带状态导出")
+        try:
+            return await self._state_exporter.export(run.run_id, dest=dest)
+        except RunExportRefusedError:
+            raise
+        except OSError as e:
+            raise RunExportFailedError(f"状态归档写盘失败：{e}") from e
+        except Exception as e:
+            raise RunExportFailedError(f"状态归档失败：{e}") from e
 
     async def _write_archive(
         self,
@@ -774,6 +865,34 @@ def _tree_counts(document: dict[str, Any]) -> tuple[int, int, int]:
         len(_walk_relations(document)),
         sum(1 for m in members if m.get("kind") == "session"),
     )
+
+
+def _state_summary(state: StateExport | None) -> dict[str, Any] | None:
+    """端点应答里的状态归档摘要（None = 本次导出未带状态）。"""
+    if state is None:
+        return None
+    return {"sha256": state.sha256, "bytes": state.bytes, "format_version": state.format_version}
+
+
+def _add_state_blocks(document: dict[str, Any], run: RunRecord, state: StateExport) -> None:
+    """给 ``data`` 加三个可选块（schema 本就允许额外属性；不带 with_state 时一个都不加）：
+    ``definition``（冻结程序摘要与入口，信息字段）、``lineage``（恢复产物的来源 run，原生 run
+    没有）、``state``（归档 sha256 / 字节数 / 版本门）。"""
+    data = document["data"]
+    if state.program_digest is not None:
+        data["definition"] = {
+            "program": {
+                "digest": f"sha256:{state.program_digest}",
+                "entry": state.program_entry,
+            }
+        }
+    if run.labels.get("parent_run_id"):
+        data["lineage"] = {"parent_run_id": run.labels["parent_run_id"]}
+    data["state"] = {
+        "sha256": state.sha256,
+        "bytes": state.bytes,
+        "format_version": state.format_version,
+    }
 
 
 def validate_bundle(bundle_dir: Path) -> None:
@@ -947,14 +1066,19 @@ def _zip_entry_info(path: Path, bundle_dir: Path) -> zipfile.ZipInfo:
 def write_bundle_zip(bundle_dir: Path, archive_path: Path) -> None:
     """确定性压缩（固定时间戳）；解压后与目录产物逐字节一致。
 
-    先写同目录临时文件再原子换名：并发导出的下载方只会看到旧的或新的完整
-    包，不会读到写一半被截断的 zip（与 _publish_bundle 的发布语义一致）。
+    逐文件流式写入：``state.tar.gz`` 在真实项目里可达几百 MB，不整读进内存（与恢复侧的
+    流式摘要 / 解包对称）。先写同目录临时文件再原子换名：并发导出的下载方只会看到旧的或新的
+    完整包，不会读到写一半被截断的 zip（与 _publish_bundle 的发布语义一致）。
     """
     tmp_path = archive_path.with_name(archive_path.name + ".tmp")
     try:
         with zipfile.ZipFile(tmp_path, "w", zipfile.ZIP_DEFLATED) as zf:
             for path in sorted(p for p in bundle_dir.rglob("*") if p.is_file()):
-                zf.writestr(_zip_entry_info(path, bundle_dir), path.read_bytes())
+                info = _zip_entry_info(path, bundle_dir)
+                # 先定大小：ZipFile 据此判 zip64，超 2 GiB 的归档才写得进去
+                info.file_size = path.stat().st_size
+                with path.open("rb") as src, zf.open(info, "w") as dst:
+                    shutil.copyfileobj(src, dst)
         tmp_path.replace(archive_path)
     except Exception:
         tmp_path.unlink(missing_ok=True)

@@ -5,7 +5,7 @@
 
 > 控制台发行包自有的领域端点（如 Context Bay）由该仓另行登记，不在本清单内。
 
-## Stable API — 已承担兼容责任；只允许向后兼容地增加端点、字段与事件类型（61 条）
+## Stable API — 已承担兼容责任；只允许向后兼容地增加端点、字段与事件类型（63 条）
 
 | 方法 | 路径 | 登记状态码 |
 |---|---|---|
@@ -13,13 +13,15 @@
 | GET | `/api/v1/runs` | — |
 | GET | `/api/v1/runs/{run_id}` | 404 |
 | GET | `/api/v1/runs/{run_id}/state` | 404 |
+| GET | `/api/v1/runs/{run_id}/scopes` | 404 |
 | POST | `/api/v1/runs/{run_id}/pause` | 202, 404, 409 |
 | POST | `/api/v1/runs/{run_id}/resume` | 202, 404, 409, 422 |
 | POST | `/api/v1/runs/{run_id}/stop` | 202, 404, 409 |
-| POST | `/api/v1/runs/{run_id}/restart` | 202 |
+| POST | `/api/v1/runs/{run_id}/restart` | 202, 409 |
 | POST | `/api/v1/runs/{run_id}/steer` | 202 |
 | POST | `/api/v1/runs/{run_id}/driver/op` | 404, 422, 503 |
-| POST | `/api/v1/runs/{run_id}/export` | 404, 409 |
+| GET | `/api/v1/runs/{run_id}/operations/{operation_id}` | 404, 409, 503 |
+| POST | `/api/v1/runs/{run_id}/export` | 404, 409, 422 |
 | GET | `/api/v1/runs/{run_id}/export/{task_id}` | 404 |
 | POST | `/api/v1/runs/{run_id}/export/{task_id}/cancel` | 404 |
 | GET | `/api/v1/runs/{run_id}/export/{task_id}/download` | 404, 409, 410 |
@@ -29,7 +31,7 @@
 | POST | `/api/v1/runs/{run_id}/sessions/{session_id}/stop` | 202 |
 | POST | `/api/v1/runs/{run_id}/sessions/{session_id}/inject` | 202 |
 | POST | `/api/v1/runs/{run_id}/sessions/{session_id}/send` | 202 |
-| DELETE | `/api/v1/runs/{run_id}` | — |
+| DELETE | `/api/v1/runs/{run_id}` | 409 |
 | GET | `/api/v1/sessions` | — |
 | GET | `/api/v1/sessions/{session_id}` | — |
 | GET | `/api/v1/sessions/{session_id}/transcript-source` | — |
@@ -71,10 +73,11 @@
 | GET | `/api/v1/events` | — |
 | GET | `/api/v1/events/stream` | — |
 
-## Experimental API — 较新或后续迁移/删除的面，不承诺兼容（24 条）
+## Experimental API — 较新或后续迁移/删除的面，不承诺兼容（25 条）
 
 | 方法 | 路径 | 登记状态码 |
 |---|---|---|
+| POST | `/api/v1/runs/restore` | 403, 409, 422 |
 | GET | `/api/v1/sessions/{session_id}/subagent-hint` | — |
 | POST | `/api/v1/sessions/{session_id}/subagent-hint` | — |
 | DELETE | `/api/v1/sessions/{session_id}/subagent-hint/{subagent_type}` | — |
