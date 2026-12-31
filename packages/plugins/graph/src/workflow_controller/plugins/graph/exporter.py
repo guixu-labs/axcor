@@ -112,10 +112,15 @@ def build_contribution(request: RunExportRequest) -> RunExportContribution:
     return _ContributionBuilder(request).build()
 
 
+def build_current_contribution(request: RunExportRequest) -> RunExportContribution:
+    """仅导出当前生效的节点实例，包含沿用的上游执行与验收。"""
+    return _ContributionBuilder(request, current_only=True).build()
+
+
 class _ContributionBuilder:
     """贡献构建序：全量成员 → DAG/回滚/子图关系 → 排序装配。"""
 
-    def __init__(self, request: RunExportRequest) -> None:
+    def __init__(self, request: RunExportRequest, *, current_only: bool = False) -> None:
         self.request = request
         self.run_id = request.run.run_id
         state = (request.driver_snapshot or {}).get("state") or {}
@@ -123,10 +128,19 @@ class _ContributionBuilder:
         self.records: dict[tuple[str, int], dict[str, Any]] = {}
         for nid, info in (state.get("nodes") or {}).items():
             self.records[(nid, int(info.get("gen") or 0))] = dict(info)
+        self.current: dict[str, int] = {}
+        self.rollback_edges: list[dict[str, Any]] = []
+        if current_only:
+            if not self.records:
+                raise ValueError("缺少当前图节点快照，无法导出当前有效图")
+            self.current = {nid: gen for nid, gen in self.records}
+        else:
+            self.rollback_edges = [dict(e) for e in (state.get("rollback_edges") or [])]
+        # 退役实例补进 records：current 模式也要读，否则回滚后置回 passed 的
+        # 父 generator（当前代 attempts=0）找不到上一代事实，只能落 pending 占位。
         for key, info in (state.get("retired_instances") or {}).items():
             nid = info.get("id") or key.split("#")[0]
             self.records[(nid, int(info.get("gen") or 0))] = dict(info)
-        self.rollback_edges = [dict(e) for e in (state.get("rollback_edges") or [])]
         self.attempts: dict[tuple[str, int], _NodeAttempts] = {}
         self.session_outcomes: dict[str, tuple[str, str]] = {}
         for ev in request.events:
@@ -138,11 +152,12 @@ class _ContributionBuilder:
             if ev.get("source") != "run_events" or ev.get("event_type") != "node_history":
                 continue
             data = ev.get("data") or {}
-            if data.get("node_id"):
-                self._node_attempts(
-                    data["node_id"],
-                    int(data.get("gen") or 0),
-                ).note_event(data)
+            nid = data.get("node_id")
+            if nid:
+                gen = int(data.get("gen") or 0)
+                if self.current and self.current.get(nid) != gen:
+                    continue
+                self._node_attempts(nid, gen).note_event(data)
         for (nid, gen), record in self.records.items():
             self._node_attempts(nid, gen).note_record(record)
         self.main_nodes, self.main_edges = _load_program(request.program_dir)
@@ -163,7 +178,8 @@ class _ContributionBuilder:
             known = self.sub_known_from.setdefault(nid, {})
             for sub_id in record.get("subgraph_node_ids") or []:
                 known[sub_id] = min(known.get(sub_id, gen), gen)
-        self.gens = self._generation_set()
+        # 当前图只连一次边，边两端按各自生效版本解析。
+        self.gens = {max(self.current.values())} if self.current else self._generation_set()
         self.member_ids: dict[tuple[str, int, int, str], str] = {}
         self.dynamic_workflow_ids: dict[tuple[str, int], str] = {}
 
@@ -276,7 +292,7 @@ class _ContributionBuilder:
             self._build_node_members(nid, members, relations)
             for item in members:
                 member = item[1]
-                gen = member.fields["generation"]
+                gen = self.current.get(generator, member.fields["generation"])
                 wf_id = self._subgraph_workflow_id(generator, gen, top_members)
                 sub_members.setdefault(wf_id, []).append(item)
                 child_generations[member.id] = gen
@@ -390,6 +406,8 @@ class _ContributionBuilder:
         return True
 
     def _all_known_nodes(self) -> set[str]:
+        if self.current:
+            return set(self.current)
         nodes = set(self.main_nodes)
         for (nid, _), attempts in self.attempts.items():
             if nid and attempts.facts:
@@ -407,7 +425,10 @@ class _ContributionBuilder:
         """单节点跨代成员（实例逐 attempt / carried / 占位）与同节点验收边。"""
         known_from = self._known_from(nid) or 0
         instance_gens = self._instance_gens(nid)
-        for gen in sorted(g for g in self.gens if g >= known_from):
+        gens = (
+            [self.current[nid]] if self.current else sorted(g for g in self.gens if g >= known_from)
+        )
+        for gen in gens:
             attempt_numbers = self._attempt_numbers(nid, gen)
             if not attempt_numbers:
                 self._emit_vacant_member(nid, gen, instance_gens, members)
@@ -637,7 +658,13 @@ class _ContributionBuilder:
     ) -> None:
         """代内无实例：最近实例已终态成 carried，否则未运行占位。"""
         earlier = [g for g in instance_gens if g < gen]
-        if earlier:
+        # 当前模式仅当当前记录为终态（父 generator 置回 passed）才沿用上一代；
+        # 同批被重置尚未重跑的节点（status 非终态）仍落 pending 占位，不误报沿用。
+        carry = earlier and (
+            not self.current
+            or (self.records.get((nid, gen)) or {}).get("status") in _TERMINAL_STATUSES
+        )
+        if carry:
             self._emit_carried_member(nid, gen, earlier[-1], members)
             return
         kind = (
@@ -803,6 +830,7 @@ class _ContributionBuilder:
 
     def _upstream_id(self, nid: str, gen: int) -> str | None:
         """依赖边 A 端：末次验收、末次执行或占位。"""
+        gen = self.current.get(nid, gen)
         attempts = self._attempt_numbers(nid, gen)
         if not attempts:
             return self.member_ids.get((nid, gen, 0, "execute"))
@@ -815,6 +843,7 @@ class _ContributionBuilder:
 
     def _downstream_id(self, nid: str, gen: int) -> str | None:
         """依赖边 B 端：执行成员（末次 attempt），无实例回退 carried/占位。"""
+        gen = self.current.get(nid, gen)
         attempts = self._attempt_numbers(nid, gen)
         attempt = attempts[-1] if attempts else 0
         return self.member_ids.get((nid, gen, attempt, "execute"))

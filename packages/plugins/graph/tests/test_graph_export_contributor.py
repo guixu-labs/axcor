@@ -20,11 +20,16 @@ import json
 from pathlib import Path
 from typing import Any
 
+import pytest
 import yaml
 
 from workflow_controller.core.runs import RunRecord
 from workflow_controller.plugin.run_export import RunExportRequest
-from workflow_controller.plugins.graph.exporter import _NodeAttempts, build_contribution
+from workflow_controller.plugins.graph.exporter import (
+    _NodeAttempts,
+    build_contribution,
+    build_current_contribution,
+)
 
 RUN_ID = "r1"
 
@@ -941,3 +946,192 @@ async def test_end_to_end_export_through_run_plane(tmp_path) -> None:
     assert (Path(again["path"]) / "workflow.json").read_bytes() == (
         bundle / "workflow.json"
     ).read_bytes()
+
+
+def test_current_keeps_reused_upstream_and_only_live_attempts(tmp_path: Path) -> None:
+    """沿用上游执行结果，保留当前节点的重试和验收，排除被替换实例及删除节点。"""
+    nodes = [
+        {"id": "a", "task_type": "agent", "depends_on": []},
+        {"id": "b", "task_type": "agent", "depends_on": ["a"]},
+        {"id": "c", "task_type": "agent", "depends_on": ["b"]},
+    ]
+    program = _freeze_program(tmp_path, nodes)
+    events = [
+        _event(1, "a", 0, 1, "passed", sid="a0"),
+        _event(2, "old", 0, 1, "passed", sid="deleted"),
+        _event(3, "b", 9, 1, "failed", sid="b1"),
+        _event(
+            4,
+            "b",
+            9,
+            2,
+            "passed",
+            sid="b2",
+            verify={"verify_type": "agent", "verify_session_id": "bv"},
+        ),
+        _event(5, "c", 0, 1, "passed", sid="replaced"),
+        _event(6, "c", 12, 1, "passed", sid="c12"),
+    ]
+    state = {
+        "nodes": {"a": {"gen": 0}, "b": {"gen": 9}, "c": {"gen": 12}},
+        "retired_instances": {"c#0": {"id": "c", "gen": 0, "attempts": 1}},
+    }
+    request = _request(program, events, {"state": state})
+    current = build_current_contribution(request)
+    assert set(_by_key(current.members)) == {
+        ("a", 0, 1, "execute"),
+        ("b", 9, 1, "execute"),
+        ("b", 9, 2, "execute"),
+        ("b", 9, 2, "verify"),
+        ("c", 12, 1, "execute"),
+    }
+    ids = {m.session_id: m.id for m in current.members}
+    edges = {(r.from_id, r.to_id) for r in current.relations}
+    assert (ids["a0"], ids["b2"]) in edges
+    assert (ids["bv"], ids["c12"]) in edges
+    full = build_contribution(request)
+    assert {"deleted", "replaced"}.issubset({m.session_id for m in full.members})
+
+
+def test_current_refuses_missing_snapshot(tmp_path: Path) -> None:
+    """缺少快照时必须报错，不能返回全部历史。"""
+    program = _freeze_program(tmp_path, [{"id": "a", "task_type": "agent"}])
+    with pytest.raises(ValueError, match="缺少"):
+        build_current_contribution(_request(program, []))
+
+
+def test_current_nests_mixed_generation_children(tmp_path: Path) -> None:
+    """重跑单个子节点：父 generator 置回 passed（无新 attempt），沿用与重跑子节点仍在同一容器内。"""
+    program = _freeze_program(
+        tmp_path,
+        [
+            {"id": "gen", "task_type": "subgraph", "depends_on": [], "file": ".workflow/sub.yaml"},
+            {"id": "after", "task_type": "bash", "depends_on": ["gen"], "command": "true"},
+        ],
+    )
+    # apply_rollback 真实落账：父 generator 与目标子节点 gen:z 都 reset 到 gen 2，
+    # 父立即置回 passed（attempts=0），旧 gen 1 实例进 retired_instances。
+    snapshot = {
+        "workflow": "demo",
+        "state": {
+            "nodes": {
+                "gen": _gen_node_state(2, 0, None, {"gen:x": [], "gen:y": [], "gen:z": ["gen:y"]}),
+                "gen:x": {"gen": 1, "status": "passed", "attempts": 1, "output": "x1"},
+                "gen:y": {"gen": 1, "status": "passed", "attempts": 1, "output": "y1"},
+                "gen:z": {"gen": 2, "status": "passed", "attempts": 1, "output": "z2"},
+                "after": {"gen": 1, "status": "passed", "attempts": 1, "output": "a1"},
+            },
+            "retired_instances": {
+                "gen#1": {"id": "gen"}
+                | _gen_node_state(1, 1, "gen1", {"gen:x": [], "gen:y": [], "gen:z": ["gen:y"]}),
+                "gen:z#1": {
+                    "id": "gen:z",
+                    "gen": 1,
+                    "status": "passed",
+                    "attempts": 1,
+                    "output": "z1",
+                },
+            },
+            "rollback_edges": [{"from": "gen", "from_gen": 1, "to": "gen", "to_gen": 2}],
+        },
+    }
+    events = [*_nested_subgraph_events(), _event(10, "gen:z", 2, 1, "passed", output="z2")]
+    graph = build_current_contribution(_request(program, events, snapshot))
+    assert len(graph.nested) == 1
+    nested = next(iter(graph.nested.values()))
+    children = _by_key(nested.members)
+    assert len(children) == 3
+    y = children[("gen:y", 1, 1, "execute")]
+    z = children[("gen:z", 2, 1, "execute")]
+    assert z.output_text == "z2"
+    assert (y.id, z.id) in {(r.from_id, r.to_id) for r in nested.relations}
+    # 父 generator 当前代无 attempt 但快照 status 已终态：沿用上一代（carried），
+    # 而不是丢失执行的 pending 占位。
+    gen_member = next(m for m in graph.members if m.kind == "workflow")
+    assert gen_member.fields["executionState"] == "carried"
+    assert gen_member.fields["resultFromGeneration"] == 1
+
+
+def test_current_carries_rolled_back_parent_generator(tmp_path: Path) -> None:
+    """子图内部回滚后父 generator 置回 passed：当前图沿用上一代会话（carried），不落 pending。"""
+    program = _freeze_program(
+        tmp_path,
+        [
+            {"id": "gen", "task_type": "generator", "depends_on": []},
+            {"id": "after", "task_type": "bash", "depends_on": ["gen"], "command": "true"},
+        ],
+    )
+    snapshot = {
+        "workflow": "demo",
+        "state": {
+            "nodes": {
+                "gen": {"gen": 1, "status": "passed", "attempts": 0},
+                "gen:s1": {"gen": 1, "status": "passed", "attempts": 1, "output": "s1-v2"},
+                "after": {"gen": 1, "status": "passed", "attempts": 1, "output": "a1"},
+            },
+            "retired_instances": {
+                "gen#0": {
+                    "id": "gen",
+                    "gen": 0,
+                    "status": "passed",
+                    "attempts": 1,
+                    "workflow_controller_session_id": "ob-gen",
+                    "subgraph_generated": True,
+                    "subgraph_node_ids": ["gen:s1"],
+                    "subgraph_nodes": [
+                        {"id": "gen:s1", "depends_on": [], "task_type": "bash"},
+                    ],
+                },
+                "gen:s1#0": {
+                    "id": "gen:s1",
+                    "gen": 0,
+                    "status": "passed",
+                    "attempts": 1,
+                    "output": "s1-v1",
+                },
+            },
+            "rollback_edges": [{"from": "gen", "from_gen": 0, "to": "gen", "to_gen": 1}],
+        },
+    }
+    events = [
+        _event(1, "gen", 0, 1, "passed", sid="ob-gen"),
+        _event(2, "gen:s1", 0, 1, "passed", output="s1-v1"),
+        _event(3, "gen:s1", 1, 1, "passed", output="s1-v2"),
+        _event(4, "after", 1, 1, "passed", output="a1"),
+    ]
+    graph = build_current_contribution(_request(program, events, snapshot))
+    keyed = _by_key(graph.members)
+    gen_member = keyed[("gen", 1, 0, "execute")]
+    assert gen_member.fields["executionState"] == "carried"
+    assert gen_member.fields["resultFromGeneration"] == 0
+    # carried 成员不携带 nodeStatus（区别于 pending 占位）
+    assert "nodeStatus" not in gen_member.fields
+    child = _by_key(next(iter(graph.nested.values())).members)[("gen:s1", 1, 1, "execute")]
+    assert child.output_text == "s1-v2"
+    # 沿用父结果仍连到当前子图容器
+    assert (gen_member.id, next(iter(graph.nested))) in {
+        (r.from_id, r.to_id) for r in graph.relations
+    }
+
+
+def test_current_reset_pending_node_stays_placeholder(tmp_path: Path) -> None:
+    """同批被重置但尚未重跑的节点（status=pending）不误报为沿用上一代结果。"""
+    program = _freeze_program(
+        tmp_path,
+        [{"id": "bad", "task_type": "agent", "depends_on": []}],
+    )
+    snapshot = {
+        "workflow": "demo",
+        "state": {
+            "nodes": {"bad": {"gen": 1, "status": "pending", "attempts": 0}},
+            "retired_instances": {
+                "bad#0": {"id": "bad", "gen": 0, "status": "failed", "attempts": 1},
+            },
+            "rollback_edges": [],
+        },
+    }
+    events = [_event(1, "bad", 0, 1, "failed", sid="ob0")]
+    graph = build_current_contribution(_request(program, events, snapshot))
+    member = _by_key(graph.members)[("bad", 1, 0, "execute")]
+    assert member.fields["executionState"] == "pending"
+    assert "resultFromGeneration" not in member.fields

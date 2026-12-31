@@ -285,14 +285,16 @@ class RunExportService:
         archive: bool = False,
         progress_cb: Callable[[int, int], None] | None = None,
         archive_name: str | None = None,
+        current_only: bool = False,
     ) -> dict[str, Any]:
         """导出 run 为 workflow bundle 目录（可选 zip），幂等覆盖重写。
 
         progress_cb(done, total)：逐会话单元生产进度回调（后台导出线程
         逐条上报，供前端进度条轮询）。done/total 均按 session 单元计数。
         archive_name：zip 文件名（只取 basename，落点限定在 export/ 目录内）；缺省按 run 固定命名
-        ``{run_id}-bundle.zip``。后台异步导出按任务传入唯一名，使每次导出的
-        zip 归属独立，下载字节与统计头不会串到同 run 的更新导出。
+        ``{run_id}-bundle.zip``（current_only 时为 ``{run_id}-current-bundle.zip``）。
+        后台异步导出按任务传入唯一名，使每次导出的 zip 归属独立，下载字节与
+        统计头不会串到同 run 的更新导出。
         """
         # 同 run 串行：临时/目标目录按 run 固定命名，并发写互毁。
         # 锁经 to_thread 在副线程等待——同步 acquire 会卡死单 loop 下的
@@ -306,7 +308,9 @@ class RunExportService:
         try:
             await asyncio.to_thread(slot.lock.acquire)
             acquired = True
-            outcome = await self._export_locked(run_id, archive, progress_cb, archive_name)
+            outcome = await self._export_locked(
+                run_id, archive, progress_cb, archive_name, current_only
+            )
         finally:
             if acquired:
                 slot.lock.release()
@@ -336,10 +340,11 @@ class RunExportService:
         archive: bool,
         progress_cb: Callable[[int, int], None] | None,
         archive_name: str | None,
+        current_only: bool,
     ) -> _ExportOutcome:
         """持锁导出主体：组装请求/贡献/文档后写包。"""
         request = await self._assemble_request(run_id)
-        contribution, dialect = await self._contribution(request)
+        contribution, dialect = await self._contribution(request, current_only=current_only)
         document, native_roster, unresolved = self._compose_document(
             request,
             contribution,
@@ -356,6 +361,7 @@ class RunExportService:
             archive,
             progress_cb,
             archive_name,
+            current_only=current_only,
         )
 
     def _lock_slot_for(self, run_id: str) -> _ExportLockSlot:
@@ -431,10 +437,17 @@ class RunExportService:
     async def _contribution(
         self,
         request: RunExportRequest,
+        *,
+        current_only: bool = False,
     ) -> tuple[RunExportContribution, bool]:
         """返回贡献与是否走了方言贡献者（完整性评定的输入之一）。"""
         factory = self._factory_lookup(request.run.format) if request.run.format else None
-        contributor = getattr(factory, "export_contribution", None)
+        if current_only:
+            contributor = getattr(factory, "export_current_contribution", None)
+            if contributor is None:
+                raise RunExportRefusedError("当前驱动不支持仅导出当前有效图")
+        else:
+            contributor = getattr(factory, "export_contribution", None)
         if contributor is None:
             if request.run.kind == RunKind.WORKFLOW:
                 # 方言面缺席不伪装完整：兜底包无可辨认的工作流语义，
@@ -599,16 +612,19 @@ class RunExportService:
         archive: bool,
         progress_cb: Callable[[int, int], None] | None = None,
         archive_name: str | None = None,
+        *,
+        current_only: bool = False,
     ) -> _ExportOutcome:
         export_root = self._run_root(run.run_id) / "export"
-        bundle_dir = export_root / f"{run.run_id}-bundle"
-        tmp_dir = export_root / f".tmp-{run.run_id}-bundle"
+        basename = f"{run.run_id}-current-bundle" if current_only else f"{run.run_id}-bundle"
+        bundle_dir = export_root / basename
+        tmp_dir = export_root / f".tmp-{basename}"
         await asyncio.to_thread(shutil.rmtree, tmp_dir, True)
         complete, missing_sessions = await self._stage_bundle(
             run, document, native_roster, complete, progress_cb, tmp_dir, bundle_dir, export_root
         )
         archive_path = await self._write_archive(
-            run.run_id, bundle_dir, export_root, archive, archive_name
+            bundle_dir, export_root, archive, archive_name, f"{basename}.zip"
         )
         members, relations, sessions = _tree_counts(document)
         return _ExportOutcome(
@@ -657,7 +673,7 @@ class RunExportService:
                 _publish_bundle,
                 tmp_dir,
                 bundle_dir,
-                export_root / f".old-{run.run_id}-bundle",
+                export_root / f".old-{bundle_dir.name}",
             )
         except OSError as e:
             # 与 zip 路径同约：写盘类失败走 503 契约，不裸 500
@@ -671,18 +687,19 @@ class RunExportService:
 
     async def _write_archive(
         self,
-        run_id: str,
         bundle_dir: Path,
         export_root: Path,
         archive: bool,
         archive_name: str | None,
+        default_name: str,
     ) -> Path | None:
         """目录包发布后写 zip；失败抛 503 约定错误（目录包不回滚）。"""
         if not archive:
             return None
-        # 只取文件名：绝对路径会覆盖前缀、`../` 会写出 export 目录
+        # 只取文件名：绝对路径会覆盖前缀、`../` 会写出 export 目录；名字缺失
+        # 或越界时回退到调用方给定的默认名（随 current_only 区分全量/当前图）。
         name = posixpath.basename(archive_name.strip()) if archive_name else ""
-        archive_path = export_root / ("" if name in (".", "..") else name or f"{run_id}-bundle.zip")
+        archive_path = export_root / (default_name if name in ("", ".", "..") else name)
         try:
             await asyncio.to_thread(write_bundle_zip, bundle_dir, archive_path)
         except OSError as e:

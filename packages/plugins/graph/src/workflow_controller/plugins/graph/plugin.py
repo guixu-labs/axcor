@@ -143,6 +143,11 @@ class GraphDriverFactory:
         """导出贡献：快照+事件+冻结程序翻译为 workflow bundle 方言。"""
         return exporter.build_contribution(request)
 
+    @staticmethod
+    def export_current_contribution(request: Any) -> Any:
+        """按当前实例导出，保留沿用结果在原版本中的执行证据。"""
+        return exporter.build_current_contribution(request)
+
     def create(
         self,
         run: Any,

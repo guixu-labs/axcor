@@ -708,6 +708,7 @@ class RunCoordinator:
         archive: bool = False,
         progress_cb: Callable[[int, int], None] | None = None,
         archive_name: str | None = None,
+        current_only: bool = False,
     ) -> dict[str, Any]:
         """导出 run 为 workflow bundle，产物落 run 根 export/。"""
         if self._export_service is None:
@@ -729,6 +730,7 @@ class RunCoordinator:
             archive=archive,
             progress_cb=progress_cb,
             archive_name=archive_name,
+            current_only=current_only,
         )
 
     async def pause_run(self, run_id: str) -> RunRecord:

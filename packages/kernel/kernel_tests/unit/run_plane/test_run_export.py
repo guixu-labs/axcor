@@ -210,6 +210,33 @@ def test_codex_rollout_is_copied_without_sqlite(tmp_path: Path) -> None:
     assert output.read_text(encoding="utf-8") == '{"type":"session_meta"}\n'
 
 
+async def test_current_export_is_opt_in_and_separate(tmp_path: Path) -> None:
+    """当前图由驱动实现，两种范围的目录和归档互不覆盖。"""
+
+    class Factory:
+        @staticmethod
+        def export_current_contribution(request: RunExportRequest) -> RunExportContribution:
+            """返回当前快照对应的贡献。"""
+            return RunExportContribution(name="current")
+
+    service, store, _ = _make_service(tmp_path, factory=Factory())
+    run = await store.create("wf.yaml", "graph-yaml@1", kind=RunKind.WORKFLOW)
+    full = await service.export_run(run.run_id, archive=True)
+    current = await service.export_run(run.run_id, current_only=True, archive=True)
+    assert Path(full["path"]).is_dir() and full["path"] != current["path"]
+    assert Path(full["archive"]).is_file() and full["archive"] != current["archive"]
+    assert zipfile.is_zipfile(current["archive"])
+    assert json.loads((Path(current["path"]) / "workflow.json").read_text())["name"] == "current"
+
+
+async def test_unsupported_current_export_is_refused(tmp_path: Path) -> None:
+    """无有效图能力的驱动不能把全量结果标成当前图。"""
+    service, store, _ = _make_service(tmp_path)
+    run = await store.create("wf.yaml", "graph-yaml@1", kind=RunKind.WORKFLOW)
+    with pytest.raises(RunExportRefusedError, match="当前有效图"):
+        await service.export_run(run.run_id, current_only=True)
+
+
 async def test_export_bundles_schema(tmp_path: Path) -> None:
     """导出包带 workflow.schema.json（与内置权威逐字一致），zip 也带上。"""
     service, store, _ = _make_service(tmp_path)

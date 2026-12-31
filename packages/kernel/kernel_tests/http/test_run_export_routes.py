@@ -98,12 +98,14 @@ async def test_export_endpoint_rejection_mapping() -> None:
         assert ei.value.status_code == 409
 
 
-async def test_export_endpoint_starts_background_task(monkeypatch) -> None:
+@pytest.mark.parametrize("scope", ["all", "current"])
+async def test_export_endpoint_starts_background_task(monkeypatch, scope) -> None:
     """路由面：合法 run 返回 task_id 并登记异步任务（不触真实导出线程）。"""
     from types import SimpleNamespace
-    from unittest.mock import AsyncMock
+    from unittest.mock import AsyncMock, Mock
 
-    monkeypatch.setattr(rr, "_run_export_task", lambda *a, **k: None)
+    thread = Mock()
+    monkeypatch.setattr(rr.threading, "Thread", thread)
     monkeypatch.setattr(rr, "_start_exports_janitor_locked", lambda: None)
     ok_api = SimpleNamespace(
         run=SimpleNamespace(
@@ -118,10 +120,34 @@ async def test_export_endpoint_starts_background_task(monkeypatch) -> None:
     )
     request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(api=ok_api)))
     try:
-        resp = await export_run(request, "r1")
+        resp = await export_run(request, "r1", scope)
+        assert thread.call_args.kwargs["args"] == (
+            resp["task_id"],
+            "r1",
+            ok_api,
+            scope == "current",
+        )
+        thread.return_value.start.assert_called_once()
         assert "task_id" in resp
         assert getattr(rr, "_EXPORT_TASKS")[resp["task_id"]]["run_id"] == "r1"
         assert getattr(rr, "_EXPORT_TASKS")[resp["task_id"]]["status"] == "running"
+    finally:
+        getattr(rr, "_EXPORT_TASKS").clear()
+
+
+async def test_export_download_filename_reflects_scope(tmp_path) -> None:
+    """下载文件名随 scope 区分：current 导出带 -current- 后缀，避免与全量导出同名。"""
+    from fastapi.responses import FileResponse
+
+    zip_path, _ = _make_export_zip(tmp_path)
+    getattr(rr, "_EXPORT_TASKS")["t1"] = _export_task_row(
+        "r1", status="done", total=1, zip_path=str(zip_path), result={}
+    )
+    getattr(rr, "_EXPORT_TASKS")["t1"]["scope"] = "current"
+    try:
+        resp = await export_download("r1", "t1")
+        assert isinstance(resp, FileResponse)
+        assert "r1-current-bundle.zip" in resp.headers["content-disposition"]
     finally:
         getattr(rr, "_EXPORT_TASKS").clear()
 

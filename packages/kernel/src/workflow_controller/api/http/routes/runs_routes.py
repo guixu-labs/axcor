@@ -29,7 +29,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import yaml
 from fastapi import APIRouter, HTTPException, Request
@@ -101,7 +101,7 @@ def _start_exports_janitor_locked() -> None:
     _arm()
 
 
-def _run_export_task(task_id: str, run_id: str, api: Any) -> None:
+def _run_export_task(task_id: str, run_id: str, api: Any, current_only: bool = False) -> None:
     """后台线程跑导出；progress_cb 逐会话上报进度，cancel 中断。"""
     loop = asyncio.new_event_loop()
     try:
@@ -120,6 +120,7 @@ def _run_export_task(task_id: str, run_id: str, api: Any) -> None:
                 archive=True,
                 progress_cb=cb,
                 archive_name=f"{run_id}-bundle-{task_id}.zip",
+                current_only=current_only,
             )
         )
         with _EXPORT_LOCK:
@@ -368,9 +369,12 @@ async def driver_op(request: Request, run_id: str) -> dict[str, Any]:
 
 
 @router.post("/{run_id}/export")
-async def export_run(request: Request, run_id: str) -> dict[str, Any]:
+async def export_run(
+    request: Request, run_id: str, scope: Literal["all", "current"] = "all"
+) -> dict[str, Any]:
     """启动后台导出，立即返回 task_id；前端轮询进度后下载 zip。
 
+    scope 默认为 all（历史全集），current 由驱动选择当前有效的节点实例。
     同步段只做形态校验（不在账 404 / 隐式或 pending 409），真正导出在
     后台线程执行，逐会话上报 done/total 进度。
     """
@@ -389,6 +393,7 @@ async def export_run(request: Request, run_id: str) -> dict[str, Any]:
         _start_exports_janitor_locked()
         _EXPORT_TASKS[task_id] = {
             "run_id": run_id,
+            "scope": scope,
             "status": "running",
             "done": 0,
             "total": 0,
@@ -400,7 +405,7 @@ async def export_run(request: Request, run_id: str) -> dict[str, Any]:
         }
     threading.Thread(
         target=_run_export_task,
-        args=(task_id, run_id, api),
+        args=(task_id, run_id, api, scope == "current"),
         daemon=True,
     ).start()
     return {"task_id": task_id}
@@ -460,12 +465,14 @@ async def export_download(run_id: str, task_id: str) -> Any:
             raise HTTPException(409, "导出尚未就绪，请等待完成或稍后重试")
         zip_path = t["zip_path"]
         result = t.get("result") or {}
+        scope = t.get("scope") or "all"
         _EXPORT_TASKS.pop(task_id, None)
     if not Path(zip_path).is_file():
         raise HTTPException(410, "导出产物已被回收，请重新导出")
+    filename = f"{run_id}-current-bundle.zip" if scope == "current" else f"{run_id}-bundle.zip"
     return FileResponse(
         zip_path,
-        filename=f"{run_id}-bundle.zip",
+        filename=filename,
         media_type="application/zip",
         headers={
             "X-Export-Members": str(result.get("members", 0)),

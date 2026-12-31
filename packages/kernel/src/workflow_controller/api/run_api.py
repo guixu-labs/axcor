@@ -281,6 +281,7 @@ class RunAPI:
         archive: bool = False,
         progress_cb: Callable[[int, int], None] | None = None,
         archive_name: str | None = None,
+        current_only: bool = False,
     ) -> dict[str, Any]:
         """导出 run 为 workflow bundle（幂等覆盖；形态拒绝为 409）。"""
         try:
@@ -289,6 +290,7 @@ class RunAPI:
                 archive=archive,
                 progress_cb=progress_cb,
                 archive_name=archive_name,
+                current_only=current_only,
             )
         except RunNotFoundError as e:
             raise RunApiNotFoundError(run_id) from e

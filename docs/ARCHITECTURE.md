@@ -514,7 +514,11 @@ class RunRecord:
   run 不在账面 404）、
   `POST /api/v1/runs/{id}/stop`（202 已受理；经解释器 stop 停名下节点，
   解释器停完调 finish_run(run_id, "stopped") 回写终态）、
-  `POST /api/v1/runs/{id}/export[?archive=zip]`（导出 cannbot workflow bundle：
+  `POST /api/v1/runs/{id}/export[?scope=all|current]`（默认导出完整历史。
+  `current` 通过驱动可选方法 `export_current_contribution` 仅导出当前有效图，
+  保留沿用节点的原始会话（当前记录无 attempt 但快照已终态的沿用节点只落 carried 占位、
+  不带会话，其原始会话需查看完整历史导出）。驱动不支持时返回任务错误。两种范围分别写入独立目录。
+  导出 cannbot workflow bundle 的流程如下。
   `RunExportService`（`core/run_export.py`）从守护进程单库与 run 根取齐事实，
   经驱动工厂的可选方法 `export_contribution`（SDK 协议 `plugin/run_export.py`）
   把工作流方言翻译交给 format 所有者，核心只做账面装配、会话单元生产、
