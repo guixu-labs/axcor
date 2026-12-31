@@ -747,9 +747,11 @@ class RunCoordinator:
         """注入用户指示（经组控引擎）。"""
         await self._group_control.steer_run(run_id, message)
 
-    async def restart_run(self, run_id: str) -> RunRecord:
+    async def restart_run(self, run_id: str, *, paused: bool = False) -> RunRecord:
         """终态 run 重开续跑：workflow 恢复驱动，container 立即重估收尾。"""
-        reopened = await self._run_store.reopen(run_id)  # 非终态/implicit 在 store 拒绝
+        reopened = await self._run_store.reopen(
+            run_id, paused=paused
+        )  # 非终态/implicit 在 store 拒绝
         self._stop_marked.discard(run_id)
         self._run_kinds.pop(run_id, None)
         if reopened.kind == RunKind.WORKFLOW:
@@ -761,6 +763,8 @@ class RunCoordinator:
                 max_parallel=reopened.max_parallel,
                 session_ids=[m.session_id for m in await self._run_store.list_run_sessions(run_id)],
             )
+            if paused:
+                await self._ensure_workspace_tree(self._runtimes[run_id])
             return await self.get_run(run_id)
         await self._close_container_if_idle(run_id)  # 重开即重估：全终态随即收尾
         return await self.get_run(run_id)

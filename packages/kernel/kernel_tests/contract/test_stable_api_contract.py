@@ -308,6 +308,21 @@ _STATUS_CASES: dict[
         {"task_goal": " "},
         _reject("session", "set_session_reviewer_task_goal", ValueError("blank goal")),
     ),
+    ("POST", "/api/v1/runs/{run_id}/restart", 422): (
+        "/api/v1/runs/r1/restart",
+        {"paused": 1},
+        None,
+    ),
+    ("POST", "/api/v1/runs/{run_id}/restart", 404): (
+        "/api/v1/runs/r1/restart",
+        None,
+        _reject("run", "restart", RunApiNotFoundError("r1")),
+    ),
+    ("POST", "/api/v1/runs/{run_id}/restart", 409): (
+        "/api/v1/runs/r1/restart",
+        None,
+        _reject("run", "restart", ValueError("not terminal")),
+    ),
     ("POST", "/api/v1/sessions/{session_id}/restart", 400): (
         "/api/v1/sessions/s1/restart",
         None,

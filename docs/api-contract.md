@@ -16,7 +16,7 @@
 | POST | `/api/v1/runs/{run_id}/pause` | 202, 404, 409 |
 | POST | `/api/v1/runs/{run_id}/resume` | 202, 404, 409, 422 |
 | POST | `/api/v1/runs/{run_id}/stop` | 202, 404, 409 |
-| POST | `/api/v1/runs/{run_id}/restart` | 202 |
+| POST | `/api/v1/runs/{run_id}/restart` | 202, 404, 409, 422 |
 | POST | `/api/v1/runs/{run_id}/steer` | 202 |
 | POST | `/api/v1/runs/{run_id}/driver/op` | 404, 422, 503 |
 | POST | `/api/v1/runs/{run_id}/export` | 404, 409 |
