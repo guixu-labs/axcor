@@ -149,3 +149,9 @@ sequenceDiagram
 ## 范围外
 
 采用本约定前创建的会话，其授权记录回填与恢复兼容均在范围外。
+
+## Worker 启动探测遇到额度耗尽
+
+新会话的调用链为 `Orchestrator._stage_session_activation → _bind_worker_for_activation → _validate_session_provider_bindings → AuthRotator.ensure_provider_capability`。驱动探测在第一条业务查询之前结束。只有探测返回结构化的拒绝事件，且上游给出明确的配额错误码，才允许从已配置的同认证类型、同运行时的 Worker 供应商中再选一个。HTTP 429 本身、普通网络异常、鉴权错误、提示词和任务输出均不能触发此路径。
+
+绑定本地订阅目录或恢复原生会话时保持原绑定。每个候选只验证一次，耗尽后保留失败。新绑定和模型先写入启动副本，沿用原有锁内激活与持久化检查。Reviewer 保持原配置。取消、不可用的备选、并发改配都不启动业务查询。已启动会话的限额事件继续交给现有处理器。

@@ -32,6 +32,7 @@ from workflow_controller.config.settings import (
     SessionConfig,
 )
 from workflow_controller.core._subagent import summarize_subagent_transcript
+from workflow_controller.core.auth_rotator import WorkerQuotaExhaustedError
 from workflow_controller.core.auth_rotator.detector import LimitDetector
 from workflow_controller.core.context_reader import (
     read_main_context,
@@ -1375,7 +1376,7 @@ class Orchestrator:
         driver_id, snapshots_changed = await self._ensure_session_snapshots(
             session, fresh=fresh, staged=config
         )
-        binding = await self._validate_session_provider_bindings(
+        binding = await self._bind_worker_for_activation(
             config, original_native_id, driver_id=driver_id, fresh=fresh
         )
         config.codex_subscription_home = str(binding.home) if binding is not None else None
@@ -1389,7 +1390,8 @@ class Orchestrator:
             binding=binding,
             driver=driver,
             hooks=self.make_driver_hooks(session.id, driver_id=driver_id),
-            snapshots_changed=snapshots_changed,
+            snapshots_changed=snapshots_changed
+            or config.provider_index != original_config.provider_index,
         )
 
     async def _start_staged_session(
@@ -1576,6 +1578,46 @@ class Orchestrator:
         if changed and staged is None:
             await self.pool.persist(session)
         return driver_id, changed
+
+    async def _bind_worker_for_activation(
+        self,
+        config: SessionConfig,
+        native_session_id: str | None,
+        *,
+        driver_id: str,
+        fresh: bool = False,
+    ) -> SubscriptionBinding | None:
+        """仅在首次派发前轮换已确认配额耗尽的供应商，每个候选只探测一次。"""
+        rotator = self.auth_rotator
+        tried: set[int] = set()
+        staged = config
+        while True:
+            try:
+                binding = await self._validate_session_provider_bindings(
+                    staged, native_session_id, driver_id=driver_id, fresh=fresh
+                )
+            except WorkerQuotaExhaustedError:
+                current = staged.provider_index
+                if rotator is None or current is None or (native_session_id and not fresh):
+                    raise
+                tried.add(current)
+                replacement = rotator.rotate_bound_provider(
+                    current, scope="rate_limit", runtime=driver_id
+                )
+                if (
+                    replacement is None
+                    or replacement in tried
+                    or len(tried) >= rotator.get_provider_count()
+                ):
+                    raise
+                provider = rotator.get_provider(replacement)
+                staged = config.model_copy(
+                    update={"provider_index": replacement, "model": provider.model or config.model}
+                )
+                continue
+            config.provider_index = staged.provider_index
+            config.model = staged.model
+            return binding
 
     async def _validate_session_provider_bindings(
         self,

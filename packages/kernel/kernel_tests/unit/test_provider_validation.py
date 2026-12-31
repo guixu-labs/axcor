@@ -29,6 +29,7 @@ from workflow_controller.core.auth_rotator import (
     KeyStatus,
     ProviderValidation,
     ValidationStatus,
+    WorkerQuotaExhaustedError,
 )
 from workflow_controller.driver.claude.anthropic_http import AnthropicHttpClient, HttpResult
 from workflow_controller.driver.codex import CodexCLIDriver
@@ -2676,3 +2677,54 @@ async def test_bound_provider_probe_uses_session_driver_after_override(
     assert rotator.resolve_available_provider(0, "claude_code") == 0
     assert probes == ["opencode", "claude_sdk"]
     assert rotator.get_provider(0).worker_validation.capability == "worker/claude_sdk"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("code", "kind", "expected"),
+    [
+        ("insufficient_quota", "rejected", True),
+        ("quota_exhausted", "rejected", True),
+        ("rate_limit_exceeded", "rejected", False),
+        ("insufficient_quota", "warning", False),
+        ("insufficient_quota", "auth_error", False),
+        ("", "rejected", False),
+    ],
+)
+async def test_worker_probe_quota_requires_structured_evidence(
+    tmp_path, monkeypatch, code, kind, expected
+) -> None:
+    """HTTP 状态、告警和自然语言不能单独作为额度用尽的依据。"""
+
+    class Probe(_ProbeDriver):
+        """按给定额度信号模拟一次探测。"""
+
+        async def query(self, prompt, **kwargs):
+            """产出带原始错误码的拒绝或警告。"""
+            yield Event.create(
+                session_id="probe",
+                iteration=0,
+                event_type=EventType.RATE_LIMIT,
+                data={
+                    "limit_signal": {"kind": kind},
+                    "raw": {
+                        "data": {
+                            "statusCode": 429,
+                            "responseBody": json.dumps(
+                                {"error": {"code": code, "message": "insufficient_quota"}}
+                            ),
+                        }
+                    },
+                },
+            )
+
+    _counting_probe_env(monkeypatch)
+    monkeypatch.setattr(
+        "workflow_controller.driver.factory.create_driver",
+        lambda runtime, **kwargs: Probe({}, runtime=runtime),
+    )
+    rotator = _rotator(tmp_path)
+    rotator.set_keys([{"key": "sk-fake", "model": "m"}])
+    with pytest.raises(ValueError) as exc:
+        await rotator.ensure_provider_capability(0, "worker", runtime="claude_sdk")
+    assert isinstance(exc.value, WorkerQuotaExhaustedError) is expected

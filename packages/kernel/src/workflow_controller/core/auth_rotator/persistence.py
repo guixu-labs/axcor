@@ -172,6 +172,7 @@ class ProviderValidation:
     error: str = ""
     thinking_mode: str = ""
     thinking_modes: list[str] = field(default_factory=list)
+    quota_exhausted: bool = False
 
     @classmethod
     def from_dict(cls, raw: Any, capability: str) -> ProviderValidation:
@@ -198,6 +199,7 @@ class ProviderValidation:
             error=str(raw.get("error") or ""),
             thinking_mode=thinking_mode,
             thinking_modes=thinking_modes,
+            quota_exhausted=raw.get("quota_exhausted") is True,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -209,6 +211,7 @@ class ProviderValidation:
             "error": self.error,
             "thinking_mode": self.thinking_mode,
             "thinking_modes": self.thinking_modes,
+            **({"quota_exhausted": True} if self.quota_exhausted else {}),
         }
 
 

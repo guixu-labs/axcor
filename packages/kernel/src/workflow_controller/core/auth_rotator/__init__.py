@@ -26,6 +26,7 @@ __all__ = [
     "KeyStatus",
     "ProviderValidation",
     "ValidationStatus",
+    "WorkerQuotaExhaustedError",
     "default_config_dir",
 ]
 
@@ -103,6 +104,10 @@ if TYPE_CHECKING:
     from workflow_controller.core.auth_rotator.settings import GlobalSettings
     from workflow_controller.core.auth_rotator.signal import LimitMatch
     from workflow_controller.session.events import Event
+
+
+class WorkerQuotaExhaustedError(ValueError):
+    """启动前 Worker 探测已确认额度耗尽，尚未发出业务查询。"""
 
 
 class ProviderListChangedError(ValueError):
@@ -788,6 +793,13 @@ class AuthRotator:
             validation = result["worker" if capability == "worker" else "reviewer"]
         if validation.get("status") != ValidationStatus.VALID.value:
             error = validation.get("error") or f"{capability} validation failed"
+            if (
+                capability == "worker"
+                and provider.provider_type == AuthProviderType.API_KEY
+                and provider_binding is None
+                and validation.get("quota_exhausted") is True
+            ):
+                raise WorkerQuotaExhaustedError(f"provider {provider_index} worker quota exhausted")
             raise ValueError(f"provider {provider_index} {capability} validation failed: {error}")
 
     async def set_keys_validated(self, keys: list[dict[str, str]]) -> None:

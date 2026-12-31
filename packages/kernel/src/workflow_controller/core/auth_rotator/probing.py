@@ -238,6 +238,7 @@ async def _run_worker_probe(
         status=ValidationStatus.VALID if state["saw_success"] else ValidationStatus.INVALID,
         fingerprint=fingerprint,
         checked_at=checked_at,
+        quota_exhausted=bool(state.get("quota_exhausted")),
         error=state["error"],
     )
 
@@ -251,6 +252,39 @@ async def _stop_probe_driver(driver: Any) -> None:
         await driver.kill()
     except Exception:
         logger.debug("provider probe cleanup failed", exc_info=True)
+
+
+def _confirmed_quota(data: dict[str, Any]) -> bool:
+    """仅采信结构化拒绝信号及供应商错误码；不能仅从 429 或消息文本推断。"""
+    signal = data.get("limit_signal")
+    raw = data.get("raw")
+    if (
+        not isinstance(signal, dict)
+        or signal.get("kind") != "rejected"
+        or not isinstance(raw, dict)
+    ):
+        return False
+    payload = raw.get("data", raw)
+    if not isinstance(payload, dict):
+        return False
+    body = payload.get("responseBody", payload)
+    if isinstance(body, str):
+        try:
+            body = json.loads(body)
+        except (ValueError, RecursionError):
+            return False
+    if not isinstance(body, dict):
+        return False
+    error = body.get("error", body)
+    if not isinstance(error, dict):
+        return False
+    code = error.get("code") or error.get("type")
+    return code in (
+        "insufficient_quota",
+        "quota_exhausted",
+        "insufficient_balance",
+        "insufficient_credits",
+    )
 
 
 async def _consume_worker_probe_stream(
@@ -282,6 +316,8 @@ async def _consume_worker_probe_stream(
         **({"provider_binding": binding} if binding is not None else {}),
     ):
         if event.event_type in (EventType.ERROR, EventType.RATE_LIMIT):
+            if event.event_type == EventType.RATE_LIMIT:
+                state["quota_exhausted"] = _confirmed_quota(event.data)
             raw_error = event.data.get("error", event.data)
             state["error"] = _sanitize_probe_error(raw_error, provider.key)
             break

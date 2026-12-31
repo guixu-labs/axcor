@@ -26,6 +26,7 @@ from workflow_controller.config.settings import (
     SessionConfig,
     SessionReviewerConfig,
 )
+from workflow_controller.core.auth_rotator import WorkerQuotaExhaustedError
 from workflow_controller.core.loop import SingleLoopEngine
 from workflow_controller.core.orchestrator import Orchestrator
 from workflow_controller.core.subagent_tracker import SubagentTracker
@@ -931,3 +932,96 @@ async def test_reviewer_for_never_falls_back_to_global_instance(monkeypatch, tmp
     session_reviewer = MagicMock()
     getattr(orchestrator, "_session_reviewers")[session.id] = session_reviewer
     assert orchestrator.reviewer_for(session.id) is session_reviewer
+
+
+@pytest.mark.asyncio
+async def test_worker_quota_preflight_changes_only_the_staged_binding(
+    tmp_path, monkeypatch
+) -> None:
+    """工作会话在探测额度耗尽时仅从已配置备用项切换一次。"""
+    rotator = MagicMock()
+    rotator.get_default_provider_index.return_value = 0
+    rotator.get_provider_count.return_value = 2
+    rotator.resolve_provider_binding.return_value = None
+    rotator.ensure_provider_capability = AsyncMock(
+        side_effect=[WorkerQuotaExhaustedError("quota"), None]
+    )
+    rotator.rotate_bound_provider.return_value = 1
+    rotator.get_provider.return_value.model = "spare-model"
+    orch = _blocking_loop_orchestrator(tmp_path, monkeypatch, auth_rotator=rotator)
+    config = SessionConfig(
+        name="test",
+        role="worker",
+        cwd=str(tmp_path),
+        runtime="opencode",
+        provider_index=0,
+        reviewer=SessionReviewerConfig(enabled=False),
+        initial_prompt="test",
+    )
+    config.model = "primary-model"
+    session = await orch.start_session_with_config(config)
+    try:
+        assert [c.args[0] for c in rotator.ensure_provider_capability.await_args_list] == [0, 1]
+        assert (session.config.provider_index, session.config.model) == (1, "spare-model")
+        rotator.rotate_bound_provider.assert_called_once_with(
+            0, scope="rate_limit", runtime="opencode"
+        )
+    finally:
+        await orch.stop_session(session.id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "resume,reason",
+    [
+        ("old", WorkerQuotaExhaustedError("limit")),
+        (None, ValueError("HTTP 429")),
+        (None, ValueError("database is locked")),
+    ],
+)
+async def test_provider_preflight_keeps_resumed_and_unconfirmed_bindings(
+    tmp_path, monkeypatch, resume, reason
+) -> None:
+    """恢复原生会话或没有明确配额证据时保留原绑定。"""
+    rotator = MagicMock()
+    rotator.ensure_provider_capability = AsyncMock(side_effect=reason)
+    rotator.resolve_provider_binding.return_value = None
+    orch = _blocking_loop_orchestrator(tmp_path, monkeypatch, auth_rotator=rotator)
+    cfg = SessionConfig(
+        name="test",
+        role="worker",
+        provider_index=0,
+        cwd=str(tmp_path),
+        runtime="opencode",
+        reviewer=SessionReviewerConfig(enabled=False),
+    )
+    with pytest.raises(type(reason)):
+        await orch._bind_worker_for_activation(cfg, resume, driver_id="opencode")
+    rotator.rotate_bound_provider.assert_not_called()
+    assert cfg.provider_index == 0
+
+
+@pytest.mark.asyncio
+async def test_provider_preflight_exhaustion_stops_after_all_configured_workers(
+    tmp_path, monkeypatch
+) -> None:
+    """全部被拒绝时停止，不能回到已经尝试过的第一项。"""
+    rotator = MagicMock()
+    rotator.ensure_provider_capability = AsyncMock(side_effect=WorkerQuotaExhaustedError("quota"))
+    rotator.rotate_bound_provider.side_effect = [1, None]
+    rotator.get_provider_count.return_value = 2
+    rotator.get_provider.return_value.model = "spare"
+    rotator.resolve_provider_binding.return_value = None
+    orch = _blocking_loop_orchestrator(tmp_path, monkeypatch, auth_rotator=rotator)
+    cfg = SessionConfig(
+        name="test",
+        role="worker",
+        provider_index=0,
+        cwd=str(tmp_path),
+        runtime="opencode",
+        reviewer=SessionReviewerConfig(enabled=False),
+    )
+    with pytest.raises(WorkerQuotaExhaustedError):
+        await orch._bind_worker_for_activation(cfg, None, driver_id="opencode")
+    assert rotator.ensure_provider_capability.await_count == 2
+    assert cfg.provider_index == 0
