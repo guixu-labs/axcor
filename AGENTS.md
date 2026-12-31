@@ -49,3 +49,5 @@ uv run codespell $(git ls-files '*.md')
 uv run pytest -q
 uv build --package <包名>   # 各发行包可独立构建
 ```
+
+`uv run pytest -q` 默认按 CPU 数并行；调试单个用例或需要即时看到打印时加 `-n 0` 改为串行。

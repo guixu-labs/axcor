@@ -154,6 +154,41 @@ async def _await_node_running(
         await asyncio.sleep(0.02)
 
 
+async def _await_marker(path: Path, *, timeout_s: float = 10.0) -> None:
+    """轮询等待 bash 节点落盘的标记文件出现。"""
+    deadline = time.monotonic() + timeout_s
+    while not path.exists():
+        if time.monotonic() > deadline:
+            pytest.fail(f"{path.name} 未落盘")
+        await asyncio.sleep(0.02)
+
+
+async def _await_resumed_member(env: SwitchEnv, run_id: str, node_id: str) -> None:
+    """等续跑激活回执落账：graph_resumed 之后出现该节点的 node_history running。"""
+    store = env.so.event_router.default_store
+    deadline = time.monotonic() + 5.0
+    while not _resumed_member_seen(store.get_run_events_sync(run_id), node_id):
+        if time.monotonic() > deadline:
+            pytest.fail(f"{node_id} 续跑激活回执未落账")
+        await asyncio.sleep(0.02)
+
+
+def _resumed_member_seen(rows: list[dict[str, Any]], node_id: str) -> bool:
+    """事件流里 graph_resumed 之后是否已有该节点的 running 历史。"""
+    resumed = False
+    for row in rows:
+        if row["event_type"] == "graph_resumed":
+            resumed = True
+        elif (
+            resumed
+            and row["event_type"] == "node_history"
+            and row["data"].get("node_id") == node_id
+            and row["data"].get("status") == "running"
+        ):
+            return True
+    return False
+
+
 async def _await_durable_node_session(env: SwitchEnv, run_id: str, node_id: str) -> str:
     """轮询等待最新驱动快照里的节点带成员 session 进入 running，返回该 session id。
 
@@ -368,6 +403,9 @@ class TestRunPlaneSwitch:
             await asyncio.sleep(0.02)
         assert env.driver_of(run_id).state.attempts("only") == 1
         assert len(env.so.spawn_calls) == 1
+        # 等续跑的激活回执被驱动消费后再放行：成员早于回执完成时，结局落在
+        # 出生等待相会被丢弃，节点就再也等不到完成
+        await _await_resumed_member(env, run_id, "only")
         getattr(session, "_gate").set()
         await _await_run_status(env, run_id, {"completed"})
 
@@ -452,6 +490,9 @@ class TestRunPlaneSwitch:
         await _await_node_running(
             env, run_id, "b", want_session=False, fail_msg="bash 节点未进入 running"
         )
+        # running 态在进程 spawn 前就置位：等首轮真的写出 done 再暂停，
+        # 否则重跑会再走 sleep 30 那条分支
+        await _await_marker(tmp_path / "wd" / "done")
         paused = await env.coord.pause_run(run_id)
         assert paused.status == "paused"
         # 决策循环随暂停冻结：组杀的退出通知滞留 FIFO，节点态在恢复后消费

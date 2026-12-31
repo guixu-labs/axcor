@@ -134,7 +134,9 @@ Import Linter 对当前无违规的边界实施零容忍检查：`plugin` SDK �
 
 测试环境隔离由 `tests/architecture/hygiene.py` 的源码门禁负责：测试不得直接给从 `workflow_controller` 根包或子模块导入的全局对象属性赋值，也不得通过 `os.environ`、`os.putenv` 或 `os.unsetenv` 直接修改进程环境；其中环境映射的直接变更包括条目赋值、删除、变更方法和 `|=` 增强赋值。统一使用 Pytest `monkeypatch`，确保测试结束后自动恢复状态。扫描器按 Python 源文件编码声明读取测试源码，覆盖带别名和不带别名的 `import` / `from ... import ...`，包名只匹配精确的 `workflow_controller` 根包及其子模块，并跟踪 `os` 模块及其 `environ`、`putenv`、`unsetenv` 成员的本地导入名，避免导入写法绕过门禁或相似包名前缀造成误报。
 
-运行期隔离由根 `tests/conftest.py` 加载的 `tests/support/pytest_hermetic.py` 统一实施。普通测试会在收集阶段前把 `HOME` 与 `XDG_CONFIG_HOME` 切换到会话级临时目录，并禁止外部网络连接及 `getaddrinfo`、`gethostbyname`、`gethostbyname_ex`、`gethostbyaddr`、`getfqdn` 等公开 DNS 查询入口；loopback、Unix Socket 等进程内集成测试仍可使用。每个测试结束时校验进程环境并在报告泄漏前恢复现场，测试会话结束后再恢复启动 Pytest 前的环境、网络函数与临时目录。需要真实 LLM 或外部服务的测试必须标记为 `live_llm` / `reviewer_recall`，默认跳过，只有显式传入 `--live` 才解除外部网络限制。配置隔离完全由测试进程环境实现，生产配置解析不读取测试专用变量，避免测试访问用户真实 Workflow Controller 配置的同时不改变生产行为。
+运行期隔离由根 `tests/conftest.py` 加载的 `tests/support/pytest_hermetic.py` 统一实施。普通测试会在收集阶段前把 `HOME` 与 `XDG_CONFIG_HOME` 切换到会话级临时目录，并禁止外部网络连接及 `getaddrinfo`、`gethostbyname`、`gethostbyname_ex`、`gethostbyaddr`、`getfqdn` 等公开 DNS 查询入口；loopback、Unix Socket 等进程内集成测试仍可使用。每个测试还切换到自己的工作目录，按相对路径落盘的代码（默认 `project_dir="."`、`Path.cwd()`）不会写进仓库根目录；每个测试结束时校验进程环境并在报告泄漏前恢复现场，测试会话结束后再恢复启动 Pytest 前的环境、网络函数与临时目录。需要真实 LLM 或外部服务的测试必须标记为 `live_llm` / `reviewer_recall`，默认跳过，只有显式传入 `--live` 才解除外部网络限制。配置隔离完全由测试进程环境实现，生产配置解析不读取测试专用变量，避免测试访问用户真实 Workflow Controller 配置的同时不改变生产行为。
+
+测试套件默认经 `pytest-xdist` 按 CPU 数并行（`pyproject.toml` 的 `addopts = "-n auto"`），本地与 CI 的 `uv run pytest -q` 行为一致；调试单个用例或需要即时看到打印输出时加 `-n 0` 改为串行。并行依赖上述按进程、按用例的隔离：会话级临时目录与网络守卫在每个 worker 进程内各自建立，用例的 `tmp_path` 与工作目录按 worker 分开编号，用例之间不共享仓库目录下的任何落盘位置。
 
 ### CI 用词检查
 

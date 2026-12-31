@@ -907,6 +907,7 @@ async def test_runtime_invalidation_caps_persisted_error(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    _counting_probe_env(monkeypatch)
     rotator = _rotator(tmp_path)
     await rotator.set_keys_validated([{"key": "sk", "model": "m", "runtime": "claude_sdk"}])
 
@@ -1220,8 +1221,10 @@ async def test_set_keys_auto_custom_name_and_manual_requirement(
 @pytest.mark.asyncio
 async def test_set_keys_empty_model_conflict_names_automatic_provider_name(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """空模型自动名冲突时提示自动命名，避免误称模型名。"""
+    _counting_probe_env(monkeypatch)
     rotator = _rotator(tmp_path)
     named = {
         "key": "sk-1",
